@@ -640,9 +640,15 @@ cargo clippy --workspace --all-targets -- -D warnings    CLIPPY_OK
 cargo test --workspace                                  264 passed, 0 failed, 1 ignored
 ```
 
+Merged as `bf44407` after the Linux integrity and x86_64/aarch64 build jobs
+passed. The Windows experimental leg still fails because `ashpd` (GPUI's portal
+dependency) is Linux-only; it is `continue-on-error` and does not gate.
+
 ## Next step
 
-PR #1 (updates + CI) is ready for review; nothing else is pending.
+Both follow-ups are merged: #2 (reviewed MVP) as `2d132ba`, then #1 (updates +
+CI) as `bf44407`. `main` is now the shipping baseline; the merged feature
+branches were deleted locally and on the remote.
 Optional post-MVP polish: transfer sheet with per-row ETA, drag-and-drop upload,
 a custom tray icon, packaging/desktop integration, and a review of the
 deliberately leaked `on_window_closed` subscription.
