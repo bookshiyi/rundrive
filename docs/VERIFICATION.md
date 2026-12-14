@@ -130,6 +130,7 @@ alive, and clicking the `Quit` menu item exited the process cleanly.
 
 ## Expected limitations
 
+- The OAuth loopback listener binds IPv4 (`127.0.0.1`) only. If the browser resolves `localhost` to `::1` and does not fall back to IPv4, the callback never arrives; dual-stack binding is intentionally out of scope for the MVP.
 - Wayland compositors may only mark the window as demanding attention on tray “Show”; forced focus is not guaranteed.
 - The MVP is a remote browser with on-demand transfers, not a background sync engine.
 - Business/SharePoint, shared folders, multi-account, FUSE, autostart, and X11 are out of scope.

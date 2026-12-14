@@ -12,7 +12,8 @@ pub mod views;
 pub use app::{RunDriveApp, UiEnvironment};
 pub use rundrive_application::TaskSpawner;
 pub use state::{
-    BrowserAction, BrowserState, FolderStatus, QueueAction, QueueState, QueueStatus, Screen,
-    SessionStatus, SettingsAction, SettingsState, ThemeChoice, UiAction, UiState,
+    BrowserAction, BrowserState, FolderStatus, PendingDownloads, QueueAction, QueueState,
+    QueueStatus, Screen, SessionStatus, SettingsAction, SettingsState, ThemeChoice, UiAction,
+    UiState,
 };
 pub use tray::{TrayAction, UiCommand};

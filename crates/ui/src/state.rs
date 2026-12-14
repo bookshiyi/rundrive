@@ -1,7 +1,8 @@
 use chrono::{DateTime, Utc};
 use rundrive_application::{AppEvent, TransferQueueStatus, TransferSnapshot};
 use rundrive_domain::{
-    Account, Drive, DriveId, DriveItem, ItemId, PageToken, Transfer, TransferId, TransferState,
+    Account, Drive, DriveId, DriveItem, ItemId, LocalPath, PageToken, Transfer, TransferId,
+    TransferState,
 };
 
 use crate::components::format::{format_bytes, format_local_time};
@@ -63,24 +64,42 @@ pub enum FolderStatus {
 }
 
 /// Reducer actions for the remote browser.
+///
+/// Every load action carries the generation it belongs to. Navigation bumps the
+/// generation, so a response that arrives for a folder the user already left is
+/// ignored instead of overwriting the current folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrowserAction {
     /// First page load for the current folder.
-    LoadStarted,
+    LoadStarted {
+        generation: u64,
+    },
     LoadSucceeded {
+        generation: u64,
         items: Vec<DriveItem>,
         next_page: Option<PageToken>,
     },
-    LoadFailed(String),
+    LoadFailed {
+        generation: u64,
+        message: String,
+    },
     /// Refresh of the current folder; keeps existing rows visible.
-    RefreshStarted,
+    RefreshStarted {
+        generation: u64,
+    },
     /// Next page append (pagination).
-    MoreStarted,
+    MoreStarted {
+        generation: u64,
+    },
     MoreSucceeded {
+        generation: u64,
         items: Vec<DriveItem>,
         next_page: Option<PageToken>,
     },
-    MoreFailed(String),
+    MoreFailed {
+        generation: u64,
+        message: String,
+    },
     NavigateRoot,
     NavigateInto {
         id: ItemId,
@@ -98,6 +117,14 @@ pub enum BrowserAction {
 /// It owns the navigation stack, the loaded page, selection, the client-side
 /// search filter, and the loading/error states. The view translates actions into
 /// `AppServices` calls; this type never performs IO.
+/// The folder request the browser is currently waiting for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InFlightLoad {
+    generation: u64,
+    drive_id: Option<DriveId>,
+    folder_id: Option<ItemId>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BrowserState {
     drive_id: Option<DriveId>,
@@ -110,6 +137,10 @@ pub struct BrowserState {
     append_error: Option<String>,
     selected: Option<ItemId>,
     search: String,
+    /// Monotonic id of the current folder view. Navigation and drive changes
+    /// bump it; responses tagged with an older id are stale.
+    load_generation: u64,
+    load_in_flight: Option<InFlightLoad>,
 }
 
 impl BrowserState {
@@ -125,17 +156,51 @@ impl BrowserState {
     }
 
     /// Seeds the drive identity used to build folder requests.
+    ///
+    /// A drive change invalidates any folder request still in flight.
     pub fn set_drive(&mut self, drive: &Drive) {
+        // Re-applying the same drive (the restore action and the DriveLoaded
+        // event both do) must not invalidate the load it just started.
+        let changed = self.drive_id.as_ref() != Some(drive.id());
         self.drive_id = Some(drive.id().clone());
         self.root_item_id = Some(drive.root_item_id().clone());
+        if changed {
+            self.invalidate_load();
+        }
     }
 
     pub fn clear(&mut self) {
+        // Keep the generation monotonic so a response from the previous session
+        // cannot land in the fresh browser state.
+        let generation = self.load_generation;
         *self = Self::new();
+        self.load_generation = generation;
+        self.invalidate_load();
     }
 
     pub fn drive_id(&self) -> Option<&DriveId> {
         self.drive_id.as_ref()
+    }
+
+    /// Id that the next load response must carry.
+    pub fn generation(&self) -> u64 {
+        self.load_generation
+    }
+
+    /// Id to tag the next request with. Callers use this before applying
+    /// [`BrowserAction::LoadStarted`].
+    pub fn next_generation(&self) -> u64 {
+        self.load_generation.saturating_add(1)
+    }
+
+    /// True while the given folder request is being awaited.
+    ///
+    /// The app uses this to collapse duplicate requests (for example the restore
+    /// path and the `DriveLoaded` event both asking for the root page).
+    pub fn is_load_in_flight_for(&self, drive_id: &DriveId, folder_id: Option<&ItemId>) -> bool {
+        self.load_in_flight.as_ref().is_some_and(|load| {
+            load.drive_id.as_ref() == Some(drive_id) && load.folder_id.as_ref() == folder_id
+        })
     }
 
     pub fn root_item_id(&self) -> Option<&ItemId> {
@@ -250,20 +315,40 @@ impl BrowserState {
 
     pub fn apply(&mut self, action: BrowserAction) {
         match action {
-            BrowserAction::LoadStarted => {
+            BrowserAction::LoadStarted { generation } => {
+                // A load started before a navigation must not move the current
+                // view backwards to an older generation.
+                if generation < self.load_generation {
+                    return;
+                }
+                self.load_generation = generation;
                 self.status = FolderStatus::Loading;
                 self.append_error = None;
+                self.mark_load_in_flight(generation);
             }
-            BrowserAction::RefreshStarted => {
+            BrowserAction::RefreshStarted { generation } => {
+                if generation < self.load_generation {
+                    return;
+                }
                 // Keep rows on screen so a refresh does not flash an empty list.
+                self.load_generation = generation;
                 self.status = FolderStatus::Loading;
                 self.append_error = None;
+                self.mark_load_in_flight(generation);
             }
-            BrowserAction::LoadSucceeded { items, next_page } => {
+            BrowserAction::LoadSucceeded {
+                generation,
+                items,
+                next_page,
+            } => {
+                if !self.is_current_load(generation) {
+                    return;
+                }
                 self.items = items;
                 self.next_page = next_page;
                 self.loading_more = false;
                 self.append_error = None;
+                self.load_in_flight = None;
                 self.status = if self.items.is_empty() {
                     FolderStatus::Empty
                 } else {
@@ -271,15 +356,32 @@ impl BrowserState {
                 };
                 self.reconcile_selection();
             }
-            BrowserAction::LoadFailed(message) => {
+            BrowserAction::LoadFailed {
+                generation,
+                message,
+            } => {
+                if !self.is_current_load(generation) {
+                    return;
+                }
                 self.status = FolderStatus::Error(message);
                 self.loading_more = false;
+                self.load_in_flight = None;
             }
-            BrowserAction::MoreStarted => {
+            BrowserAction::MoreStarted { generation } => {
+                if !self.is_current_load(generation) {
+                    return;
+                }
                 self.loading_more = true;
                 self.append_error = None;
             }
-            BrowserAction::MoreSucceeded { items, next_page } => {
+            BrowserAction::MoreSucceeded {
+                generation,
+                items,
+                next_page,
+            } => {
+                if !self.is_current_load(generation) {
+                    return;
+                }
                 self.items.extend(items);
                 self.next_page = next_page;
                 self.loading_more = false;
@@ -288,7 +390,13 @@ impl BrowserState {
                     self.status = FolderStatus::Loaded;
                 }
             }
-            BrowserAction::MoreFailed(message) => {
+            BrowserAction::MoreFailed {
+                generation,
+                message,
+            } => {
+                if !self.is_current_load(generation) {
+                    return;
+                }
                 self.loading_more = false;
                 self.append_error = Some(message);
             }
@@ -341,6 +449,25 @@ impl BrowserState {
         self.selected = None;
         self.search.clear();
         self.status = FolderStatus::Loading;
+        self.invalidate_load();
+    }
+
+    /// Invalidates in-flight responses and records the new generation.
+    fn invalidate_load(&mut self) {
+        self.load_generation = self.load_generation.saturating_add(1);
+        self.load_in_flight = None;
+    }
+
+    fn mark_load_in_flight(&mut self, generation: u64) {
+        self.load_in_flight = Some(InFlightLoad {
+            generation,
+            drive_id: self.drive_id.clone(),
+            folder_id: self.current_folder_id().cloned(),
+        });
+    }
+
+    fn is_current_load(&self, generation: u64) -> bool {
+        generation == self.load_generation
     }
 
     fn reconcile_selection(&mut self) {
@@ -349,6 +476,68 @@ impl BrowserState {
         {
             self.selected = None;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Download destinations
+// ---------------------------------------------------------------------------
+
+/// Remembers which destinations already have a queued/running download.
+///
+/// The queue exposes no destination, so the UI reserves it when enqueueing and
+/// releases it when the transfer becomes terminal. This prevents two transfers
+/// from sharing one `.partial` file; the backend also makes the partial path
+/// unique per transfer id.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PendingDownloads {
+    entries: Vec<(LocalPath, TransferId)>,
+}
+
+impl PendingDownloads {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn contains(&self, destination: &LocalPath) -> bool {
+        self.entries
+            .iter()
+            .any(|(existing, _)| existing == destination)
+    }
+
+    /// Reserves the destination. Returns `false` when it is already taken.
+    pub fn reserve(&mut self, destination: &LocalPath, id: TransferId) -> bool {
+        if self.contains(destination) {
+            return false;
+        }
+        self.entries.push((destination.clone(), id));
+        true
+    }
+
+    pub fn release(&mut self, id: &TransferId) {
+        self.entries.retain(|(_, existing)| existing != id);
+    }
+
+    /// Drops reservations that are terminal or no longer in the queue.
+    pub fn retain_live(&mut self, snapshots: &[TransferSnapshot]) {
+        self.entries.retain(|(_, id)| {
+            snapshots
+                .iter()
+                .find(|snapshot| &snapshot.id == id)
+                .is_some_and(|snapshot| !snapshot.state.is_terminal())
+        });
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
     }
 }
 
@@ -433,6 +622,30 @@ impl QueueState {
         self.status.rate_limited_until.is_some()
     }
 
+    /// Label for the queue pause button.
+    ///
+    /// A rate-limited queue is paused by the server, not by the user, and the
+    /// button cannot clear that, so it says so instead of offering "Resume".
+    pub fn pause_button_label(&self) -> &'static str {
+        if self.is_rate_limited() {
+            "Rate limited"
+        } else if self.status.manually_paused {
+            "Resume"
+        } else {
+            "Pause"
+        }
+    }
+
+    /// False while the pause is owned by a rate limit rather than the user.
+    pub fn can_toggle_pause(&self) -> bool {
+        !self.is_rate_limited()
+    }
+
+    /// The manual pause value a toggle should write.
+    pub fn next_manual_pause(&self) -> bool {
+        !self.status.manually_paused
+    }
+
     pub fn active_count(&self) -> usize {
         self.transfers
             .iter()
@@ -480,7 +693,7 @@ impl QueueState {
     pub fn clear(&mut self) {
         self.transfers.clear();
         self.last_error = None;
-        self.status.running = 0;
+        self.status = QueueStatus::default();
     }
 
     pub fn apply(&mut self, action: QueueAction) {
@@ -488,6 +701,8 @@ impl QueueState {
             QueueAction::Refreshed { transfers, status } => {
                 self.transfers = transfers;
                 self.status = status;
+                // A successful read proves the previous action's error is over.
+                self.last_error = None;
             }
             QueueAction::Updated(transfer) => {
                 let snapshot = TransferSnapshot::from(&transfer);
@@ -505,11 +720,10 @@ impl QueueState {
                     .retain(|transfer| !transfer.state.is_terminal());
             }
             QueueAction::PauseChanged(paused) => {
-                self.status.paused = paused;
+                // Only the manual half changes: an active rate limit still keeps
+                // the queue paused until the authoritative refresh says otherwise.
                 self.status.manually_paused = paused;
-                if !paused {
-                    self.status.rate_limited_until = None;
-                }
+                self.status.paused = paused || self.is_rate_limited();
             }
             QueueAction::Failed(message) => self.last_error = Some(message),
             QueueAction::DismissedError => self.last_error = None,
@@ -572,8 +786,13 @@ pub enum SettingsAction {
         theme: ThemeChoice,
     },
     ThemeChanged(ThemeChoice),
+    /// Reading the persisted settings failed; this is not a save failure.
+    LoadFailed(String),
     SaveRequested,
-    SaveSucceeded,
+    /// The save finished for `theme`; the user may already have picked another.
+    SaveSucceeded {
+        theme: ThemeChoice,
+    },
     SaveFailed(String),
 }
 
@@ -587,6 +806,7 @@ pub struct SettingsState {
     saved_theme: ThemeChoice,
     dirty: bool,
     loaded: bool,
+    load_error: Option<String>,
     save_error: Option<String>,
     note: Option<String>,
 }
@@ -598,6 +818,7 @@ impl Default for SettingsState {
             saved_theme: ThemeChoice::System,
             dirty: false,
             loaded: false,
+            load_error: None,
             save_error: None,
             note: None,
         }
@@ -621,6 +842,10 @@ impl SettingsState {
         self.dirty
     }
 
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
+
     pub fn save_error(&self) -> Option<&str> {
         self.save_error.as_deref()
     }
@@ -641,6 +866,7 @@ impl SettingsState {
                 self.saved_theme = theme;
                 self.dirty = false;
                 self.loaded = true;
+                self.load_error = None;
                 self.save_error = None;
             }
             SettingsAction::ThemeChanged(theme) => {
@@ -648,12 +874,18 @@ impl SettingsState {
                 self.dirty = theme != self.saved_theme;
                 self.note = None;
             }
+            SettingsAction::LoadFailed(message) => {
+                self.load_error = Some(message);
+                self.note = None;
+            }
             SettingsAction::SaveRequested => {
                 self.save_error = None;
             }
-            SettingsAction::SaveSucceeded => {
-                self.saved_theme = self.theme;
-                self.dirty = false;
+            SettingsAction::SaveSucceeded { theme } => {
+                // The user may have changed the theme while the save ran; only
+                // record what was actually written and re-derive the dirty flag.
+                self.saved_theme = theme;
+                self.dirty = self.theme != self.saved_theme;
                 self.save_error = None;
                 self.note = Some("Settings saved.".to_string());
             }
@@ -883,6 +1115,11 @@ impl UiState {
                 self.message = None;
             }
             UiAction::TransferUpdated(transfer) => {
+                // Late events from a queue reset arrive after sign-out; they must
+                // not resurrect rows in the signed-out UI.
+                if !self.is_signed_in() {
+                    return;
+                }
                 self.queue.apply(QueueAction::Updated(transfer.clone()));
                 self.transfer = Some(transfer);
             }
@@ -898,7 +1135,13 @@ impl UiState {
             UiAction::ShowScreen(screen) => self.screen = screen,
             UiAction::ToggleSidebar => self.sidebar_collapsed = !self.sidebar_collapsed,
             UiAction::Browser(action) => self.browser.apply(action),
-            UiAction::Queue(action) => self.queue.apply(action),
+            UiAction::Queue(action) => {
+                // The queue snapshot is only meaningful for a signed-in session.
+                if !self.is_signed_in() {
+                    return;
+                }
+                self.queue.apply(action);
+            }
             UiAction::Settings(action) => self.settings.apply(action),
             UiAction::DismissMessage => self.message = None,
         }
@@ -1030,6 +1273,7 @@ mod tests {
     #[test]
     fn transfer_events_are_exposed_for_the_status_bar() {
         let mut state = UiState::new();
+        state.apply(UiAction::RestoreFinished(Some(account())));
         let transfer = Transfer::new(
             TransferId::new("t1").unwrap(),
             TransferDirection::Download,

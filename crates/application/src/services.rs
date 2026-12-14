@@ -93,9 +93,10 @@ impl AppServices {
     }
 
     pub async fn sign_out(&self) -> AppResult<()> {
-        // Stop work before clearing credentials so queued jobs cannot start and
-        // in-flight failures are reported as Cancelled, not Failed.
-        self.queue.cancel_all();
+        // Drop all queued/running rows before clearing credentials: queued jobs
+        // cannot start, late failures are reported as Cancelled, and nothing
+        // from the signed-out session is left visible.
+        self.queue.reset();
         SignOut::new(
             self.auth.clone(),
             self.secrets.clone(),

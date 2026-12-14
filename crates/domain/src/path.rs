@@ -2,6 +2,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::error::DomainError;
+use crate::transfer::TransferId;
 
 const NAME_MAX_CHARS: usize = 255;
 
@@ -55,6 +56,41 @@ impl ItemName {
 
     pub fn into_inner(self) -> String {
         self.0
+    }
+
+    /// Additional rules OneDrive applies to names created by the user.
+    ///
+    /// Listing stays permissive because the service may already contain names
+    /// with these characters; uploads and folder creation must reject them
+    /// before a request is attempted.
+    pub fn validate_for_upload(&self) -> Result<(), DomainError> {
+        const INVALID_CHARS: [char; 9] = ['"', '*', ':', '<', '>', '?', '/', '\\', '|'];
+        if let Some(found) = self.0.chars().find(|c| INVALID_CHARS.contains(c)) {
+            return Err(DomainError::InvalidValue {
+                field: "item name",
+                reason: format!("must not contain the character {found:?}"),
+            });
+        }
+        if self.0.ends_with('.') || self.0.ends_with(' ') {
+            return Err(DomainError::InvalidValue {
+                field: "item name",
+                reason: "must not end with a dot or space".to_string(),
+            });
+        }
+        let stem = self.0.split('.').next().unwrap_or(&self.0);
+        let upper = stem.to_ascii_uppercase();
+        let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (upper.len() == 4
+                && (upper.starts_with("COM") || upper.starts_with("LPT"))
+                && upper.as_bytes()[3].is_ascii_digit()
+                && upper.as_bytes()[3] != b'0');
+        if reserved {
+            return Err(DomainError::InvalidValue {
+                field: "item name",
+                reason: "must not be a reserved device name".to_string(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -172,16 +208,31 @@ impl LocalPath {
         self.0.file_name().and_then(|name| name.to_str())
     }
 
-    /// Returns the sibling path used for streaming writes, e.g.
-    /// `/tmp/report.pdf.partial`.
-    pub fn partial_path(&self) -> PathBuf {
-        let mut name = self
-            .0
-            .file_name()
-            .map(|n| n.to_os_string())
-            .unwrap_or_default();
-        name.push(".partial");
-        self.0.with_file_name(name)
+    /// Returns the unique sibling path used for streaming a download, e.g.
+    /// `/tmp/report.pdf.download-1.partial`.
+    ///
+    /// Two transfers writing to the same destination must never share a
+    /// partial file, otherwise aborting one deletes the other's in-progress
+    /// bytes.
+    pub fn partial_path_for(&self, transfer_id: &TransferId) -> Result<PathBuf, DomainError> {
+        let Some(name) = self.0.file_name() else {
+            return Err(DomainError::InvalidValue {
+                field: "local path",
+                reason: "must have a file name".to_string(),
+            });
+        };
+        let id = transfer_id.as_str();
+        if id.contains('/') || id.contains('\\') {
+            return Err(DomainError::InvalidValue {
+                field: "transfer id",
+                reason: "must not contain path separators".to_string(),
+            });
+        }
+        let mut partial = name.to_os_string();
+        partial.push(".");
+        partial.push(id);
+        partial.push(".partial");
+        Ok(self.0.with_file_name(partial))
     }
 }
 
@@ -196,11 +247,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn partial_path_is_a_sibling_with_suffix() {
+    fn partial_path_is_unique_per_transfer() {
         let path = LocalPath::new(PathBuf::from("/tmp/report 2026.pdf")).unwrap();
+        let first = TransferId::new("download-1").unwrap();
+        let second = TransferId::new("download-2").unwrap();
+
         assert_eq!(
-            path.partial_path(),
-            PathBuf::from("/tmp/report 2026.pdf.partial")
+            path.partial_path_for(&first).unwrap(),
+            PathBuf::from("/tmp/report 2026.pdf.download-1.partial")
         );
+        assert_ne!(
+            path.partial_path_for(&first).unwrap(),
+            path.partial_path_for(&second).unwrap()
+        );
+    }
+
+    #[test]
+    fn partial_path_requires_a_file_name_and_a_safe_transfer_id() {
+        let id = TransferId::new("download-1").unwrap();
+        let root = LocalPath::new(PathBuf::from("/")).unwrap();
+        assert!(root.partial_path_for(&id).is_err());
+
+        let path = LocalPath::new(PathBuf::from("/tmp/report.pdf")).unwrap();
+        let unsafe_id = TransferId::new("download/1").unwrap();
+        assert!(path.partial_path_for(&unsafe_id).is_err());
     }
 }

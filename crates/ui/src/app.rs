@@ -30,8 +30,64 @@ use rundrive_domain::{DriveItem, ItemId, ItemName, LocalPath, TransferId};
 
 use crate::components::files_table::FilesTableDelegate;
 use crate::state::{
-    BrowserAction, QueueAction, QueueStatus, Screen, SettingsAction, ThemeChoice, UiAction, UiState,
+    BrowserAction, PendingDownloads, QueueAction, QueueStatus, Screen, SettingsAction, ThemeChoice,
+    UiAction, UiState,
 };
+
+/// One local file that passed the OneDrive name rules and may be enqueued.
+#[derive(Debug, PartialEq, Eq)]
+struct PlannedUpload {
+    name: ItemName,
+    source: LocalPath,
+}
+
+/// Local files split into enqueueable uploads and names to report as skipped.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct UploadPlan {
+    uploads: Vec<PlannedUpload>,
+    invalid: Vec<String>,
+}
+
+/// Validates a name the app is about to create remotely.
+///
+/// `ItemName::new` stays permissive so existing remote names can be listed;
+/// uploads and folders created by the user must also pass the stricter rules.
+fn upload_item_name(raw: &str) -> Result<ItemName, rundrive_domain::DomainError> {
+    let name = ItemName::new(raw)?;
+    name.validate_for_upload()?;
+    Ok(name)
+}
+
+/// Plans an upload batch without touching the transfer queue.
+fn plan_uploads(paths: Vec<PathBuf>) -> UploadPlan {
+    let mut plan = UploadPlan::default();
+    for path in paths {
+        let Some(file_name) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_string)
+        else {
+            plan.invalid.push(path.display().to_string());
+            continue;
+        };
+        let name = match upload_item_name(&file_name) {
+            Ok(name) => name,
+            Err(_) => {
+                plan.invalid.push(file_name.to_string());
+                continue;
+            }
+        };
+        let source = match LocalPath::new(path) {
+            Ok(source) => source,
+            Err(_) => {
+                plan.invalid.push(file_name.to_string());
+                continue;
+            }
+        };
+        plan.uploads.push(PlannedUpload { name, source });
+    }
+    plan
+}
 
 /// Static environment the UI needs but must not resolve itself.
 #[derive(Clone)]
@@ -71,6 +127,9 @@ pub struct RunDriveApp {
     table: Option<Entity<TableState<FilesTableDelegate>>>,
     search_input: Option<Entity<InputState>>,
     folder_input: Option<Entity<InputState>>,
+    /// Destinations with a queued/running download, so two transfers never
+    /// share one `.partial` file.
+    pending_downloads: PendingDownloads,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -121,6 +180,7 @@ impl RunDriveApp {
             table: Some(table),
             search_input: Some(search_input),
             folder_input: None,
+            pending_downloads: PendingDownloads::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -139,6 +199,7 @@ impl RunDriveApp {
             table: Some(table),
             search_input: None,
             folder_input: None,
+            pending_downloads: PendingDownloads::new(),
             _subscriptions: Vec::new(),
         };
         app.sync_table(cx);
@@ -304,6 +365,11 @@ impl RunDriveApp {
         cx.notify();
     }
 
+    pub(crate) fn dismiss_message(&mut self, cx: &mut Context<Self>) {
+        self.state.apply(UiAction::DismissMessage);
+        cx.notify();
+    }
+
     pub(crate) fn show_screen(&mut self, screen: Screen, cx: &mut Context<Self>) {
         self.state.apply(UiAction::ShowScreen(screen));
         if screen == Screen::Transfers {
@@ -321,10 +387,20 @@ impl RunDriveApp {
             return;
         };
         let folder_id = self.state.browser().current_folder_id().cloned();
+        // Restore/sign-in can trigger the root load twice (returned action plus
+        // the DriveLoaded event); the second request must not be sent.
+        if self
+            .state
+            .browser()
+            .is_load_in_flight_for(&drive_id, folder_id.as_ref())
+        {
+            return;
+        }
+        let generation = self.state.browser().next_generation();
         self.state.apply(UiAction::Browser(if refresh {
-            BrowserAction::RefreshStarted
+            BrowserAction::RefreshStarted { generation }
         } else {
-            BrowserAction::LoadStarted
+            BrowserAction::LoadStarted { generation }
         }));
         self.sync_table(cx);
         cx.notify();
@@ -344,13 +420,15 @@ impl RunDriveApp {
                 Ok(page) => {
                     let next_page = page.next_page_token().cloned();
                     vec![UiAction::Browser(BrowserAction::LoadSucceeded {
+                        generation,
                         items: page.into_items(),
                         next_page,
                     })]
                 }
-                Err(error) => vec![UiAction::Browser(BrowserAction::LoadFailed(
-                    error.to_string(),
-                ))],
+                Err(error) => vec![UiAction::Browser(BrowserAction::LoadFailed {
+                    generation,
+                    message: error.to_string(),
+                })],
             }
         });
     }
@@ -399,8 +477,9 @@ impl RunDriveApp {
         if self.state.browser().is_loading_more() {
             return;
         }
+        let generation = self.state.browser().generation();
         self.state
-            .apply(UiAction::Browser(BrowserAction::MoreStarted));
+            .apply(UiAction::Browser(BrowserAction::MoreStarted { generation }));
         self.sync_table(cx);
         cx.notify();
         self.spawn_actions(cx, async move {
@@ -415,13 +494,15 @@ impl RunDriveApp {
                 Ok(page) => {
                     let next_page = page.next_page_token().cloned();
                     vec![UiAction::Browser(BrowserAction::MoreSucceeded {
+                        generation,
                         items: page.into_items(),
                         next_page,
                     })]
                 }
-                Err(error) => vec![UiAction::Browser(BrowserAction::MoreFailed(
-                    error.to_string(),
-                ))],
+                Err(error) => vec![UiAction::Browser(BrowserAction::MoreFailed {
+                    generation,
+                    message: error.to_string(),
+                })],
             }
         });
     }
@@ -599,13 +680,30 @@ impl RunDriveApp {
                 return;
             }
         };
+        let transfer_id = services.next_transfer_id("download");
+        // Two transfers would stream into the same `.partial` file. The backend
+        // also makes that path unique per transfer id, but the UI still refuses
+        // an identical destination while one is queued or running.
+        if !self
+            .pending_downloads
+            .reserve(&destination, transfer_id.clone())
+        {
+            window.push_notification(
+                Notification::warning(
+                    "A download to this file is already queued or running. Wait for it to finish or choose another destination.",
+                )
+                .title("Already downloading"),
+                cx,
+            );
+            return;
+        }
         let request = DownloadRequest {
             drive_id,
             item_id: item.id().clone(),
             name,
             size: item.size(),
             destination,
-            transfer_id: services.next_transfer_id("download"),
+            transfer_id,
             cancel: CancelToken::new(),
         };
         services.enqueue_download(request);
@@ -659,41 +757,22 @@ impl RunDriveApp {
         let Some(drive_id) = self.state.browser().drive_id().cloned() else {
             return;
         };
-        let mut queued = 0usize;
-        let mut invalid: Vec<String> = Vec::new();
-        for path in paths {
-            let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
-                invalid.push(path.display().to_string());
-                continue;
-            };
-            let name = match ItemName::new(file_name) {
-                Ok(name) => name,
-                Err(_) => {
-                    invalid.push(file_name.to_string());
-                    continue;
-                }
-            };
-            let source = match LocalPath::new(path.clone()) {
-                Ok(source) => source,
-                Err(_) => {
-                    invalid.push(file_name.to_string());
-                    continue;
-                }
-            };
+        let plan = plan_uploads(paths);
+        let queued = plan.uploads.len();
+        for upload in plan.uploads {
             services.enqueue_upload(UploadRequest {
                 drive_id: drive_id.clone(),
                 parent_id: parent_id.clone(),
-                name,
-                source,
+                name: upload.name,
+                source: upload.source,
                 transfer_id: services.next_transfer_id("upload"),
                 cancel: CancelToken::new(),
             });
-            queued += 1;
         }
-        for name in &invalid {
+        for name in &plan.invalid {
             tracing::warn!(name = %name, "skipped an upload with an invalid name");
         }
-        match (queued, invalid.len()) {
+        match (queued, plan.invalid.len()) {
             (0, 0) => {}
             (0, count) => window.push_notification(
                 Notification::warning(format!(
@@ -780,7 +859,7 @@ impl RunDriveApp {
         let Some(parent_id) = self.state.browser().upload_parent_id().cloned() else {
             return;
         };
-        let name = match ItemName::new(raw_name) {
+        let name = match upload_item_name(&raw_name) {
             Ok(name) => name,
             Err(error) => {
                 self.report_failure(format!("Invalid folder name: {error}"), window, cx);
@@ -791,30 +870,35 @@ impl RunDriveApp {
         if let Some(search) = self.search_input.clone() {
             search.update(cx, |search, cx| search.set_value("", window, cx));
         }
+        let generation = self.state.browser().next_generation();
         self.state
-            .apply(UiAction::Browser(BrowserAction::RefreshStarted));
+            .apply(UiAction::Browser(BrowserAction::RefreshStarted {
+                generation,
+            }));
         self.sync_table(cx);
         self.spawn_actions(cx, async move {
             if let Err(error) = services
                 .create_folder(drive_id.clone(), parent_id.clone(), name.clone())
                 .await
             {
-                return vec![UiAction::Browser(BrowserAction::LoadFailed(format!(
-                    "Could not create {}: {error}",
-                    name.as_str()
-                )))];
+                return vec![UiAction::Browser(BrowserAction::LoadFailed {
+                    generation,
+                    message: format!("Could not create {}: {error}", name.as_str()),
+                })];
             }
             match services.refresh_folder(drive_id, Some(parent_id)).await {
                 Ok(page) => {
                     let next_page = page.next_page_token().cloned();
                     vec![UiAction::Browser(BrowserAction::LoadSucceeded {
+                        generation,
                         items: page.into_items(),
                         next_page,
                     })]
                 }
-                Err(error) => vec![UiAction::Browser(BrowserAction::LoadFailed(
-                    error.to_string(),
-                ))],
+                Err(error) => vec![UiAction::Browser(BrowserAction::LoadFailed {
+                    generation,
+                    message: error.to_string(),
+                })],
             }
         });
     }
@@ -872,11 +956,22 @@ impl RunDriveApp {
         let Some(services) = self.services.clone() else {
             return;
         };
-        let paused = !services.is_paused();
+        // Drive the button from the manual pause only. `is_paused()` also covers
+        // a rate-limit pause, which this control must not pretend to clear.
+        if !self.state.queue().can_toggle_pause() {
+            return;
+        }
+        let paused = self.state.queue().next_manual_pause();
         services.set_paused(paused);
         self.state
             .apply(UiAction::Queue(QueueAction::PauseChanged(paused)));
         self.refresh_queue(cx);
+    }
+
+    pub(crate) fn dismiss_queue_error(&mut self, cx: &mut Context<Self>) {
+        self.state
+            .apply(UiAction::Queue(QueueAction::DismissedError));
+        cx.notify();
     }
 
     // -----------------------------------------------------------------------
@@ -897,7 +992,7 @@ impl RunDriveApp {
                     theme: ThemeChoice::parse(settings.theme.as_deref().unwrap_or("system"))
                         .unwrap_or_default(),
                 }),
-                Err(error) => UiAction::Settings(SettingsAction::SaveFailed(error.to_string())),
+                Err(error) => UiAction::Settings(SettingsAction::LoadFailed(error.to_string())),
             };
             let _ = sender.send(action);
         }));
@@ -949,7 +1044,7 @@ impl RunDriveApp {
                 theme: Some(theme.as_str().to_string()),
             };
             let action = match store.save(&settings) {
-                Ok(()) => UiAction::Settings(SettingsAction::SaveSucceeded),
+                Ok(()) => UiAction::Settings(SettingsAction::SaveSucceeded { theme }),
                 Err(error) => UiAction::Settings(SettingsAction::SaveFailed(error.to_string())),
             };
             let _ = sender.send(action);
@@ -971,6 +1066,22 @@ impl RunDriveApp {
     // -----------------------------------------------------------------------
     // Plumbing
     // -----------------------------------------------------------------------
+
+    /// Keeps the destination reservations in step with the queue.
+    fn reconcile_pending_downloads(&mut self, action: &UiAction) {
+        match action {
+            UiAction::Queue(QueueAction::Refreshed { transfers, .. }) => {
+                self.pending_downloads.retain_live(transfers);
+            }
+            UiAction::TransferUpdated(transfer) => {
+                if transfer.state().is_terminal() {
+                    self.pending_downloads.release(transfer.id());
+                }
+            }
+            UiAction::SignedOut => self.pending_downloads.clear(),
+            _ => {}
+        }
+    }
 
     fn spawn_actions<F>(&mut self, cx: &mut Context<Self>, future: F)
     where
@@ -1005,22 +1116,7 @@ impl RunDriveApp {
     }
 
     fn apply_ui_action(&mut self, action: UiAction, window: &mut Window, cx: &mut Context<Self>) {
-        let notification = match &action {
-            UiAction::Failed(message) => Some(("Something went wrong", message.clone())),
-            UiAction::Browser(BrowserAction::LoadFailed(message)) => {
-                Some(("Could not load this folder", message.clone()))
-            }
-            UiAction::Browser(BrowserAction::MoreFailed(message)) => {
-                Some(("Could not load more files", message.clone()))
-            }
-            UiAction::Queue(QueueAction::Failed(message)) => {
-                Some(("Transfer action failed", message.clone()))
-            }
-            UiAction::Settings(SettingsAction::SaveFailed(message)) => {
-                Some(("Could not save settings", message.clone()))
-            }
-            _ => None,
-        };
+        let notification = action_notification(&action);
 
         let load_first_page = matches!(action, UiAction::DriveLoaded(_));
 
@@ -1040,6 +1136,7 @@ impl RunDriveApp {
             _ => false,
         };
 
+        self.reconcile_pending_downloads(&action);
         self.state.apply(action);
 
         if browser_changed && self.state.is_signed_in() {
@@ -1095,6 +1192,29 @@ impl RunDriveApp {
     }
 }
 
+/// User-facing notification for an action, if it reports a failure.
+fn action_notification(action: &UiAction) -> Option<(&'static str, String)> {
+    match action {
+        UiAction::Failed(message) => Some(("Something went wrong", message.clone())),
+        UiAction::Browser(BrowserAction::LoadFailed { message, .. }) => {
+            Some(("Could not load this folder", message.clone()))
+        }
+        UiAction::Browser(BrowserAction::MoreFailed { message, .. }) => {
+            Some(("Could not load more files", message.clone()))
+        }
+        UiAction::Queue(QueueAction::Failed(message)) => {
+            Some(("Transfer action failed", message.clone()))
+        }
+        UiAction::Settings(SettingsAction::LoadFailed(message)) => {
+            Some(("Could not load settings", message.clone()))
+        }
+        UiAction::Settings(SettingsAction::SaveFailed(message)) => {
+            Some(("Could not save settings", message.clone()))
+        }
+        _ => None,
+    }
+}
+
 impl Render for RunDriveApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let background = cx.theme().background;
@@ -1142,7 +1262,9 @@ mod tests {
             Some(rundrive_domain::DriveQuota::new(100, 10, 90)),
         );
         let mut state = UiState::signed_in(account, drive);
+        let generation = state.browser().generation();
         state.apply(UiAction::Browser(BrowserAction::LoadSucceeded {
+            generation,
             items: vec![
                 rundrive_domain::DriveItem::folder(
                     rundrive_domain::ItemId::new("f1").unwrap(),
@@ -1375,7 +1497,9 @@ mod tests {
         cx.update(init);
         let mut state = signed_in_state();
         state.apply(UiAction::ShowScreen(Screen::Settings));
-        state.apply(UiAction::Settings(SettingsAction::SaveSucceeded));
+        state.apply(UiAction::Settings(SettingsAction::SaveSucceeded {
+            theme: ThemeChoice::System,
+        }));
         let (_view, cx) =
             cx.add_window_view(|window, cx| RunDriveApp::with_state(state, window, cx));
         cx.update(|window, cx| {
@@ -1384,6 +1508,171 @@ mod tests {
             assert!(
                 text.contains("Settings saved."),
                 "the save note stays visible under the theme card; rendered:\n{text}"
+            );
+        });
+    }
+
+    #[test]
+    fn an_invalid_upload_name_is_reported_as_skipped_not_enqueued() {
+        let plan = plan_uploads(vec![
+            PathBuf::from("/tmp/report.pdf"),
+            PathBuf::from("/tmp/a:b.txt"),
+            PathBuf::from("/tmp/CON.txt"),
+            PathBuf::from("/tmp/trailing."),
+        ]);
+
+        assert_eq!(
+            plan.uploads.len(),
+            1,
+            "only the valid file may be enqueued: {plan:?}"
+        );
+        assert_eq!(plan.uploads[0].name.as_str(), "report.pdf");
+        assert_eq!(
+            plan.invalid,
+            vec![
+                "a:b.txt".to_string(),
+                "CON.txt".to_string(),
+                "trailing.".to_string()
+            ],
+            "OneDrive-invalid names go into the skipped bucket"
+        );
+    }
+
+    #[test]
+    fn folder_names_use_the_stricter_upload_rules() {
+        assert_eq!(upload_item_name("Documents").unwrap().as_str(), "Documents");
+        assert!(upload_item_name("a:b").is_err());
+        assert!(upload_item_name("folder.").is_err());
+        assert!(upload_item_name("CON").is_err());
+    }
+
+    #[test]
+    fn a_settings_load_failure_is_not_reported_as_a_save_failure() {
+        let load = UiAction::Settings(SettingsAction::LoadFailed("unreadable".to_string()));
+        assert_eq!(
+            action_notification(&load),
+            Some(("Could not load settings", "unreadable".to_string()))
+        );
+
+        let save = UiAction::Settings(SettingsAction::SaveFailed("disk full".to_string()));
+        assert_eq!(
+            action_notification(&save),
+            Some(("Could not save settings", "disk full".to_string()))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_session_message_banner_is_visible_and_dismissible(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(init);
+        let mut state = signed_in_state();
+        state.apply(UiAction::Failed("OneDrive is unreachable".to_string()));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| RunDriveApp::with_state(state, window, cx));
+
+        cx.update(|window, cx| {
+            use gpui_kit::test::TestWindowExt as _;
+            draw_frame(window, cx);
+            assert!(
+                window.try_find("dismiss-message").is_some(),
+                "the signed-in message is painted as a banner"
+            );
+            assert!(rendered_text(window).contains("OneDrive is unreachable"));
+
+            window.click("dismiss-message", cx);
+            draw_frame(window, cx);
+
+            assert!(view.read(cx).state().message().is_none());
+            assert!(
+                window.try_find("dismiss-message").is_none(),
+                "dismissing the banner removes it"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_queue_error_is_dismissible_from_the_status_bar(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(init);
+        let mut state = signed_in_state();
+        state.apply(UiAction::Queue(QueueAction::Failed(
+            "cancel failed".to_string(),
+        )));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| RunDriveApp::with_state(state, window, cx));
+
+        cx.update(|window, cx| {
+            use gpui_kit::test::TestWindowExt as _;
+            draw_frame(window, cx);
+            assert!(window.try_find("dismiss-queue-error").is_some());
+            window.click("dismiss-queue-error", cx);
+            draw_frame(window, cx);
+            assert!(view.read(cx).state().queue().last_error().is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_transfer_pause_control_disables_itself_while_rate_limited(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(init);
+        let mut state = signed_in_state();
+        state.apply(UiAction::ShowScreen(Screen::Transfers));
+        state.apply(UiAction::Queue(QueueAction::Refreshed {
+            transfers: vec![],
+            status: QueueStatus {
+                paused: true,
+                manually_paused: false,
+                rate_limited_until: Some(chrono::Utc::now() + chrono::Duration::seconds(60)),
+                running: 0,
+                max_concurrent: 3,
+            },
+        }));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| RunDriveApp::with_state(state, window, cx));
+
+        cx.update(|window, cx| {
+            use gpui_kit::test::TestWindowExt as _;
+            draw_frame(window, cx);
+            let control = window.find("queue-toggle");
+            assert_eq!(
+                control.disabled(),
+                Some(true),
+                "resume cannot clear a rate-limit pause"
+            );
+            assert!(
+                control
+                    .label()
+                    .is_some_and(|label| label.contains("Rate limited")),
+                "the label explains why it is disabled: {:?}",
+                control.label()
+            );
+        });
+
+        // A manual pause is still a normal toggle.
+        cx.update(|window, cx| {
+            use gpui_kit::test::TestWindowExt as _;
+            view.update(cx, |view, cx| {
+                view.state_mut()
+                    .apply(UiAction::Queue(QueueAction::Refreshed {
+                        transfers: vec![],
+                        status: QueueStatus {
+                            paused: true,
+                            manually_paused: true,
+                            rate_limited_until: None,
+                            running: 0,
+                            max_concurrent: 3,
+                        },
+                    }));
+                cx.notify();
+            });
+            draw_frame(window, cx);
+            let control = window.find("queue-toggle");
+            assert_ne!(control.disabled(), Some(true));
+            assert!(
+                control
+                    .label()
+                    .is_some_and(|label| label.contains("Resume")),
+                "a manual pause offers Resume: {:?}",
+                control.label()
             );
         });
     }

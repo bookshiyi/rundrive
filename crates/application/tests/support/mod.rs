@@ -409,6 +409,8 @@ pub struct FakeLocalFiles {
     pub sink: SharedSink,
     pub opened: Mutex<Vec<PathBuf>>,
     pub sinks_created: Mutex<Vec<PathBuf>>,
+    pub sink_transfer_ids: Mutex<Vec<TransferId>>,
+    pub source_seeks: Arc<Mutex<Vec<u64>>>,
 }
 
 impl FakeLocalFiles {
@@ -421,12 +423,25 @@ impl FakeLocalFiles {
 struct VecSource {
     data: Vec<u8>,
     pos: usize,
+    seeks: Arc<Mutex<Vec<u64>>>,
 }
 
 #[async_trait]
 impl UploadSource for VecSource {
     fn len(&self) -> u64 {
         self.data.len() as u64
+    }
+
+    async fn seek_to(&mut self, position: u64) -> AppResult<()> {
+        if position > self.data.len() as u64 {
+            return Err(AppError::Io(format!(
+                "fake source cannot seek past {}",
+                self.data.len()
+            )));
+        }
+        self.seeks.lock().unwrap().push(position);
+        self.pos = position as usize;
+        Ok(())
     }
 
     async fn read_chunk(&mut self, max: usize) -> AppResult<Vec<u8>> {
@@ -448,11 +463,23 @@ impl LocalFileStore for FakeLocalFiles {
             .get(path)
             .cloned()
             .ok_or_else(|| AppError::NotFound(format!("fake source {}", path.display())))?;
-        Ok(Box::new(VecSource { data, pos: 0 }))
+        Ok(Box::new(VecSource {
+            data,
+            pos: 0,
+            seeks: self.source_seeks.clone(),
+        }))
     }
 
-    async fn create_sink(&self, path: &std::path::Path) -> AppResult<Box<dyn DownloadSink>> {
+    async fn create_sink(
+        &self,
+        path: &std::path::Path,
+        transfer_id: &TransferId,
+    ) -> AppResult<Box<dyn DownloadSink>> {
         self.sinks_created.lock().unwrap().push(path.to_path_buf());
+        self.sink_transfer_ids
+            .lock()
+            .unwrap()
+            .push(transfer_id.clone());
         Ok(Box::new(self.sink.clone()))
     }
 }
@@ -482,6 +509,7 @@ pub struct FakeGraph {
     pub upload_total: Mutex<u64>,
     pub chunk_outcomes: Mutex<VecDeque<AppResult<ChunkOutcome>>>,
     pub chunk_calls: Mutex<Vec<(u64, usize)>>,
+    pub chunk_data: Mutex<Vec<(u64, Vec<u8>)>>,
     pub sessions_created: AtomicUsize,
     pub sessions_cancelled: AtomicUsize,
     pub session_cancel_token: Mutex<Option<CancelToken>>,
@@ -520,6 +548,7 @@ impl FakeGraph {
             upload_total: Mutex::new(0),
             chunk_outcomes: Mutex::new(VecDeque::new()),
             chunk_calls: Mutex::new(Vec::new()),
+            chunk_data: Mutex::new(Vec::new()),
             sessions_created: AtomicUsize::new(0),
             sessions_cancelled: AtomicUsize::new(0),
             session_cancel_token: Mutex::new(None),
@@ -688,6 +717,10 @@ impl GraphGateway for FakeGraph {
         _total: u64,
         data: &[u8],
     ) -> AppResult<ChunkOutcome> {
+        self.chunk_data
+            .lock()
+            .unwrap()
+            .push((offset, data.to_vec()));
         let call_index = {
             let mut calls = self.chunk_calls.lock().unwrap();
             calls.push((offset, data.len()));

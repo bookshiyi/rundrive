@@ -28,6 +28,29 @@ async fn loopback_delivers_the_authorization_code_and_state() {
 }
 
 #[tokio::test]
+async fn loopback_ignores_a_non_callback_request_and_keeps_waiting() {
+    let server = LoopbackServer::start().unwrap();
+    let redirect = server.redirect_uri().to_string();
+    let origin = redirect.trim_end_matches("/callback").to_string();
+
+    let request = tokio::spawn(async move {
+        let favicon = reqwest::get(format!("{origin}/favicon.ico")).await.unwrap();
+        let callback = reqwest::get(format!("{redirect}?code=auth-code&state=csrf-state"))
+            .await
+            .unwrap();
+        (favicon, callback)
+    });
+
+    let callback = server.wait(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(callback.code.as_deref(), Some("auth-code"));
+    assert_eq!(callback.state.as_deref(), Some("csrf-state"));
+
+    let (favicon, callback_response) = request.await.unwrap();
+    assert_eq!(favicon.status(), reqwest::StatusCode::NOT_FOUND);
+    assert!(callback_response.status().is_success());
+}
+
+#[tokio::test]
 async fn loopback_surfaces_denied_consent() {
     let server = LoopbackServer::start().unwrap();
     let redirect = server.redirect_uri().to_string();

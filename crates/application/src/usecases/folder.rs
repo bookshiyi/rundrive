@@ -20,6 +20,7 @@ impl CreateFolder {
         parent_id: ItemId,
         name: ItemName,
     ) -> AppResult<DriveItem> {
+        name.validate_for_upload()?;
         self.graph.create_folder(&drive_id, &parent_id, &name).await
     }
 }

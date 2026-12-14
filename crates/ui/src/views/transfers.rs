@@ -24,7 +24,9 @@ pub fn render(app: &mut RunDriveApp, cx: &mut Context<RunDriveApp>) -> AnyElemen
     let border = cx.theme().border;
     let danger = cx.theme().danger;
 
-    let paused = app.state().queue().is_paused();
+    let manually_paused = app.state().queue().status().manually_paused;
+    let pause_label = app.state().queue().pause_button_label();
+    let can_toggle_pause = app.state().queue().can_toggle_pause();
     let status_text = app.state().queue().status_text();
     let has_finished = app.state().queue().has_finished();
     let error = app.state().queue().last_error().map(str::to_string);
@@ -42,12 +44,13 @@ pub fn render(app: &mut RunDriveApp, cx: &mut Context<RunDriveApp>) -> AnyElemen
         .child(
             Button::new("queue-toggle")
                 .secondary()
-                .icon(if paused {
+                .icon(if manually_paused {
                     IconName::Play
                 } else {
                     IconName::Pause
                 })
-                .label(if paused { "Resume" } else { "Pause" })
+                .label(pause_label)
+                .disabled(!can_toggle_pause)
                 .on_click(cx.listener(|this, _, _window, cx| this.toggle_pause(cx))),
         )
         .child(

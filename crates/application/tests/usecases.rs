@@ -336,6 +336,81 @@ async fn download_success_streams_commits_and_marks_the_transfer_done() {
 }
 
 #[tokio::test]
+async fn download_larger_than_the_listing_completes_with_the_actual_byte_count() {
+    let graph = Arc::new(
+        FakeGraph::new(test_profile(), test_drive(), test_item("report.pdf", 8))
+            .with_download_chunks(vec![b"12345678", b"90ab"]),
+    );
+    let local = Arc::new(FakeLocalFiles::default());
+    let events = Arc::new(FakeEvents::default());
+    let request = DownloadRequest {
+        drive_id: DriveId::new("drive-1").unwrap(),
+        item_id: ItemId::new("item-1").unwrap(),
+        name: ItemName::new("report.pdf").unwrap(),
+        size: 8,
+        destination: local_path("/tmp/report.pdf"),
+        transfer_id: rundrive_domain::TransferId::new("d-grown").unwrap(),
+        cancel: CancelToken::default(),
+    };
+
+    let transfer = DownloadFile::new(graph, local.clone(), events.clone())
+        .execute(request)
+        .await
+        .unwrap();
+
+    assert_eq!(transfer.state(), TransferState::Done);
+    assert_eq!(transfer.bytes_done(), 12);
+    assert_eq!(transfer.bytes_total(), 8);
+    assert_eq!(local.sink.snapshot().bytes, b"1234567890ab");
+    let states = transfer_states(&events);
+    assert_eq!(states.last(), Some(&TransferState::Done));
+}
+
+#[tokio::test]
+async fn download_progress_is_throttled_but_always_reports_completion() {
+    let graph = Arc::new(
+        FakeGraph::new(test_profile(), test_drive(), test_item("many.bin", 1000))
+            .with_download_chunks(Vec::new()),
+    );
+    *graph.download_chunks.lock().unwrap() = (0..1000).map(|_| vec![0x41]).collect();
+    let local = Arc::new(FakeLocalFiles::default());
+    let events = Arc::new(FakeEvents::default());
+    let request = DownloadRequest {
+        drive_id: DriveId::new("drive-1").unwrap(),
+        item_id: ItemId::new("item-many").unwrap(),
+        name: ItemName::new("many.bin").unwrap(),
+        size: 1000,
+        destination: local_path("/tmp/many.bin"),
+        transfer_id: rundrive_domain::TransferId::new("d-throttle").unwrap(),
+        cancel: CancelToken::default(),
+    };
+
+    let transfer = DownloadFile::new(graph, local, events.clone())
+        .execute(request)
+        .await
+        .unwrap();
+
+    assert_eq!(transfer.state(), TransferState::Done);
+    assert_eq!(transfer.bytes_done(), 1000);
+    let updates: Vec<_> = events
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            AppEvent::TransferUpdated { transfer } if transfer.id().as_str() == "d-throttle" => {
+                Some(transfer)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        updates.len() < 200,
+        "1000 one-byte chunks must not produce 1000 progress events, got {}",
+        updates.len()
+    );
+    assert_eq!(updates.last().unwrap().state(), TransferState::Done);
+}
+
+#[tokio::test]
 async fn download_failure_aborts_the_partial_file_and_marks_failure() {
     let graph = Arc::new(
         FakeGraph::new(test_profile(), test_drive(), test_item("report.pdf", 6))
@@ -572,6 +647,138 @@ async fn expired_upload_session_restarts_from_zero_once() {
 }
 
 #[tokio::test]
+async fn expired_session_mid_upload_rewinds_progress_and_cancels_the_old_session() {
+    let chunk = rundrive_application::UPLOAD_CHUNK_SIZE as u64;
+    let size = chunk * 2 + 8;
+    let graph = Arc::new(
+        FakeGraph::new(test_profile(), test_drive(), test_item("big.bin", size))
+            .with_chunk_outcomes(vec![
+                Ok(ChunkOutcome::InProgress { next_offset: None }),
+                Ok(ChunkOutcome::InProgress { next_offset: None }),
+                Err(AppError::UploadSessionExpired),
+            ]),
+    );
+    *graph.upload_total.lock().unwrap() = size;
+    let local =
+        Arc::new(FakeLocalFiles::default().with_source("/tmp/big.bin", vec![0u8; size as usize]));
+    let events = Arc::new(FakeEvents::default());
+    let request = UploadRequest {
+        drive_id: DriveId::new("drive-1").unwrap(),
+        parent_id: ItemId::new("folder-1").unwrap(),
+        name: ItemName::new("big.bin").unwrap(),
+        source: LocalPath::new("/tmp/big.bin".into()).unwrap(),
+        transfer_id: rundrive_domain::TransferId::new("u-rewind").unwrap(),
+        cancel: CancelToken::default(),
+    };
+
+    let result = UploadFile::new(graph.clone(), local.clone(), events.clone())
+        .execute(request)
+        .await
+        .unwrap();
+
+    assert_eq!(result.transfer.state(), TransferState::Done);
+    assert_eq!(result.transfer.bytes_done(), size);
+    assert_eq!(graph.sessions_created.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        graph.sessions_cancelled.load(Ordering::SeqCst),
+        1,
+        "the expired session must be cancelled exactly once"
+    );
+    assert_eq!(local.opened.lock().unwrap().len(), 2);
+    assert_eq!(graph.chunk_calls.lock().unwrap().len(), 6);
+    let states = transfer_states(&events);
+    assert_eq!(states.last(), Some(&TransferState::Done));
+}
+
+#[tokio::test]
+async fn upload_session_seeks_the_source_to_the_range_requested_by_graph() {
+    let chunk = rundrive_application::UPLOAD_CHUNK_SIZE as u64;
+    let size = chunk * 2 + 16;
+    let data: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+    let first_ahead = 5u64;
+    let second_ahead = chunk + 7;
+    let rewind_to = 3u64;
+    let graph = Arc::new(
+        FakeGraph::new(test_profile(), test_drive(), test_item("big.bin", size))
+            .with_chunk_outcomes(vec![
+                Ok(ChunkOutcome::InProgress {
+                    next_offset: Some(first_ahead),
+                }),
+                Ok(ChunkOutcome::InProgress {
+                    next_offset: Some(second_ahead),
+                }),
+                Ok(ChunkOutcome::InProgress {
+                    next_offset: Some(rewind_to),
+                }),
+                Ok(ChunkOutcome::Complete(test_item("big.bin", size))),
+            ]),
+    );
+    *graph.upload_total.lock().unwrap() = size;
+    let local = Arc::new(FakeLocalFiles::default().with_source("/tmp/big.bin", data.clone()));
+    let events = Arc::new(FakeEvents::default());
+    let request = UploadRequest {
+        drive_id: DriveId::new("drive-1").unwrap(),
+        parent_id: ItemId::new("folder-1").unwrap(),
+        name: ItemName::new("big.bin").unwrap(),
+        source: LocalPath::new("/tmp/big.bin".into()).unwrap(),
+        transfer_id: rundrive_domain::TransferId::new("u-seek").unwrap(),
+        cancel: CancelToken::default(),
+    };
+
+    let result = UploadFile::new(graph.clone(), local.clone(), events)
+        .execute(request)
+        .await
+        .unwrap();
+
+    assert_eq!(result.transfer.state(), TransferState::Done);
+    assert_eq!(result.transfer.bytes_done(), size);
+    assert_eq!(
+        *local.source_seeks.lock().unwrap(),
+        vec![0, first_ahead, second_ahead, rewind_to]
+    );
+
+    let sent = graph.chunk_data.lock().unwrap().clone();
+    assert_eq!(sent.len(), 4);
+    for (offset, bytes) in sent {
+        let start = offset as usize;
+        let end = start + bytes.len();
+        assert_eq!(
+            bytes,
+            data[start..end],
+            "chunk at offset {offset} must match the source range sent in Content-Range"
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_upload_names_are_rejected_before_touching_disk_or_network() {
+    let graph = Arc::new(FakeGraph::new(
+        test_profile(),
+        test_drive(),
+        test_item("a.txt", 5),
+    ));
+    let local = Arc::new(FakeLocalFiles::default().with_source("/tmp/a:b.txt", b"hello".to_vec()));
+    let events = Arc::new(FakeEvents::default());
+    let request = UploadRequest {
+        drive_id: DriveId::new("drive-1").unwrap(),
+        parent_id: ItemId::new("folder-1").unwrap(),
+        name: ItemName::new("a:b.txt").unwrap(),
+        source: LocalPath::new("/tmp/a:b.txt".into()).unwrap(),
+        transfer_id: rundrive_domain::TransferId::new("u-invalid").unwrap(),
+        cancel: CancelToken::default(),
+    };
+
+    let result = UploadFile::new(graph.clone(), local.clone(), events)
+        .execute(request)
+        .await;
+
+    assert!(matches!(result, Err(AppError::Domain(_))));
+    assert!(local.opened.lock().unwrap().is_empty());
+    assert!(graph.upload_small_calls.lock().unwrap().is_empty());
+    assert_eq!(graph.sessions_created.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn a_chunk_that_reports_no_progress_fails_with_a_protocol_error() {
     let size = rundrive_application::SIMPLE_UPLOAD_LIMIT + 1;
     let graph = Arc::new(
@@ -624,6 +831,26 @@ async fn create_folder_delegates_to_the_gateway() {
     let calls = graph.folder_calls.lock().unwrap();
     assert_eq!(calls[0].0.as_str(), "parent-1");
     assert_eq!(calls[0].1.as_str(), "Reports");
+}
+
+#[tokio::test]
+async fn create_folder_rejects_names_that_are_invalid_for_onedrive() {
+    let graph = Arc::new(FakeGraph::new(
+        test_profile(),
+        test_drive(),
+        test_item("a", 1),
+    ));
+
+    let result = CreateFolder::new(graph.clone())
+        .execute(
+            DriveId::new("drive-1").unwrap(),
+            ItemId::new("parent-1").unwrap(),
+            ItemName::new("a:b").unwrap(),
+        )
+        .await;
+
+    assert!(matches!(result, Err(AppError::Domain(_))));
+    assert!(graph.folder_calls.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -53,6 +53,46 @@ fn item_name_rejects_path_traversal_and_separators() {
 }
 
 #[test]
+fn listing_names_stay_permissive_but_uploads_reject_onedrive_rules() {
+    // Names that already exist remotely must remain parseable when listing.
+    let parseable = ItemName::new("a:b.txt").unwrap();
+    assert_eq!(parseable.as_str(), "a:b.txt");
+    assert!(parseable.validate_for_upload().is_err());
+
+    for name in [
+        "star*.txt",
+        "question?.txt",
+        "quote\".txt",
+        "less<.txt",
+        "greater>.txt",
+        "pipe|.txt",
+        "trailing.",
+        "trailing ",
+        "CON",
+        "con.txt",
+        "PRN",
+        "AUX",
+        "NUL",
+        "COM1",
+        "LPT9",
+    ] {
+        let name = ItemName::new(name).unwrap();
+        assert!(
+            name.validate_for_upload().is_err(),
+            "{} should be invalid for upload",
+            name.as_str()
+        );
+    }
+
+    for name in ["report.pdf", "Ünïcode 2026.txt", "COM0", "LPT10", ".hidden"] {
+        ItemName::new(name)
+            .unwrap()
+            .validate_for_upload()
+            .unwrap_or_else(|error| panic!("{name} should be valid for upload: {error}"));
+    }
+}
+
+#[test]
 fn remote_path_is_normalized_and_never_escapes_root() {
     let root = RemotePath::root();
     assert!(root.is_root());

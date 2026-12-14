@@ -56,7 +56,7 @@ Ship a Wayland-only Linux desktop client for a **single personal Microsoft OneDr
   and confirmed the remote file listing (root browsing).
 - 2026-12-14: tray StatusNotifierItem registered; `Activate` kept the process
   alive; DBusMenu `Quit` exited cleanly on Plasma 6 Wayland.
-- 2026-12-14: automated suite 195 passed, 0 failed, 1 ignored; build succeeds;
+- 2026-12-14: automated suite 250 passed, 0 failed, 1 ignored; build succeeds;
   binary has no X11 library dependency.
 - 2026-12-14: user exercised download, small upload, large upload, create folder,
   restart/session restore, and sign-out; reported no major issues.

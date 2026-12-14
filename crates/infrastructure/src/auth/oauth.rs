@@ -2,14 +2,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use oauth2::basic::{BasicClient, BasicTokenResponse};
+use oauth2::basic::{BasicClient, BasicErrorResponse, BasicTokenResponse};
 use oauth2::{
     AuthUrl, AuthorizationCode, ClientId, CsrfToken, EndpointNotSet, EndpointSet,
     PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RequestTokenError, Scope, TokenResponse,
     TokenUrl,
 };
-use rundrive_application::{AppResult, AuthGateway, AuthSession};
+use rundrive_application::{AccountStore, AppResult, AuthGateway, AuthSession, SecretStore};
 use rundrive_domain::{AppError, RefreshToken};
+use tokio::sync::Mutex;
 use url::Url;
 
 use crate::auth::{TokenRefresher, loopback::LoopbackServer};
@@ -83,18 +84,44 @@ pub struct AuthorizationStart {
 type ConfiguredClient =
     BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
 
+/// Why an access token is being refreshed.
+enum RefreshIntent<'a> {
+    /// Startup/session restore: skip if any valid access token is installed.
+    Restore,
+    /// Graph rejected this access token with a 401: refresh unless a peer
+    /// already installed a different token while this caller waited.
+    RejectedBefore { access_token: Option<&'a str> },
+}
+
 pub struct OAuthClient {
     http: reqwest::Client,
     tokens: Arc<TokenManager>,
     config: OAuthConfig,
+    secrets: Arc<dyn SecretStore>,
+    accounts: Arc<dyn AccountStore>,
+    /// Serializes refresh-token exchanges. Access tokens are rotated by the
+    /// token endpoint and a refresh token is single-use, so two concurrent
+    /// refreshes racing would persist whichever response landed last (or
+    /// invalidate each other). Waiting tasks re-check the token afterwards and
+    /// skip the network call entirely.
+    refresh_lock: Mutex<()>,
 }
 
 impl OAuthClient {
-    pub fn new(http: reqwest::Client, tokens: Arc<TokenManager>, config: OAuthConfig) -> Self {
+    pub fn new(
+        http: reqwest::Client,
+        tokens: Arc<TokenManager>,
+        config: OAuthConfig,
+        secrets: Arc<dyn SecretStore>,
+        accounts: Arc<dyn AccountStore>,
+    ) -> Self {
         Self {
             http,
             tokens,
             config,
+            secrets,
+            accounts,
+            refresh_lock: Mutex::new(()),
         }
     }
 
@@ -160,7 +187,47 @@ impl OAuthClient {
     }
 
     /// Refreshes an access token from a stored refresh token.
+    ///
+    /// Single-flight: concurrent callers serialize on `refresh_lock`, and a
+    /// caller that finds an access token already installed by a peer skips the
+    /// token endpoint. This is what keeps two 401-triggered refreshes down to
+    /// one network exchange.
     pub async fn restore(&self, refresh_token: &RefreshToken) -> AppResult<AuthSession> {
+        self.refresh(refresh_token, RefreshIntent::Restore).await
+    }
+
+    async fn refresh(
+        &self,
+        refresh_token: &RefreshToken,
+        intent: RefreshIntent<'_>,
+    ) -> AppResult<AuthSession> {
+        let _guard = self.refresh_lock.lock().await;
+        let current = self.tokens.access_token().await;
+        let refreshed_by_peer = match intent {
+            RefreshIntent::Restore => current.is_some(),
+            // A 401 rejects the token that was actually sent. If the installed
+            // token is still the same one, Graph's clock or revocation state
+            // disagrees with ours and a refresh is required; if it changed, a
+            // peer already resolved the rejection.
+            RefreshIntent::RejectedBefore { access_token } => {
+                current.is_some() && current.as_deref() != access_token
+            }
+        };
+        if refreshed_by_peer {
+            let current_refresh = self
+                .tokens
+                .refresh_token()
+                .await
+                .unwrap_or_else(|| refresh_token.clone());
+            return Ok(AuthSession {
+                refresh_token: current_refresh,
+            });
+        }
+
+        self.exchange(refresh_token).await
+    }
+
+    async fn exchange(&self, refresh_token: &RefreshToken) -> AppResult<AuthSession> {
         let client = self.basic_client(None)?;
         let oauth_refresh = oauth2::RefreshToken::new(refresh_token.expose_secret().to_string());
         let response = client
@@ -169,12 +236,49 @@ impl OAuthClient {
             .await
             .map_err(map_oauth_error)?;
 
-        let rotated = match response.refresh_token() {
-            Some(token) => Some(RefreshToken::new(token.secret().clone())?),
-            None => None,
+        let rotated = response
+            .refresh_token()
+            .map(|token| RefreshToken::new(token.secret().clone()))
+            .transpose()?;
+        let persisted = rotated.clone();
+        let session = self
+            .store_standard_response(response, rotated.unwrap_or_else(|| refresh_token.clone()))
+            .await?;
+
+        if let Some(rotated) = persisted
+            && rotated != *refresh_token
+        {
+            self.persist_rotated_token(&rotated).await;
+        }
+        Ok(session)
+    }
+
+    /// Stores a rotated refresh token for the signed-in account. Failure to
+    /// persist is logged rather than failing the refresh: the access token is
+    /// already usable and the old token normally remains valid until rotation
+    /// is acknowledged again.
+    async fn persist_rotated_token(&self, refresh_token: &RefreshToken) {
+        let account = match self.accounts.load().await {
+            Ok(Some(account)) => account,
+            Ok(None) => {
+                tracing::debug!("no account record; not persisting the rotated refresh token");
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not load the account to persist a refresh token");
+                return;
+            }
         };
-        self.store_standard_response(response, rotated.unwrap_or_else(|| refresh_token.clone()))
+        match self
+            .secrets
+            .save_refresh_token(account.id(), refresh_token)
             .await
+        {
+            Ok(()) => tracing::debug!("persisted a rotated refresh token"),
+            Err(error) => {
+                tracing::warn!(%error, "could not persist the rotated refresh token");
+            }
+        }
     }
 
     pub async fn sign_out(&self) -> AppResult<()> {
@@ -258,31 +362,81 @@ impl AuthGateway for OAuthClient {
 
 #[async_trait]
 impl TokenRefresher for OAuthClient {
-    async fn refresh_access_token(&self) -> AppResult<()> {
+    async fn refresh_access_token(&self, rejected_access_token: Option<&str>) -> AppResult<()> {
         let refresh_token = self
             .tokens
             .refresh_token()
             .await
             .ok_or(AppError::AuthRequired)?;
-        self.restore(&refresh_token).await?;
+        self.refresh(
+            &refresh_token,
+            RefreshIntent::RejectedBefore {
+                access_token: rejected_access_token,
+            },
+        )
+        .await?;
         Ok(())
     }
 }
 
-fn map_oauth_error<RE, T>(error: RequestTokenError<RE, T>) -> AppError
+/// OAuth error codes that mean the stored grant is unusable and the user has
+/// to sign in again.
+const AUTH_ERROR_CODES: [&str; 9] = [
+    "invalid_request",
+    "invalid_client",
+    "invalid_grant",
+    "invalid_scope",
+    "unauthorized_client",
+    "unsupported_grant_type",
+    "consent_required",
+    "interaction_required",
+    "login_required",
+];
+
+/// OAuth error codes that describe a temporarily unavailable authorization
+/// server rather than a broken grant.
+const TRANSIENT_ERROR_CODES: [&str; 4] = [
+    "temporarily_unavailable",
+    "server_error",
+    "slow_down",
+    "request_timeout",
+];
+
+fn map_oauth_error<RE>(error: RequestTokenError<RE, BasicErrorResponse>) -> AppError
 where
     RE: std::error::Error + 'static,
-    T: oauth2::ErrorResponse + 'static,
 {
     match error {
         RequestTokenError::ServerResponse(response) => {
-            tracing::warn!(error = %response, "OAuth token endpoint rejected the request");
-            AppError::AuthRequired
+            let code = response.error().as_ref();
+            tracing::warn!(error_code = %code, "OAuth token endpoint rejected the request");
+            if AUTH_ERROR_CODES.contains(&code) {
+                AppError::AuthRequired
+            } else if TRANSIENT_ERROR_CODES.contains(&code) {
+                AppError::Busy {
+                    retry_after_secs: None,
+                }
+            } else {
+                AppError::Protocol(format!("OAuth token endpoint returned error {code:?}"))
+            }
         }
         RequestTokenError::Request(error) => AppError::Network(error.to_string()),
+        // A 5xx with an empty or HTML body lands here because the status code
+        // is not exposed by the `oauth2` crate. Treat it as a transient server
+        // failure rather than asking the user to sign in again.
         RequestTokenError::Parse(_, _) => {
-            AppError::Protocol("could not parse the OAuth token response".to_string())
+            AppError::Network("could not parse the OAuth token response".to_string())
         }
-        RequestTokenError::Other(message) => AppError::Protocol(message),
+        RequestTokenError::Other(message) => {
+            if message.contains("empty error response")
+                || message.contains("unexpected response Content-Type")
+            {
+                AppError::Network(format!(
+                    "OAuth token endpoint returned no usable response: {message}"
+                ))
+            } else {
+                AppError::Protocol(message)
+            }
+        }
     }
 }

@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rundrive_domain::{
     Account, AccountId, Drive, DriveId, DriveItem, FolderPage, ItemId, ItemName, PageToken,
-    RefreshToken, Transfer, UserProfile,
+    RefreshToken, Transfer, TransferId, UserProfile,
 };
 
 use crate::AppResult;
@@ -125,6 +125,12 @@ pub trait UploadSource: Send {
         self.len() == 0
     }
 
+    /// Repositions the next read to an absolute byte offset.
+    ///
+    /// Upload sessions may report a next expected range that is behind or
+    /// ahead of the previous chunk, so sequential reads alone are not enough.
+    async fn seek_to(&mut self, position: u64) -> AppResult<()>;
+
     async fn read_chunk(&mut self, max: usize) -> AppResult<Vec<u8>>;
 }
 
@@ -132,7 +138,13 @@ pub trait UploadSource: Send {
 #[async_trait]
 pub trait LocalFileStore: Send + Sync {
     async fn open_source(&self, path: &Path) -> AppResult<Box<dyn UploadSource>>;
-    async fn create_sink(&self, path: &Path) -> AppResult<Box<dyn DownloadSink>>;
+
+    /// Creates a download sink whose staging file is unique per transfer.
+    async fn create_sink(
+        &self,
+        path: &Path,
+        transfer_id: &TransferId,
+    ) -> AppResult<Box<dyn DownloadSink>>;
 }
 
 /// Convenience alias documenting that `PageToken` is opaque to the domain.

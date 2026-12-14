@@ -689,6 +689,59 @@ async fn sign_out_cancels_running_transfers_without_emitting_failed() {
         "sign-out must not surface an auth failure as Failed: {emitted:?}"
     );
     assert!(local.sink.snapshot().aborted);
+    assert!(
+        services.transfers().is_empty(),
+        "a late terminal event must not re-add the signed-out job"
+    );
+}
+
+#[tokio::test]
+async fn sign_out_resets_the_queue_and_never_starts_old_queued_jobs() {
+    let graph = Arc::new(
+        FakeGraph::new(test_profile(), test_drive(), test_item("a", 1))
+            .with_download_chunks(vec![b"x"]),
+    );
+    graph.gate_downloads();
+    let local = Arc::new(FakeLocalFiles::default());
+    let events = Arc::new(FakeEvents::default());
+    let clock = Arc::new(ManualClock::default());
+    let timer = Arc::new(ManualTimer::default());
+    let services = rundrive_application::AppServices::new(
+        Arc::new(FakeAuth::default()),
+        graph.clone(),
+        Arc::new(FakeSecrets::default()),
+        Arc::new(FakeAccounts::default()),
+        events.clone(),
+        local,
+        clock,
+        Arc::new(TokioSpawner),
+        timer,
+    );
+
+    services.set_paused(true);
+    let old = services.enqueue_download(download_request("old", "item-old", 1));
+    services.sign_out().await.unwrap();
+
+    assert!(services.transfers().is_empty());
+    assert!(!services.is_paused(), "sign-out resets the manual pause");
+    services.set_paused(false);
+    graph.release_downloads(2);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(graph.download_calls(), 0, "old queued rows must not start");
+
+    let new_id = services.enqueue_download(download_request("new", "item-new", 1));
+    graph.release_downloads(1);
+    let _ = timeout(
+        Duration::from_secs(2),
+        events.wait_for_transfer_state(&new_id, TransferState::Done),
+    )
+    .await
+    .unwrap();
+
+    let transfers = services.transfers();
+    assert_eq!(transfers.len(), 1);
+    assert_eq!(transfers[0].id, new_id);
+    assert_ne!(transfers[0].id, old);
 }
 
 #[tokio::test]

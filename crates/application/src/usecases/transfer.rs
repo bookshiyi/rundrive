@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use rundrive_domain::{AppError, Transfer, TransferDirection, TransferId, TransferState};
 
@@ -51,7 +52,7 @@ impl DownloadFile {
 
         let mut sink = match self
             .local_files
-            .create_sink(request.destination.as_path())
+            .create_sink(request.destination.as_path(), &request.transfer_id)
             .await
         {
             Ok(sink) => sink,
@@ -67,6 +68,8 @@ impl DownloadFile {
                 transfer: &mut transfer,
                 events: self.events.as_ref(),
                 cancel: &request.cancel,
+                last_emitted_bytes: 0,
+                last_emitted_at: Instant::now(),
             };
             self.graph
                 .download(
@@ -85,7 +88,10 @@ impl DownloadFile {
                     self.mark_failed(&mut transfer, &error);
                     return Err(error);
                 }
-                transfer.complete()?;
+                // The wrapper counted the bytes actually written to the sink;
+                // that is authoritative even if the listing size was stale.
+                let actual = transfer.bytes_done();
+                transfer.complete_with_bytes(actual)?;
                 self.emit(&transfer);
                 Ok(transfer)
             }
@@ -118,11 +124,30 @@ impl DownloadFile {
     }
 }
 
+/// Emits progress at most once per percent of progress or per 200 ms.
+///
+/// The final `Done`/`Failed`/`Cancelled` event is always emitted by the caller,
+/// so suppressing an intermediate event never hides a terminal state.
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(200);
+
 struct ProgressSink<'a> {
     inner: &'a mut dyn DownloadSink,
     transfer: &'a mut Transfer,
     events: &'a dyn EventSink,
     cancel: &'a crate::models::CancelToken,
+    last_emitted_bytes: u64,
+    last_emitted_at: Instant,
+}
+
+impl ProgressSink<'_> {
+    fn should_emit(&self) -> bool {
+        let threshold = (self.transfer.bytes_total() / 100).max(1);
+        self.transfer
+            .bytes_done()
+            .saturating_sub(self.last_emitted_bytes)
+            >= threshold
+            || self.last_emitted_at.elapsed() >= PROGRESS_EMIT_INTERVAL
+    }
 }
 
 impl DownloadSink for ProgressSink<'_> {
@@ -131,10 +156,15 @@ impl DownloadSink for ProgressSink<'_> {
             return Err(AppError::Cancelled);
         }
         self.inner.write_chunk(chunk)?;
-        self.transfer.advance(chunk.len() as u64)?;
-        self.events.emit(AppEvent::TransferUpdated {
-            transfer: self.transfer.clone(),
-        });
+        // Downloads use the bytes actually streamed; the listing can be stale.
+        self.transfer.advance_saturating(chunk.len() as u64)?;
+        if self.should_emit() {
+            self.last_emitted_bytes = self.transfer.bytes_done();
+            self.last_emitted_at = Instant::now();
+            self.events.emit(AppEvent::TransferUpdated {
+                transfer: self.transfer.clone(),
+            });
+        }
         Ok(())
     }
 
@@ -181,6 +211,8 @@ impl UploadFile {
             self.emit(&transfer);
             return Err(AppError::Cancelled);
         }
+
+        request.name.validate_for_upload()?;
 
         let mut source = self
             .local_files
@@ -296,9 +328,25 @@ impl UploadFile {
                 return self.protocol_failure(transfer, "upload session did not report completion");
             }
 
+            // Graph reports the absolute range it expects, which may differ
+            // from the previous chunk end. Seek before every read so the bytes
+            // in Content-Range always match the source position.
+            if let Err(error) = source.seek_to(offset).await {
+                self.cancel_session(&session).await;
+                self.mark_failed(transfer, &error);
+                return Err(error);
+            }
+
             let remaining = (total - offset) as usize;
             let max = remaining.min(UPLOAD_CHUNK_SIZE);
-            let chunk = source.read_chunk(max).await?;
+            let chunk = match source.read_chunk(max).await {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    self.cancel_session(&session).await;
+                    self.mark_failed(transfer, &error);
+                    return Err(error);
+                }
+            };
             if chunk.is_empty() {
                 self.cancel_session(&session).await;
                 return self
@@ -337,11 +385,21 @@ impl UploadFile {
                             return Err(error);
                         }
                     }
-                    source = self
-                        .local_files
-                        .open_source(request.source.as_path())
-                        .await?;
+                    source = match self.local_files.open_source(request.source.as_path()).await {
+                        Ok(source) => source,
+                        Err(error) => {
+                            self.cancel_session(&session).await;
+                            self.mark_failed(transfer, &error);
+                            return Err(error);
+                        }
+                    };
                     offset = 0;
+                    if let Err(error) = transfer.rewind() {
+                        let error: AppError = error.into();
+                        self.cancel_session(&session).await;
+                        self.mark_failed(transfer, &error);
+                        return Err(error);
+                    }
                     continue;
                 }
                 Err(error) => {
@@ -350,8 +408,6 @@ impl UploadFile {
                     return Err(error);
                 }
             };
-
-            transfer.advance(chunk.len() as u64)?;
 
             match outcome {
                 ChunkOutcome::Complete(item) => {
@@ -367,7 +423,9 @@ impl UploadFile {
                         Some(next) => next,
                         None => offset + chunk.len() as u64,
                     };
-                    if next <= offset || next > total {
+                    // `next == offset` means the server made no progress and
+                    // retrying the same range forever would loop.
+                    if next == offset || next > total {
                         self.cancel_session(&session).await;
                         return self.protocol_failure(
                             transfer,
@@ -375,6 +433,12 @@ impl UploadFile {
                         );
                     }
                     offset = next;
+                    if let Err(error) = transfer.set_progress(next) {
+                        let error: AppError = error.into();
+                        self.cancel_session(&session).await;
+                        self.mark_failed(transfer, &error);
+                        return Err(error);
+                    }
                     self.emit(transfer);
                 }
             }

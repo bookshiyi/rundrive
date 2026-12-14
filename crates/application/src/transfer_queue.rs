@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -48,6 +49,9 @@ struct QueueState {
     running: usize,
     paused: bool,
     rate_limited_until: Option<DateTime<Utc>>,
+    /// Ids cleared by `reset`; late auth failures for these jobs are still
+    /// reported as `Cancelled` but must never be re-added to the queue.
+    reset_ids: HashSet<TransferId>,
 }
 
 struct Job {
@@ -140,6 +144,12 @@ impl EventSink for QueueEventSink {
                     let _ = transfer.cancel();
                 }
                 job.transfer = transfer.clone();
+            } else if state.reset_ids.contains(transfer.id())
+                && transfer.state() == TransferState::Failed
+            {
+                // The job was cleared by sign-out. Convert a late auth/network
+                // failure to Cancelled, but deliberately do not re-add a row.
+                let _ = transfer.cancel();
             }
         }
         self.downstream.emit(event);
@@ -298,6 +308,33 @@ impl TransferQueue {
             self.emit_changed();
         }
         count
+    }
+
+    /// Drops every job and resets pause/rate-limit counters. Used on sign-out.
+    ///
+    /// Active transfers are asked to stop cooperatively, but their rows are
+    /// removed immediately: no queued work from the previous session may start,
+    /// and late terminal events are ignored rather than re-adding a row.
+    pub fn reset(&self) -> usize {
+        let removed = {
+            let mut state = self.lock();
+            let removed = state.jobs.len();
+            let ids: Vec<TransferId> = state.jobs.iter().map(|job| job.id.clone()).collect();
+            for job in &mut state.jobs {
+                job.cancel_requested = true;
+                job.kind.cancel().cancel();
+            }
+            state.reset_ids.extend(ids);
+            state.jobs.clear();
+            state.running = 0;
+            state.paused = false;
+            state.rate_limited_until = None;
+            removed
+        };
+        if removed > 0 {
+            self.emit_changed();
+        }
+        removed
     }
 
     /// Removes completed and cancelled jobs. Failed jobs stay visible for retry.

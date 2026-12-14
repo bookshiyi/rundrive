@@ -17,11 +17,16 @@ pub struct LoopbackCallback {
 
 /// One-shot loopback HTTP listener bound to `127.0.0.1`.
 ///
-/// The listener only accepts a single callback request and always binds to the
+/// The listener only accepts the callback request and always binds to the
 /// IPv4 loopback interface. The redirect uses the `localhost` host with an
 /// ephemeral port and the `/callback` path. The app registration must contain
 /// `http://localhost/callback`: Entra ignores the port for `localhost` desktop
 /// redirect URIs but matches the path exactly.
+///
+/// Limitation: because the listener is IPv4-only, a browser that resolves
+/// `localhost` to `::1` first and does not fall back to `127.0.0.1` cannot
+/// reach it. Dual-stack binding is deliberately out of scope for the MVP; see
+/// `docs/VERIFICATION.md`.
 pub struct LoopbackServer {
     redirect_uri: String,
     receiver: tokio::sync::oneshot::Receiver<Result<LoopbackCallback, AppError>>,
@@ -97,6 +102,21 @@ fn serve_once(server: &Server, cancelled: &AtomicBool) -> Result<LoopbackCallbac
         }
         match server.recv_timeout(Duration::from_millis(250)) {
             Ok(Some(request)) => {
+                let path = match callback_path(request.url()) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        let _ = request.respond(Response::empty(400));
+                        return Err(error);
+                    }
+                };
+                if path != "/callback" {
+                    // Browsers request `/favicon.ico` and other paths on the
+                    // loopback origin before (or instead of) the callback.
+                    // Answer them and keep waiting; only `/callback` finishes
+                    // sign-in.
+                    let _ = request.respond(Response::empty(404));
+                    continue;
+                }
                 let parsed = parse_callback(request.url());
                 let body = match &parsed {
                     Ok(callback) if callback.error.is_some() => {
@@ -116,6 +136,12 @@ fn serve_once(server: &Server, cancelled: &AtomicBool) -> Result<LoopbackCallbac
             Err(error) => return Err(io_error(error)),
         }
     }
+}
+
+fn callback_path(url: &str) -> Result<String, AppError> {
+    let parsed = url::Url::parse(&format!("http://localhost{url}"))
+        .map_err(|error| AppError::Protocol(format!("invalid callback URL: {error}")))?;
+    Ok(parsed.path().to_string())
 }
 
 fn parse_callback(url: &str) -> Result<LoopbackCallback, AppError> {

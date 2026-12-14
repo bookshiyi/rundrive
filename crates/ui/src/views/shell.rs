@@ -11,7 +11,10 @@ use gpui_kit::component::{
     toolbar::Toolbar,
     v_flex,
 };
-use gpui_kit::{AnyElement, Context, Entity, IntoElement, ParentElement, Styled, Window, div, px};
+use gpui_kit::{
+    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement, Styled,
+    Window, div, px,
+};
 
 use crate::app::RunDriveApp;
 use crate::state::Screen;
@@ -25,11 +28,26 @@ pub fn render(
     let border = cx.theme().border;
 
     let sidebar = render_sidebar(app, cx);
+    let message = app.state().message().map(str::to_string);
     let content = match app.state().screen() {
         Screen::Files => crate::views::files::render(app, window, cx),
         Screen::Transfers => crate::views::transfers::render(app, cx),
         Screen::Settings => crate::views::settings::render(app, window, cx),
     };
+
+    let mut main = v_flex()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .border_l_1()
+        .border_color(border)
+        .child(render_toolbar(app, cx));
+    if let Some(message) = message {
+        main = main.child(render_message_banner(&message, cx));
+    }
+    main = main
+        .child(div().flex_1().min_h_0().child(content))
+        .child(render_status_bar(app, cx));
 
     h_flex()
         .size_full()
@@ -37,17 +55,37 @@ pub fn render(
         .items_stretch()
         .bg(background)
         .child(sidebar)
+        .child(main)
+        .into_any_element()
+}
+
+/// Dismissible banner for session-level messages while signed in.
+fn render_message_banner(message: &str, cx: &mut Context<RunDriveApp>) -> AnyElement {
+    let border = cx.theme().border;
+    let muted = cx.theme().muted_foreground;
+    let entity = cx.entity();
+
+    h_flex()
+        .id("message-banner")
+        .w_full()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .border_b_1()
+        .border_color(border)
+        .child(Label::new(message).flex_1().min_w_0())
         .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .border_l_1()
-                .border_color(border)
-                .child(render_toolbar(app, cx))
-                .child(div().flex_1().min_h_0().child(content))
-                .child(render_status_bar(app, cx)),
+            Button::new("dismiss-message")
+                .ghost()
+                .icon(IconName::Close)
+                .tooltip("Dismiss")
+                .accessibility_label("Dismiss message")
+                .on_click(move |_, _, cx| {
+                    entity.update(cx, |this, cx| this.dismiss_message(cx));
+                }),
         )
+        .text_color(muted)
         .into_any_element()
 }
 
@@ -352,7 +390,23 @@ fn render_status_bar(app: &mut RunDriveApp, cx: &mut Context<RunDriveApp>) -> An
         );
     }
     if let Some(error) = error {
-        bar = bar.right(Label::new(error).text_color(muted));
+        let entity = cx.entity();
+        bar = bar.right(
+            h_flex()
+                .gap_1()
+                .items_center()
+                .child(Label::new(error).text_color(muted))
+                .child(
+                    Button::new("dismiss-queue-error")
+                        .ghost()
+                        .icon(IconName::Close)
+                        .tooltip("Dismiss")
+                        .accessibility_label("Dismiss transfer error")
+                        .on_click(move |_, _, cx| {
+                            entity.update(cx, |this, cx| this.dismiss_queue_error(cx));
+                        }),
+                ),
+        );
     }
 
     bar.into_any_element()

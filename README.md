@@ -15,7 +15,7 @@ The MVP is implemented: OAuth + Secret Service session persistence, Microsoft
 Graph v1.0 browsing with pagination, on-demand download/upload (including
 resumable upload sessions), transfer queue, onboarding, remote browser, transfer
 panel, settings, and a StatusNotifierItem tray. Automated verification is green
-(195 tests). The user confirmed sign-in, browse, download/upload, large upload,
+(250 tests). The user confirmed sign-in, browse, download/upload, large upload,
 create folder, restart restore, and sign-out on Wayland.
 
 Project docs:

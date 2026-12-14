@@ -3,11 +3,12 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use rundrive_application::{AppResult, DownloadSink};
-use rundrive_domain::{AppError, LocalPath};
+use rundrive_domain::{AppError, LocalPath, TransferId};
 
-/// Downloads are streamed into `<destination>.partial` and only renamed after a
-/// successful `finish`. `abort` and `Drop` remove the partial file, so a
-/// cancelled or failed transfer never leaves a half-written target.
+/// Downloads are streamed into a transfer-unique partial file and only renamed
+/// after a successful `finish`. `abort` and `Drop` remove only that transfer's
+/// partial file, so two downloads to the same destination cannot corrupt each
+/// other.
 pub struct PartialFile {
     destination: PathBuf,
     partial: PathBuf,
@@ -15,9 +16,9 @@ pub struct PartialFile {
 }
 
 impl PartialFile {
-    pub fn create(destination: &Path) -> AppResult<Self> {
+    pub fn create(destination: &Path, transfer_id: &TransferId) -> AppResult<Self> {
         let destination = LocalPath::new(destination.to_path_buf())?;
-        let partial = destination.partial_path();
+        let partial = destination.partial_path_for(transfer_id)?;
         let file = OpenOptions::new()
             .write(true)
             .create(true)

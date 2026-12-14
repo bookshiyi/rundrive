@@ -6,6 +6,7 @@ pub mod config;
 pub mod events;
 pub mod fs;
 pub mod graph;
+pub mod http;
 pub mod local_files;
 pub mod logging;
 pub mod runtime;

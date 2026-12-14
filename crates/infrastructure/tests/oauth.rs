@@ -1,9 +1,13 @@
 use std::sync::Arc;
+use std::time::Duration;
 
+use async_trait::async_trait;
 use chrono::Utc;
-use rundrive_domain::{AppError, RefreshToken};
+use rundrive_application::{AccountStore, AppResult, GraphGateway, SecretStore};
+use rundrive_domain::{Account, AccountId, AccountType, AppError, RefreshToken};
 use rundrive_infrastructure::auth::oauth::{OAuthClient, OAuthConfig};
 use rundrive_infrastructure::clock::SystemClock;
+use rundrive_infrastructure::graph::GraphClient;
 use rundrive_infrastructure::token::TokenManager;
 use wiremock::matchers::{body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -16,10 +20,116 @@ fn oauth_config(server: &MockServer) -> OAuthConfig {
     OAuthConfig::with_authority("public-client-id", server.uri())
 }
 
+#[derive(Default)]
+struct FakeSecrets {
+    token: tokio::sync::Mutex<Option<(AccountId, RefreshToken)>>,
+}
+
+#[async_trait]
+impl SecretStore for FakeSecrets {
+    async fn save_refresh_token(
+        &self,
+        account_id: &AccountId,
+        token: &RefreshToken,
+    ) -> AppResult<()> {
+        *self.token.lock().await = Some((account_id.clone(), token.clone()));
+        Ok(())
+    }
+
+    async fn load_refresh_token(&self, account_id: &AccountId) -> AppResult<Option<RefreshToken>> {
+        let guard = self.token.lock().await;
+        Ok(guard
+            .as_ref()
+            .filter(|(stored, _)| stored == account_id)
+            .map(|(_, token)| token.clone()))
+    }
+
+    async fn delete_refresh_token(&self, account_id: &AccountId) -> AppResult<()> {
+        let mut guard = self.token.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|(stored, _)| stored == account_id)
+        {
+            *guard = None;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct FakeAccounts {
+    account: tokio::sync::Mutex<Option<Account>>,
+}
+
+impl FakeAccounts {
+    fn with_account(account: Account) -> Self {
+        Self {
+            account: tokio::sync::Mutex::new(Some(account)),
+        }
+    }
+}
+
+#[async_trait]
+impl AccountStore for FakeAccounts {
+    async fn load(&self) -> AppResult<Option<Account>> {
+        Ok(self.account.lock().await.clone())
+    }
+
+    async fn save(&self, account: &Account) -> AppResult<()> {
+        *self.account.lock().await = Some(account.clone());
+        Ok(())
+    }
+
+    async fn clear(&self) -> AppResult<()> {
+        *self.account.lock().await = None;
+        Ok(())
+    }
+}
+
+fn account() -> Account {
+    Account::new(
+        AccountId::new("account-1").unwrap(),
+        "Ada Lovelace".to_string(),
+        AccountType::Personal,
+        "consumers".to_string(),
+    )
+    .unwrap()
+}
+
+fn client(
+    server: &MockServer,
+    tokens: Arc<TokenManager>,
+    secrets: Arc<FakeSecrets>,
+    accounts: FakeAccounts,
+) -> OAuthClient {
+    OAuthClient::new(
+        reqwest::Client::new(),
+        tokens,
+        oauth_config(server),
+        secrets,
+        Arc::new(accounts),
+    )
+}
+
+fn default_client(server: &MockServer, tokens: Arc<TokenManager>) -> OAuthClient {
+    client(
+        server,
+        tokens,
+        Arc::new(FakeSecrets::default()),
+        FakeAccounts::default(),
+    )
+}
+
 #[test]
 fn authorization_url_uses_pkce_state_and_least_privilege_scopes() {
     let config = OAuthConfig::from_parts("public-client-id", "consumers");
-    let client = OAuthClient::new(reqwest::Client::new(), token_manager(), config);
+    let client = OAuthClient::new(
+        reqwest::Client::new(),
+        token_manager(),
+        config,
+        Arc::new(FakeSecrets::default()),
+        Arc::new(FakeAccounts::default()),
+    );
     let start = client
         .begin_authorization("http://localhost:4321/callback")
         .unwrap();
@@ -79,11 +189,7 @@ async fn restoring_a_session_exchanges_the_refresh_token_and_rotates_it() {
         .await;
 
     let tokens = token_manager();
-    let client = OAuthClient::new(
-        reqwest::Client::new(),
-        tokens.clone(),
-        oauth_config(&server),
-    );
+    let client = default_client(&server, tokens.clone());
     let session = client
         .restore(&RefreshToken::new("refresh-1").unwrap())
         .await
@@ -112,13 +218,167 @@ async fn a_refresh_response_without_a_new_refresh_token_keeps_the_old_one() {
         .await;
 
     let tokens = token_manager();
-    let client = OAuthClient::new(reqwest::Client::new(), tokens, oauth_config(&server));
+    let client = default_client(&server, tokens);
     let session = client
         .restore(&RefreshToken::new("refresh-1").unwrap())
         .await
         .unwrap();
 
     assert_eq!(session.refresh_token.expose_secret(), "refresh-1");
+}
+
+#[tokio::test]
+async fn a_rotated_refresh_token_is_persisted_and_used_by_a_later_restore() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth2/v2.0/token"))
+        .and(body_string_contains("refresh_token=refresh-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "token_type": "Bearer",
+            "access_token": "access-9",
+            "expires_in": 3600,
+            "refresh_token": "refresh-9"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth2/v2.0/token"))
+        .and(body_string_contains("refresh_token=refresh-9"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "token_type": "Bearer",
+            "access_token": "access-10",
+            "expires_in": 3600,
+            "refresh_token": "refresh-10"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let tokens = token_manager();
+    let secrets = Arc::new(FakeSecrets::default());
+    let account = account();
+    let accounts = FakeAccounts::with_account(account.clone());
+    let client = client(&server, tokens.clone(), secrets.clone(), accounts);
+
+    let first = client
+        .restore(&RefreshToken::new("refresh-1").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(first.refresh_token.expose_secret(), "refresh-9");
+    assert_eq!(
+        secrets
+            .load_refresh_token(account.id())
+            .await
+            .unwrap()
+            .unwrap()
+            .expose_secret(),
+        "refresh-9"
+    );
+
+    // Simulate a restart: the access token is gone and the caller reloads the
+    // rotated token from Secret Service.
+    tokens.clear().await;
+    let stored = secrets
+        .load_refresh_token(account.id())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = client.restore(&stored).await.unwrap();
+    assert_eq!(second.refresh_token.expose_secret(), "refresh-10");
+    assert_eq!(tokens.access_token().await.unwrap(), "access-10");
+}
+
+#[tokio::test]
+async fn concurrent_restores_call_the_token_endpoint_once() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth2/v2.0/token"))
+        .and(body_string_contains("refresh_token=refresh-1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(150))
+                .set_body_json(serde_json::json!({
+                    "token_type": "Bearer",
+                    "access_token": "access-9",
+                    "expires_in": 3600,
+                    "refresh_token": "refresh-9"
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let tokens = token_manager();
+    let client = default_client(&server, tokens);
+    let refresh_token = RefreshToken::new("refresh-1").unwrap();
+
+    let (first, second) = tokio::join!(
+        client.restore(&refresh_token),
+        client.restore(&refresh_token)
+    );
+    assert_eq!(first.unwrap().refresh_token.expose_secret(), "refresh-9");
+    assert_eq!(second.unwrap().refresh_token.expose_secret(), "refresh-9");
+}
+
+#[tokio::test]
+async fn two_concurrent_401s_refresh_once_and_both_succeed() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/me"))
+        .and(header("authorization", "Bearer access-1"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            "error": { "code": "InvalidAuthenticationToken", "message": "expired" }
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me"))
+        .and(header("authorization", "Bearer access-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "account-1",
+            "displayName": "Ada Lovelace"
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth2/v2.0/token"))
+        .and(body_string_contains("refresh_token=refresh-1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(200))
+                .set_body_json(serde_json::json!({
+                    "token_type": "Bearer",
+                    "access_token": "access-2",
+                    "expires_in": 3600,
+                    "refresh_token": "refresh-2"
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let tokens = token_manager();
+    tokens
+        .set_tokens(
+            "access-1",
+            Utc::now() + chrono::Duration::hours(1),
+            Some(RefreshToken::new("refresh-1").unwrap()),
+        )
+        .await;
+    let oauth = Arc::new(client(
+        &server,
+        tokens.clone(),
+        Arc::new(FakeSecrets::default()),
+        FakeAccounts::with_account(account()),
+    ));
+    let graph = GraphClient::new(reqwest::Client::new(), tokens, oauth, server.uri());
+
+    let (first, second) = tokio::join!(graph.get_me(), graph.get_me());
+    assert_eq!(first.unwrap().display_name(), "Ada Lovelace");
+    assert_eq!(second.unwrap().display_name(), "Ada Lovelace");
 }
 
 #[tokio::test]
@@ -133,16 +393,56 @@ async fn invalid_grant_maps_to_auth_required() {
         .mount(&server)
         .await;
 
-    let client = OAuthClient::new(
-        reqwest::Client::new(),
-        token_manager(),
-        oauth_config(&server),
-    );
+    let client = default_client(&server, token_manager());
     let result = client
         .restore(&RefreshToken::new("refresh-1").unwrap())
         .await;
 
     assert_eq!(result, Err(AppError::AuthRequired));
+}
+
+#[tokio::test]
+async fn temporarily_unavailable_is_busy_not_auth_required() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth2/v2.0/token"))
+        .respond_with(ResponseTemplate::new(503).set_body_json(serde_json::json!({
+            "error": "temporarily_unavailable",
+            "error_description": "AADSTS90033: The service is temporarily unavailable"
+        })))
+        .mount(&server)
+        .await;
+
+    let client = default_client(&server, token_manager());
+    let result = client
+        .restore(&RefreshToken::new("refresh-1").unwrap())
+        .await;
+
+    assert_eq!(
+        result,
+        Err(AppError::Busy {
+            retry_after_secs: None
+        })
+    );
+    assert!(!matches!(&result, Err(AppError::AuthRequired)));
+}
+
+#[tokio::test]
+async fn a_503_with_an_unparseable_body_is_a_network_error_not_auth_required() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth2/v2.0/token"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+
+    let client = default_client(&server, token_manager());
+    let result = client
+        .restore(&RefreshToken::new("refresh-1").unwrap())
+        .await;
+
+    assert!(matches!(result, Err(AppError::Network(_))), "{result:?}");
+    assert!(!matches!(&result, Err(AppError::AuthRequired)));
 }
 
 #[tokio::test]

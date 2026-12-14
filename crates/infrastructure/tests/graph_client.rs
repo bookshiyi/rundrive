@@ -1,10 +1,13 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use rundrive_application::{AppResult, CancelToken, ChunkOutcome, DownloadSink, GraphGateway};
-use rundrive_domain::{AppError, DriveId, ItemId, ItemName, RefreshToken};
+use rundrive_application::{
+    AppResult, CancelToken, ChunkOutcome, DownloadSink, GraphGateway, ListChildrenRequest,
+};
+use rundrive_domain::{AppError, DriveId, ItemId, ItemName, PageToken, RefreshToken};
 use rundrive_infrastructure::auth::TokenRefresher;
 use rundrive_infrastructure::graph::GraphClient;
 use rundrive_infrastructure::token::TokenManager;
@@ -51,7 +54,7 @@ impl FakeRefresher {
 
 #[async_trait]
 impl TokenRefresher for FakeRefresher {
-    async fn refresh_access_token(&self) -> AppResult<()> {
+    async fn refresh_access_token(&self, _rejected: Option<&str>) -> AppResult<()> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.tokens
             .set_tokens(
@@ -406,6 +409,7 @@ async fn simple_upload_puts_the_content_and_parses_the_item() {
     let server = MockServer::start().await;
     Mock::given(method("PUT"))
         .and(path("/me/drive/items/folder-1:/hello%20world.txt:/content"))
+        .and(query_param("@microsoft.graph.conflictBehavior", "rename"))
         .and(header("authorization", "Bearer access-1"))
         .and(header("content-type", "application/octet-stream"))
         .respond_with(ResponseTemplate::new(201).set_body_json(item_json(
@@ -725,7 +729,7 @@ async fn refresh_that_cannot_obtain_a_token_surfaces_auth_required() {
     struct Failing;
     #[async_trait]
     impl TokenRefresher for Failing {
-        async fn refresh_access_token(&self) -> AppResult<()> {
+        async fn refresh_access_token(&self, _rejected: Option<&str>) -> AppResult<()> {
             Err(AppError::AuthRequired)
         }
     }
@@ -748,7 +752,7 @@ async fn download_is_not_attempted_when_the_token_is_missing() {
     struct Failing;
     #[async_trait]
     impl TokenRefresher for Failing {
-        async fn refresh_access_token(&self) -> AppResult<()> {
+        async fn refresh_access_token(&self, _rejected: Option<&str>) -> AppResult<()> {
             Err(AppError::AuthRequired)
         }
     }
@@ -774,4 +778,327 @@ async fn download_is_not_attempted_when_the_token_is_missing() {
             .await,
         Err(AppError::AuthRequired)
     );
+}
+
+/// A refresher that must never be called: these tests install a valid token.
+struct NeverRefresher;
+
+#[async_trait]
+impl TokenRefresher for NeverRefresher {
+    async fn refresh_access_token(&self, _rejected: Option<&str>) -> AppResult<()> {
+        Err(AppError::AuthRequired)
+    }
+}
+
+async fn client_with_http(base: impl Into<String>, http: reqwest::Client) -> GraphClient {
+    let tokens = Arc::new(TokenManager::new(Arc::new(
+        rundrive_infrastructure::clock::SystemClock,
+    )));
+    tokens
+        .set_tokens("access-1", Utc::now() + chrono::Duration::hours(1), None)
+        .await;
+    GraphClient::new(http, tokens, Arc::new(NeverRefresher), base)
+}
+
+fn recording_sink() -> RecordingSink {
+    RecordingSink {
+        bytes: Vec::new(),
+        finished: false,
+        aborted: false,
+    }
+}
+
+/// Minimal HTTP/1.1 server that writes a body in chunks with a pause between
+/// them. Total transfer time can exceed `read_timeout` while every gap stays
+/// below it.
+fn spawn_streaming_server(chunks: Vec<Vec<u8>>, delay: Duration) -> String {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut request = [0u8; 2048];
+        let _ = std::io::Read::read(&mut stream, &mut request);
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        if std::io::Write::write_all(
+            &mut stream,
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .is_err()
+        {
+            return;
+        }
+        for chunk in chunks {
+            if std::io::Write::write_all(&mut stream, &chunk).is_err() {
+                return;
+            }
+            let _ = std::io::Write::flush(&mut stream);
+            std::thread::sleep(delay);
+        }
+    });
+    format!("http://{address}")
+}
+
+/// Accepts a TCP connection and closes it without any HTTP response, which
+/// produces a reqwest error that would normally render the request URL.
+fn spawn_dropping_server() -> String {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut request = [0u8; 2048];
+            let _ = std::io::Read::read(&mut stream, &mut request);
+        }
+    });
+    format!("http://{address}")
+}
+
+#[tokio::test]
+async fn a_slow_body_is_not_cut_off_by_a_total_request_timeout() {
+    // 8 chunks * 16 bytes, 150 ms apart: ~1.2 s of wall time.
+    let base = spawn_streaming_server(vec![vec![b'x'; 16]; 8], Duration::from_millis(150));
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_millis(500))
+        .build()
+        .unwrap();
+    let client = client_with_http(base, http).await;
+    let mut sink = recording_sink();
+
+    let started = std::time::Instant::now();
+    let bytes = client
+        .download(
+            &DriveId::new("drive-1").unwrap(),
+            &ItemId::new("file-1").unwrap(),
+            &mut sink,
+            &CancelToken::new(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(bytes, 128);
+    assert_eq!(sink.bytes.len(), 128);
+    assert!(
+        started.elapsed() > Duration::from_millis(500),
+        "the transfer must outlive the read timeout in total: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn an_idle_body_is_cut_off_by_the_read_timeout() {
+    let base = spawn_streaming_server(
+        vec![vec![b'x'; 4], vec![b'y'; 4]],
+        Duration::from_millis(1200),
+    );
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_millis(300))
+        .build()
+        .unwrap();
+    let client = client_with_http(base, http).await;
+    let mut sink = recording_sink();
+
+    let result = client
+        .download(
+            &DriveId::new("drive-1").unwrap(),
+            &ItemId::new("file-1").unwrap(),
+            &mut sink,
+            &CancelToken::new(),
+        )
+        .await;
+
+    assert!(matches!(result, Err(AppError::Network(_))), "{result:?}");
+}
+
+#[tokio::test]
+async fn a_416_chunk_reports_the_next_offset_so_the_upload_can_resume() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/upload/session-1"))
+        .respond_with(ResponseTemplate::new(416).set_body_json(serde_json::json!({
+            "nextExpectedRanges": ["12345-"]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (client, _, _) = test_client(&server).await;
+    let session =
+        rundrive_application::UploadSession::new(format!("{}/upload/session-1", server.uri()));
+    let outcome = client
+        .upload_chunk(&session, 0, 20000, &[0u8; 4])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        ChunkOutcome::InProgress {
+            next_offset: Some(12345)
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_416_chunk_without_a_range_restarts_the_upload_session() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/upload/session-1"))
+        .respond_with(ResponseTemplate::new(416))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (client, _, _) = test_client(&server).await;
+    let session =
+        rundrive_application::UploadSession::new(format!("{}/upload/session-1", server.uri()));
+
+    assert_eq!(
+        client.upload_chunk(&session, 0, 4, &[0u8; 4]).await,
+        Err(AppError::UploadSessionExpired)
+    );
+}
+
+#[tokio::test]
+async fn a_502_with_retry_after_maps_to_busy() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/me"))
+        .respond_with(
+            ResponseTemplate::new(502)
+                .insert_header("Retry-After", "3")
+                .set_body_json(serde_json::json!({
+                    "error": { "code": "badGateway", "message": "upstream failed" }
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (client, _, _) = test_client(&server).await;
+    assert_eq!(
+        client.get_me().await,
+        Err(AppError::Busy {
+            retry_after_secs: Some(3)
+        })
+    );
+}
+
+#[tokio::test]
+async fn server_errors_500_and_504_map_to_busy_without_retry_after() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/me"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive"))
+        .respond_with(ResponseTemplate::new(504))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (client, _, _) = test_client(&server).await;
+    assert_eq!(
+        client.get_me().await,
+        Err(AppError::Busy {
+            retry_after_secs: None
+        })
+    );
+    assert_eq!(
+        client.get_default_drive().await,
+        Err(AppError::Busy {
+            retry_after_secs: None
+        })
+    );
+}
+
+#[tokio::test]
+async fn an_untrusted_next_link_is_rejected_without_sending_a_request() {
+    let server = MockServer::start().await;
+    let (client, _, _) = test_client(&server).await;
+
+    let result = client
+        .list_children(ListChildrenRequest {
+            drive_id: DriveId::new("drive-1").unwrap(),
+            folder_id: None,
+            page: Some(PageToken::new("http://evil.example/next").unwrap()),
+        })
+        .await;
+
+    assert!(matches!(result, Err(AppError::Protocol(_))), "{result:?}");
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "no bearer token may be sent to an untrusted host"
+    );
+}
+
+#[tokio::test]
+async fn upload_chunk_errors_do_not_leak_the_pre_authenticated_url() {
+    let base = spawn_dropping_server();
+    let client = client_with_http(format!("{base}/v1.0"), reqwest::Client::new()).await;
+    let session = rundrive_application::UploadSession::new(format!(
+        "{base}/upload/session-1?tempauth=SECRET"
+    ));
+
+    let error = client
+        .upload_chunk(&session, 0, 4, &[0u8; 4])
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(!error.contains("SECRET"), "the SAS secret leaked: {error}");
+    assert!(!error.contains("tempauth"), "the SAS URL leaked: {error}");
+}
+
+#[tokio::test]
+async fn cancelling_an_upload_session_does_not_leak_the_pre_authenticated_url() {
+    let base = spawn_dropping_server();
+    let client = client_with_http(format!("{base}/v1.0"), reqwest::Client::new()).await;
+    let session = rundrive_application::UploadSession::new(format!(
+        "{base}/upload/session-1?tempauth=SECRET"
+    ));
+
+    let error = client
+        .cancel_upload_session(&session)
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(!error.contains("SECRET"), "the SAS secret leaked: {error}");
+    assert!(!error.contains("tempauth"), "the SAS URL leaked: {error}");
+}
+
+#[tokio::test]
+async fn a_download_redirect_failure_does_not_leak_the_pre_authenticated_url() {
+    let secret_target = spawn_dropping_server();
+    let server = MockServer::start().await;
+    let location = format!("{secret_target}/download?tempauth=SECRET");
+    Mock::given(method("GET"))
+        .and(path("/me/drive/items/file-1/content"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", location.as_str()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (client, _, _) = test_client(&server).await;
+    let mut sink = recording_sink();
+    let error = client
+        .download(
+            &DriveId::new("drive-1").unwrap(),
+            &ItemId::new("file-1").unwrap(),
+            &mut sink,
+            &CancelToken::new(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(!error.contains("SECRET"), "the SAS secret leaked: {error}");
+    assert!(!error.contains("tempauth"), "the SAS URL leaked: {error}");
 }

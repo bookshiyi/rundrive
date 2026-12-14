@@ -11,6 +11,7 @@ use rundrive_application::{
 use rundrive_domain::{
     AppError, Drive, DriveId, DriveItem, FolderPage, ItemId, ItemName, UserProfile,
 };
+use url::Url;
 
 use crate::auth::TokenRefresher;
 use crate::graph::dto::{
@@ -56,22 +57,47 @@ impl GraphClient {
                     if refreshed {
                         return Err(AppError::AuthRequired);
                     }
-                    self.refresher.refresh_access_token().await?;
+                    self.refresher.refresh_access_token(None).await?;
                     refreshed = true;
                     continue;
                 }
             };
             let response = build()
-                .bearer_auth(token)
+                .bearer_auth(&token)
                 .send()
                 .await
                 .map_err(map_reqwest)?;
             if response.status() == StatusCode::UNAUTHORIZED && !refreshed {
                 refreshed = true;
-                self.refresher.refresh_access_token().await?;
+                self.refresher
+                    .refresh_access_token(Some(token.as_str()))
+                    .await?;
                 continue;
             }
             return check_status(response).await;
+        }
+    }
+
+    /// A page token is an opaque URL produced by Graph. Following it with the
+    /// bearer token would also hand the token to any host the token string
+    /// names, so the scheme, host, and port must match the configured Graph
+    /// base before a request is sent.
+    fn ensure_trusted_page_url(&self, url: &str) -> AppResult<()> {
+        let base = Url::parse(&self.base_url).map_err(|_| {
+            AppError::Configuration("the configured Graph base URL is not a valid URL")
+        })?;
+        let page = Url::parse(url)
+            .map_err(|_| AppError::Protocol("the paging link is not a valid URL".to_string()))?;
+        let trusted = page.scheme() == base.scheme()
+            && page.host_str() == base.host_str()
+            && page.port_or_known_default() == base.port_or_known_default();
+        if trusted {
+            Ok(())
+        } else {
+            tracing::warn!("refused to follow a paging link outside the Graph host");
+            Err(AppError::Protocol(
+                "refusing to follow a paging link outside the Graph host".to_string(),
+            ))
         }
     }
 }
@@ -120,6 +146,7 @@ impl GraphGateway for GraphClient {
         let response = match &request.page {
             Some(page) => {
                 let url = page.as_str().to_string();
+                self.ensure_trusted_page_url(&url)?;
                 self.send_authorized(|| self.http.get(&url)).await?
             }
             None => {
@@ -178,6 +205,9 @@ impl GraphGateway for GraphClient {
             .send_authorized(|| {
                 self.http
                     .put(&url)
+                    // Match the upload-session and folder-create paths: an
+                    // existing item is renamed instead of silently replaced.
+                    .query(&[("@microsoft.graph.conflictBehavior", "rename")])
                     .header(CONTENT_TYPE, "application/octet-stream")
                     .body(data.clone())
             })
@@ -228,6 +258,21 @@ impl GraphGateway for GraphClient {
 
         match response.status() {
             StatusCode::NOT_FOUND => Err(AppError::UploadSessionExpired),
+            // A 416 means the offset this client sent is no longer where the
+            // session expects data (for example after a retry). Graph reports
+            // the range that is still needed; resuming from it is cheaper than
+            // throwing the whole session away.
+            StatusCode::RANGE_NOT_SATISFIABLE => {
+                match decode_json::<ChunkProgressDto>(response).await {
+                    Ok(dto) => match dto.next_offset() {
+                        Some(next_offset) => Ok(ChunkOutcome::InProgress {
+                            next_offset: Some(next_offset),
+                        }),
+                        None => Err(AppError::UploadSessionExpired),
+                    },
+                    Err(_) => Err(AppError::UploadSessionExpired),
+                }
+            }
             status if status == StatusCode::ACCEPTED => {
                 let dto: ChunkProgressDto = decode_json(response).await?;
                 Ok(ChunkOutcome::InProgress {
@@ -306,7 +351,10 @@ async fn check_status(response: reqwest::Response) -> AppResult<reqwest::Respons
         StatusCode::CONFLICT => Err(AppError::Conflict(detail)),
         status
             if status == StatusCode::TOO_MANY_REQUESTS
+                || status == StatusCode::INTERNAL_SERVER_ERROR
+                || status == StatusCode::BAD_GATEWAY
                 || status == StatusCode::SERVICE_UNAVAILABLE
+                || status == StatusCode::GATEWAY_TIMEOUT
                 || status.as_u16() == 509 =>
         {
             Err(AppError::Busy {
@@ -341,6 +389,11 @@ fn truncate(value: &str, max: usize) -> String {
 }
 
 fn map_reqwest(error: reqwest::Error) -> AppError {
+    // Pre-authenticated download/upload URLs (`tempauth`, SAS tokens) embed a
+    // bearer-like secret in the query string. `reqwest::Error` renders the
+    // request URL in `Display`, so strip it before the error can reach
+    // `Transfer.error`, the UI, or the logs.
+    let error = error.without_url();
     if error.is_timeout() {
         AppError::Network("request timed out".to_string())
     } else if error.is_connect() {

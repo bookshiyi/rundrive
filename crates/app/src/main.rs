@@ -9,7 +9,6 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use gpui_kit::{
@@ -65,7 +64,7 @@ impl AuthGateway for MissingClientIdAuth {
 
 #[async_trait]
 impl TokenRefresher for MissingClientIdAuth {
-    async fn refresh_access_token(&self) -> AppResult<()> {
+    async fn refresh_access_token(&self, _rejected_access_token: Option<&str>) -> AppResult<()> {
         Err(unconfigured_error())
     }
 }
@@ -298,19 +297,29 @@ fn build_services_with_events(
     timer: Arc<dyn Timer>,
 ) -> AppResult<AppServices> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let http = reqwest::Client::builder()
-        .user_agent(concat!("RunDrive/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(300))
-        .connect_timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|error| AppError::Network(error.to_string()))?;
+    // No total request timeout: a download may stream for hours. Connect and
+    // read (idle) timeouts still bound a stalled server.
+    let http = rundrive_infrastructure::http::build_client(concat!(
+        "RunDrive/",
+        env!("CARGO_PKG_VERSION")
+    ))
+    .map_err(|error| AppError::Network(error.to_string()))?;
+
+    let secrets: Arc<dyn SecretStore> = Arc::new(SecretServiceStore::new());
+    let accounts: Arc<dyn AccountStore> = Arc::new(JsonAccountStore::new(paths.account_file()));
 
     let tokens = Arc::new(TokenManager::new(clock.clone()));
     let auth: Arc<dyn AuthGateway>;
     let refresher: Arc<dyn TokenRefresher>;
     match OAuthConfig::from_config(config) {
         Ok(oauth_config) => {
-            let oauth = Arc::new(OAuthClient::new(http.clone(), tokens.clone(), oauth_config));
+            let oauth = Arc::new(OAuthClient::new(
+                http.clone(),
+                tokens.clone(),
+                oauth_config,
+                secrets.clone(),
+                accounts.clone(),
+            ));
             auth = oauth.clone();
             refresher = oauth;
         }
@@ -323,8 +332,6 @@ fn build_services_with_events(
     }
 
     let graph = Arc::new(GraphClient::new(http, tokens, refresher, GRAPH_BASE_URL));
-    let secrets: Arc<dyn SecretStore> = Arc::new(SecretServiceStore::new());
-    let accounts: Arc<dyn AccountStore> = Arc::new(JsonAccountStore::new(paths.account_file()));
     let local_files = Arc::new(LocalFiles::new());
 
     Ok(AppServices::new(
@@ -367,7 +374,10 @@ mod tests {
     async fn unconfigured_auth_reports_a_generic_error_without_configuration_details() {
         let auth = MissingClientIdAuth;
         assert_eq!(auth.sign_in().await, Err(unconfigured_error()));
-        assert_eq!(auth.refresh_access_token().await, Err(unconfigured_error()));
+        assert_eq!(
+            auth.refresh_access_token(None).await,
+            Err(unconfigured_error())
+        );
         assert_eq!(auth.sign_out().await, Ok(()));
 
         let message = unconfigured_error().to_string();

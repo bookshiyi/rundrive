@@ -51,7 +51,7 @@ Latest automated verification:
 cargo fmt --all -- --check                              FMT_OK
 cargo check --workspace                                 CHECK_OK
 cargo clippy --workspace --all-targets -- -D warnings    CLIPPY_OK
-cargo test --workspace                                  195 passed, 0 failed, 1 ignored
+cargo test --workspace                                  250 passed, 0 failed, 1 ignored
 cargo build -p rundrive                                 BUILD_OK
 ldd target/debug/rundrive | grep -i x11                  no output
 timeout 12 ./target/debug/rundrive                      tray started, Intel Vulkan, window created
@@ -305,7 +305,7 @@ cargo fmt --all
 cargo fmt --all -- --check          # exit 0
 cargo check --workspace             # Finished
 cargo clippy --workspace --all-targets -- -D warnings   # Finished, no warnings
-cargo test --workspace              # 195 passed, 0 failed, 1 ignored
+cargo test --workspace              # 250 passed, 0 failed, 1 ignored
 ```
 
 Test breakdown: app 4, application 44 (3 unit + 23 use-case + 18 transfer-queue),
@@ -436,6 +436,126 @@ queued/running/progress/failed/done/cancelled transitions plus
 The UI should read `transfers()` after a queue-changed event, not hold Graph
 state itself. `TransferQueueStatus` includes `paused`, `manually_paused`,
 `rate_limited_until`, `running`, and `max_concurrent` for the status bar.
+
+### Transfer/filesystem/domain review fixes
+
+- Upload-session restart now rewinds progress (`Transfer::rewind`) and cancels
+  the expired session on every early-return path. Test:
+  `expired_session_mid_upload_rewinds_progress_and_cancels_the_old_session`
+  (3 chunks, second restart, exactly 2 sessions, 1 cancellation, final
+  `bytes_done == total`).
+- `UploadSource::seek_to(u64)` was added and `FileSource` implements it with
+  `AsyncSeekExt::seek`. Session uploads seek to the absolute Graph
+  `next_offset` before each read and move progress with
+  `Transfer::set_progress`, so behind-cursor ranges rewind and ahead ranges
+  skip. Test: `upload_session_seeks_the_source_to_the_range_requested_by_graph`
+  records seek positions and validates each sent buffer against
+  `Content-Range` offsets.
+- Download staging is now unique per transfer
+  (`LocalPath::partial_path_for(&TransferId)`,
+  `LocalFileStore::create_sink(path, transfer_id)`,
+  `PartialFile::create(path, transfer_id)`). Tests:
+  `two_transfers_to_one_destination_have_isolated_partials` and
+  `partial_path_is_unique_per_transfer`.
+- `FileSource::read_chunk` fills the whole requested buffer unless EOF; short
+  underlying reads no longer break 320 KiB chunk alignment. Unit test:
+  `read_up_to_fills_chunks_except_at_eof` (one byte per underlying read).
+- Downloads use `Transfer::advance_saturating` and
+  `Transfer::complete_with_bytes` for a stale listing size; uploads stay
+  strict. Test:
+  `download_larger_than_the_listing_completes_with_the_actual_byte_count`
+  (listed 8, streamed 12).
+- `TransferQueue::reset` (called by `AppServices::sign_out`) cancels active
+  tokens, clears every row, and resets pause/rate-limit/running state. Late
+  auth failures for reset ids are converted to `Cancelled` and never re-added.
+  Tests: extended `sign_out_cancels_running_transfers_without_emitting_failed`
+  plus `sign_out_resets_the_queue_and_never_starts_old_queued_jobs`.
+- `ItemName::validate_for_upload` rejects `" * : < > ? / \ |`, trailing dot or
+  space, and reserved device names without tightening listing parsing.
+  `UploadFile` and `CreateFolder` call it. Tests:
+  `listing_names_stay_permissive_but_uploads_reject_onedrive_rules`,
+  `invalid_upload_names_are_rejected_before_touching_disk_or_network`,
+  `create_folder_rejects_names_that_are_invalid_for_onedrive`.
+- Download progress events are throttled to ~1% or 200 ms while terminal events
+  are always emitted. Test: `download_progress_is_throttled_but_always_reports_completion`
+  (1000 one-byte chunks produce <200 updates and a final `Done`).
+
+Verification: `cargo check -p rundrive-domain -p rundrive-application -p
+rundrive-infrastructure --all-targets`, targeted tests (domain 25,
+application 51, infrastructure 81 passed + 1 ignored) and targeted clippy are
+green. Full-workspace
+fmt/check was blocked by concurrent UI/auth edits in this checkout, not by these
+crates.
+
+### UI review fixes
+
+All slices started with failing reducer/UI tests; files touched are
+`crates/ui/src/{app,state,lib}.rs`, `crates/ui/src/views/{shell,transfers,settings}.rs`,
+and `crates/ui/tests/browser_ui_state.rs`.
+
+- Stale folder responses no longer overwrite the current folder.
+  `BrowserState` keeps a monotonic load generation plus an in-flight
+  drive/folder record; navigation, drive changes, and `clear()` invalidate it.
+  `LoadStarted/LoadSucceeded/LoadFailed/RefreshStarted/MoreStarted/MoreSucceeded/MoreFailed`
+  carry the generation and stale actions change nothing (items, next page,
+  status, selection). Tests:
+  `a_stale_root_response_after_navigating_is_ignored`,
+  `a_stale_append_from_folder_a_after_navigating_to_b_is_ignored`,
+  `stale_failure_and_append_failure_are_ignored`,
+  `navigation_invalidates_the_in_flight_generation`,
+  `loading_a_new_drive_invalidates_any_previous_generation`,
+  `re_loading_the_same_drive_does_not_invalidate_the_root_request`.
+- Duplicate restore/sign-in root reads are collapsed. `load_first_page` skips a
+  request already in flight for the same drive/folder, and re-applying the same
+  `DriveLoaded` (returned action + event) no longer invalidates it. Tests:
+  `one_in_flight_load_blocks_a_duplicate_for_the_same_folder`,
+  `re_loading_the_same_drive_does_not_invalidate_the_root_request`.
+- Downloads to an identical destination are rejected while one is queued or
+  running, via the pure `PendingDownloads` reservation helper; the warning says
+  a download to that file is already active. `retain_live` reconciles with the
+  authoritative queue and sign-out clears it. Tests:
+  `a_second_download_to_the_same_destination_is_rejected_until_the_first_finishes`,
+  `pending_destinations_are_reconciled_with_the_authoritative_queue`.
+  Backend dependency documented: the queue snapshot has no destination, so the
+  UI relies on its reservation until the transfer is terminal. The backend now
+  also uses `LocalPath::partial_path_for(&TransferId)` so `.partial` files are
+  unique per transfer regardless.
+- Late cancelled events cannot resurrect queue rows after sign-out:
+  `TransferUpdated` and every `QueueAction` are ignored while not signed in, and
+  `QueueState::clear()` resets rows, error, and status. Test:
+  `a_signed_out_ui_ignores_late_transfer_events_and_queue_refreshes`.
+- Queue errors no longer stick: `QueueAction::Refreshed` clears `last_error`, and
+  the status bar has a dismiss button (`dismiss-queue-error`). Tests:
+  `a_queue_error_is_cleared_by_the_next_refresh_and_can_be_dismissed`,
+  `the_queue_error_is_dismissible_from_the_status_bar`.
+- Settings save race is fixed: `SaveSucceeded { theme }` records exactly the
+  saved theme and re-derives `dirty = current != saved`. Tests:
+  `a_save_that_finishes_after_another_theme_change_keeps_the_newer_choice_dirty`,
+  `a_late_save_does_not_revert_the_choice_in_the_other_order`.
+- The transfer pause button follows `manually_paused`, is labelled/disabled
+  "Rate limited" during a rate-limit pause, and `PauseChanged` no longer clears
+  `rate_limited_until`. Tests:
+  `the_pause_control_follows_manual_pause_and_yields_to_rate_limits`,
+  `resuming_manually_never_clears_an_active_rate_limit`,
+  `the_transfer_pause_control_disables_itself_while_rate_limited`.
+- Settings load failure has its own `SettingsAction::LoadFailed` /
+  `SettingsState::load_error` and the notification says "Could not load
+  settings" instead of "Could not save settings". Tests:
+  `a_settings_load_failure_is_distinct_from_a_save_failure`,
+  `a_settings_load_failure_is_not_reported_as_a_save_failure`.
+- `UiState::message` is now a dismissible banner in the shell
+  (`DismissMessage`); the existing notification stays. Test:
+  `the_session_message_banner_is_visible_and_dismissible`.
+- Upload and New Folder names now call `ItemName::validate_for_upload()`.
+  Invalid upload names go into the existing skipped bucket without reaching
+  `enqueue_upload`; folder creation reports the existing failure notification.
+  Tests: `an_invalid_upload_name_is_reported_as_skipped_not_enqueued`,
+  `folder_names_use_the_stricter_upload_rules`.
+
+UI review verification: `cargo fmt --all`, `cargo check --workspace`,
+`cargo clippy --workspace --all-targets -- -D warnings`, and
+`cargo test --workspace` are green (250 passed, 1 ignored) after the backend
+transfer/auth changes landed.
 
 ## Next step
 
