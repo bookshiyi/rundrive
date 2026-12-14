@@ -9,6 +9,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     label::Label,
+    progress::Progress,
     v_flex,
 };
 use gpui_kit::{
@@ -16,7 +17,8 @@ use gpui_kit::{
 };
 
 use crate::app::RunDriveApp;
-use crate::state::ThemeChoice;
+use crate::components::format::format_bytes;
+use crate::state::{ThemeChoice, UpdateStatus};
 
 pub fn render(
     app: &mut RunDriveApp,
@@ -40,6 +42,96 @@ pub fn render(
     let save_error = app.state().settings().save_error().map(str::to_string);
     let note = app.state().settings().note().map(str::to_string);
     let version = app.environment().version.clone();
+    let update_status = app.state().update().status().clone();
+    let update_info = app.state().update().info().cloned();
+    let can_check = app.state().update().can_check();
+    let can_install = app.state().update().can_install();
+
+    let mut updates = v_flex()
+        .gap_2()
+        .p_4()
+        .rounded_md()
+        .border_1()
+        .border_color(border)
+        .child(Label::new("Updates").text_lg());
+
+    let status_line = match &update_status {
+        UpdateStatus::Idle => {
+            format!("RunDrive {version} is installed. Updates are checked at startup.")
+        }
+        UpdateStatus::Checking => "Checking for updates…".to_string(),
+        UpdateStatus::Available => update_info
+            .as_ref()
+            .map(|info| format!("Version {} is available.", info.version()))
+            .unwrap_or_else(|| "An update is available.".to_string()),
+        UpdateStatus::UpToDate => "You are up to date.".to_string(),
+        UpdateStatus::Downloading { downloaded, total } => match total {
+            Some(total) if *total > 0 => format!(
+                "Downloading {} of {}…",
+                format_bytes(*downloaded),
+                format_bytes(*total)
+            ),
+            _ => format!("Downloading {}…", format_bytes(*downloaded)),
+        },
+        UpdateStatus::Installed => "Update installed. Restarting RunDrive…".to_string(),
+        UpdateStatus::CheckFailed(error) => format!("Could not check for updates: {error}"),
+        UpdateStatus::InstallFailed(error) => format!("Could not install the update: {error}"),
+    };
+    let status_color = match &update_status {
+        UpdateStatus::CheckFailed(_) | UpdateStatus::InstallFailed(_) => danger,
+        _ => muted,
+    };
+    updates = updates.child(Label::new(status_line).text_xs().text_color(status_color));
+
+    if let UpdateStatus::Downloading { downloaded, total } = update_status {
+        let percent = total
+            .filter(|total| *total > 0)
+            .map(|total| (downloaded as f32 / total as f32) * 100.0)
+            .unwrap_or(0.0);
+        updates = updates.child(if total.is_some() {
+            Progress::new("update-progress").value(percent).w_full()
+        } else {
+            Progress::new("update-progress").loading(true).w_full()
+        });
+    }
+
+    if let Some(info) = update_info.as_ref() {
+        if let Some(date) = info.date() {
+            updates = updates.child(
+                Label::new(format!("Published {date}"))
+                    .text_xs()
+                    .text_color(muted),
+            );
+        }
+        if let Some(url) = info.notes_url().map(str::to_string) {
+            updates = updates.child(
+                Button::new("update-notes")
+                    .compact()
+                    .label("View release notes")
+                    .on_click(move |_, _, cx| cx.open_url(&url)),
+            );
+        }
+    }
+
+    let mut update_buttons = h_flex().gap_2();
+    update_buttons = update_buttons.child(
+        Button::new("update-check")
+            .secondary()
+            .label("Check for updates")
+            .disabled(!can_check)
+            .on_click(cx.listener(|this, _, _window, cx| {
+                this.start_update_check(true, cx);
+            })),
+    );
+    if can_install {
+        update_buttons = update_buttons.child(
+            Button::new("update-install")
+                .primary()
+                .label("Download and update")
+                .on_click(cx.listener(|this, _, _window, cx| this.install_update(cx))),
+        );
+    }
+    updates = updates.child(update_buttons);
 
     let about = v_flex()
         .gap_1()
@@ -144,6 +236,7 @@ pub fn render(
                         .text_color(success)
                 })),
         )
+        .child(updates)
         .child(about)
         .child(
             h_flex().gap_2().justify_end().child(

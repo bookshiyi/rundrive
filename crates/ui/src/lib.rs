@@ -14,6 +14,6 @@ pub use rundrive_application::TaskSpawner;
 pub use state::{
     BrowserAction, BrowserState, FolderStatus, PendingDownloads, QueueAction, QueueState,
     QueueStatus, Screen, SessionStatus, SettingsAction, SettingsState, ThemeChoice, UiAction,
-    UiState,
+    UiState, UpdateAction, UpdateState, UpdateStatus,
 };
 pub use tray::{TrayAction, UiCommand};

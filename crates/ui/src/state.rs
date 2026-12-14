@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use rundrive_application::{AppEvent, TransferQueueStatus, TransferSnapshot};
+use rundrive_application::{AppEvent, TransferQueueStatus, TransferSnapshot, UpdateInfo};
 use rundrive_domain::{
     Account, Drive, DriveId, DriveItem, ItemId, LocalPath, PageToken, Transfer, TransferId,
     TransferState,
@@ -653,6 +653,17 @@ impl QueueState {
             .count()
     }
 
+    /// True when an update restart would interrupt work (queued, running, or
+    /// paused transfers). Failed transfers do not block an update.
+    pub fn has_active_transfers(&self) -> bool {
+        self.transfers.iter().any(|transfer| {
+            !matches!(
+                transfer.state,
+                TransferState::Done | TransferState::Cancelled | TransferState::Failed
+            )
+        })
+    }
+
     pub fn has_finished(&self) -> bool {
         self.transfers.iter().any(|transfer| {
             matches!(
@@ -898,6 +909,147 @@ impl SettingsState {
 }
 
 // ---------------------------------------------------------------------------
+// In-app updates
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateStatus {
+    /// No check has run yet, or an automatic check found nothing.
+    #[default]
+    Idle,
+    Checking,
+    Available,
+    UpToDate,
+    Downloading {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Installed,
+    CheckFailed(String),
+    InstallFailed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateAction {
+    /// A startup or manual check began. Manual failures stay visible; automatic
+    /// failures are silent so a flaky network never blocks the app.
+    CheckStarted {
+        manual: bool,
+    },
+    Available(UpdateInfo),
+    UpToDate,
+    CheckFailed(String),
+    InstallStarted,
+    Progress {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Installed,
+    InstallFailed(String),
+}
+
+/// Pure update view model: the known release, the current step, and whether a
+/// failure came from a manual check.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UpdateState {
+    status: UpdateStatus,
+    info: Option<UpdateInfo>,
+    manual: bool,
+}
+
+impl UpdateState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn status(&self) -> &UpdateStatus {
+        &self.status
+    }
+
+    pub fn info(&self) -> Option<&UpdateInfo> {
+        self.info.as_ref()
+    }
+
+    /// A known release, unless a check or install is currently running.
+    pub fn has_known_update(&self) -> bool {
+        self.info.is_some() && !self.is_busy()
+    }
+
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self.status,
+            UpdateStatus::Checking | UpdateStatus::Downloading { .. } | UpdateStatus::Installed
+        )
+    }
+
+    /// True once the archive is downloading or being put in place. Unlike
+    /// [`is_busy`](Self::is_busy), this excludes a cheap manifest check.
+    pub fn is_installing(&self) -> bool {
+        matches!(
+            self.status,
+            UpdateStatus::Downloading { .. } | UpdateStatus::Installed
+        )
+    }
+
+    pub fn can_check(&self) -> bool {
+        !self.is_busy()
+    }
+
+    pub fn can_install(&self) -> bool {
+        self.info.is_some() && !self.is_busy()
+    }
+
+    pub fn apply(&mut self, action: UpdateAction) {
+        match action {
+            UpdateAction::CheckStarted { manual } => {
+                self.manual = manual;
+                self.status = UpdateStatus::Checking;
+            }
+            UpdateAction::Available(info) => {
+                self.info = Some(info);
+                self.status = UpdateStatus::Available;
+                self.manual = false;
+            }
+            UpdateAction::UpToDate => {
+                // A previous "available" release is stale once the manifest no
+                // longer lists it as newer.
+                self.info = None;
+                self.status = if self.manual {
+                    UpdateStatus::UpToDate
+                } else {
+                    UpdateStatus::Idle
+                };
+                self.manual = false;
+            }
+            UpdateAction::CheckFailed(message) => {
+                self.status = if self.manual {
+                    UpdateStatus::CheckFailed(message)
+                } else {
+                    UpdateStatus::Idle
+                };
+                self.manual = false;
+            }
+            UpdateAction::InstallStarted => {
+                self.manual = false;
+                self.status = UpdateStatus::Downloading {
+                    downloaded: 0,
+                    total: None,
+                };
+            }
+            UpdateAction::Progress { downloaded, total } => {
+                self.status = UpdateStatus::Downloading { downloaded, total };
+            }
+            UpdateAction::Installed => {
+                self.status = UpdateStatus::Installed;
+            }
+            UpdateAction::InstallFailed(message) => {
+                self.status = UpdateStatus::InstallFailed(message);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Top-level UI state
 // ---------------------------------------------------------------------------
 
@@ -919,6 +1071,7 @@ pub enum UiAction {
     Browser(BrowserAction),
     Queue(QueueAction),
     Settings(SettingsAction),
+    Update(UpdateAction),
     DismissMessage,
 }
 
@@ -937,6 +1090,7 @@ pub struct UiState {
     browser: BrowserState,
     queue: QueueState,
     settings: SettingsState,
+    update: UpdateState,
 }
 
 impl Default for UiState {
@@ -951,6 +1105,7 @@ impl Default for UiState {
             browser: BrowserState::new(),
             queue: QueueState::new(),
             settings: SettingsState::new(),
+            update: UpdateState::new(),
         }
     }
 }
@@ -1025,6 +1180,14 @@ impl UiState {
 
     pub fn settings_mut(&mut self) -> &mut SettingsState {
         &mut self.settings
+    }
+
+    pub fn update(&self) -> &UpdateState {
+        &self.update
+    }
+
+    pub fn update_mut(&mut self) -> &mut UpdateState {
+        &mut self.update
     }
 
     pub fn is_busy(&self) -> bool {
@@ -1143,6 +1306,7 @@ impl UiState {
                 self.queue.apply(action);
             }
             UiAction::Settings(action) => self.settings.apply(action),
+            UiAction::Update(action) => self.update.apply(action),
             UiAction::DismissMessage => self.message = None,
         }
     }
@@ -1305,5 +1469,140 @@ mod tests {
         assert!(state.drive().is_some());
         state.apply_event(&AppEvent::SignedOut);
         assert!(!state.is_signed_in());
+    }
+
+    fn update_info() -> UpdateInfo {
+        UpdateInfo::new(
+            "0.2.0",
+            Some("2026-12-14T00:00:00Z".to_string()),
+            Some("https://github.com/bookshiyi/rundrive/releases/tag/v0.2.0".to_string()),
+        )
+    }
+
+    #[test]
+    fn an_available_update_is_installed_in_place() {
+        let mut state = UiState::new();
+        state.apply(UiAction::Update(UpdateAction::CheckStarted {
+            manual: true,
+        }));
+        assert_eq!(state.update().status(), &UpdateStatus::Checking);
+        assert!(!state.update().can_check());
+
+        state.apply(UiAction::Update(UpdateAction::Available(update_info())));
+        assert_eq!(state.update().status(), &UpdateStatus::Available);
+        assert!(state.update().has_known_update());
+        assert!(state.update().can_install());
+
+        state.apply(UiAction::Update(UpdateAction::InstallStarted));
+        assert!(matches!(
+            state.update().status(),
+            UpdateStatus::Downloading { downloaded: 0, .. }
+        ));
+        assert!(!state.update().can_install());
+
+        state.apply(UiAction::Update(UpdateAction::Progress {
+            downloaded: 50,
+            total: Some(100),
+        }));
+        assert_eq!(
+            state.update().status(),
+            &UpdateStatus::Downloading {
+                downloaded: 50,
+                total: Some(100)
+            }
+        );
+
+        state.apply(UiAction::Update(UpdateAction::Installed));
+        assert_eq!(state.update().status(), &UpdateStatus::Installed);
+        assert!(state.update().is_busy());
+    }
+
+    #[test]
+    fn automatic_check_failures_stay_silent_but_manual_ones_show() {
+        let mut state = UiState::new();
+        state.apply(UiAction::Update(UpdateAction::CheckStarted {
+            manual: false,
+        }));
+        state.apply(UiAction::Update(UpdateAction::CheckFailed(
+            "offline".to_string(),
+        )));
+        assert_eq!(state.update().status(), &UpdateStatus::Idle);
+
+        state.apply(UiAction::Update(UpdateAction::CheckStarted {
+            manual: true,
+        }));
+        state.apply(UiAction::Update(UpdateAction::CheckFailed(
+            "offline".to_string(),
+        )));
+        assert_eq!(
+            state.update().status(),
+            &UpdateStatus::CheckFailed("offline".to_string())
+        );
+        assert!(state.update().can_check());
+    }
+
+    #[test]
+    fn a_manual_up_to_date_check_is_reported() {
+        let mut state = UiState::new();
+        state.apply(UiAction::Update(UpdateAction::CheckStarted {
+            manual: false,
+        }));
+        state.apply(UiAction::Update(UpdateAction::Available(update_info())));
+        state.apply(UiAction::Update(UpdateAction::CheckStarted {
+            manual: true,
+        }));
+        state.apply(UiAction::Update(UpdateAction::UpToDate));
+        assert_eq!(state.update().status(), &UpdateStatus::UpToDate);
+        assert!(state.update().info().is_none());
+        assert!(!state.update().has_known_update());
+    }
+
+    #[test]
+    fn install_failure_keeps_the_release_visible_for_a_retry() {
+        let mut state = UiState::new();
+        state.apply(UiAction::Update(UpdateAction::Available(update_info())));
+        state.apply(UiAction::Update(UpdateAction::InstallStarted));
+        state.apply(UiAction::Update(UpdateAction::InstallFailed(
+            "not writable".to_string(),
+        )));
+        assert_eq!(
+            state.update().status(),
+            &UpdateStatus::InstallFailed("not writable".to_string())
+        );
+        assert!(state.update().has_known_update());
+        assert!(state.update().can_install());
+    }
+
+    #[test]
+    fn active_transfers_block_an_update_but_failed_ones_do_not() {
+        fn transfer(id: &str) -> Transfer {
+            Transfer::new(
+                TransferId::new(id).unwrap(),
+                TransferDirection::Upload,
+                None,
+                ItemName::new("file.bin").unwrap(),
+                10,
+            )
+        }
+
+        let mut queue = QueueState::new();
+        let mut running = transfer("t1");
+        running.start().unwrap();
+        queue.apply(QueueAction::Updated(running));
+        assert!(queue.has_active_transfers());
+
+        queue.clear();
+        let mut failed = transfer("t2");
+        failed.start().unwrap();
+        failed.fail("offline").unwrap();
+        queue.apply(QueueAction::Updated(failed));
+        assert!(!queue.has_active_transfers());
+
+        queue.clear();
+        let mut done = transfer("t3");
+        done.start().unwrap();
+        done.complete().unwrap();
+        queue.apply(QueueAction::Updated(done));
+        assert!(!queue.has_active_transfers());
     }
 }

@@ -104,12 +104,50 @@ fn render_sidebar(app: &mut RunDriveApp, cx: &mut Context<RunDriveApp>) -> AnyEl
         .quota_text()
         .unwrap_or_else(|| "Quota unavailable".to_string());
     let active_transfers = app.state().queue().active_count();
+    let update_info = app.state().update().info().cloned();
+    let update_ready = app.state().update().has_known_update();
+    let update_busy = app.state().update().is_installing();
 
     let entity = cx.entity();
     let to_files = entity.clone();
     let to_transfers = entity.clone();
     let to_settings = entity.clone();
+    let to_update = entity.clone();
     let toggle = entity;
+
+    let update_control: Option<AnyElement> = if update_ready {
+        let label = update_info
+            .as_ref()
+            .map(|info| format!("Update to v{}", info.version()))
+            .unwrap_or_else(|| "Update available".to_string());
+        let button = Button::new("sidebar-update")
+            .ghost()
+            .compact()
+            .accessibility_label("Update RunDrive")
+            .tooltip("Update available")
+            .on_click(move |_, _, cx| {
+                to_update.update(cx, |this, cx| this.show_screen(Screen::Settings, cx));
+            });
+        let button = if collapsed {
+            button.icon(IconName::ArrowUp)
+        } else {
+            button
+                .w_full()
+                .justify_start()
+                .child(Icon::new(IconName::ArrowUp).small())
+                .child(div().min_w_0().truncate().child(label))
+        };
+        Some(button.into_any_element())
+    } else if update_busy && !collapsed {
+        Some(
+            Label::new("Updating RunDrive…")
+                .text_xs()
+                .text_color(muted)
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
 
     // The Sidebar already pads its header/footer (px_3 expanded, px_2 collapsed),
     // so the content below must not add its own padding: the collapsed width is
@@ -151,6 +189,7 @@ fn render_sidebar(app: &mut RunDriveApp, cx: &mut Context<RunDriveApp>) -> AnyEl
             .pt_2()
             .border_t_1()
             .border_color(border)
+            .children(update_control)
             .child(account_button(to_settings, None))
             .into_any_element()
     } else {
@@ -159,6 +198,7 @@ fn render_sidebar(app: &mut RunDriveApp, cx: &mut Context<RunDriveApp>) -> AnyEl
             .pt_2()
             .border_t_1()
             .border_color(border)
+            .children(update_control)
             .child(account_button(to_settings, Some(account)))
             .child(Label::new(quota).text_xs().text_color(muted))
             .into_any_element()

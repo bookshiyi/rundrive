@@ -18,6 +18,47 @@ pub struct AuthSession {
     pub refresh_token: RefreshToken,
 }
 
+/// A newer release advertised by the update manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateInfo {
+    version: String,
+    date: Option<String>,
+    notes_url: Option<String>,
+}
+
+impl UpdateInfo {
+    pub fn new(
+        version: impl Into<String>,
+        date: Option<String>,
+        notes_url: Option<String>,
+    ) -> Self {
+        Self {
+            version: version.into(),
+            date,
+            notes_url,
+        }
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    pub fn date(&self) -> Option<&str> {
+        self.date.as_deref()
+    }
+
+    pub fn notes_url(&self) -> Option<&str> {
+        self.notes_url.as_deref()
+    }
+}
+
+/// What happened after a requested update install.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallOutcome {
+    Installed,
+    UpToDate,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListChildrenRequest {
     pub drive_id: DriveId,

@@ -127,7 +127,15 @@ alive, and clicking the `Quit` menu item exited the process cleanly.
     - theme persists after restart; no client-id information is shown in the GUI;
     - sign out returns to onboarding and removes the stored token;
     - about shows RunDrive, bookshiyi, MIT, and the non-affiliation notice.
-
+15. In-app update (packaged release build only):
+    - install an older `v*` release archive, launch it, and confirm the sidebar
+      shows the newer version after the delayed startup check;
+    - Settings → Updates shows the version, `View release notes` opens the tag
+      page, and `Download and update` shows progress;
+    - the app restarts into the new version and the update entry disappears;
+    - as a non-root install, verify a read-only install location reports a clear
+      permission message instead of replacing anything.
+    - development builds skip the check unless `RUNDRIVE_UPDATE_DEV=1`.
 ## Expected limitations
 
 - The OAuth loopback listener binds IPv4 (`127.0.0.1`) only. If the browser resolves `localhost` to `::1` and does not fall back to IPv4, the callback never arrives; dual-stack binding is intentionally out of scope for the MVP.
