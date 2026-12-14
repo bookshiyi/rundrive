@@ -1,0 +1,33 @@
+[package]
+name = "rundrive"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description.workspace = true
+
+[[bin]]
+name = "rundrive"
+path = "src/main.rs"
+
+[dependencies]
+rundrive-application.workspace = true
+rundrive-domain.workspace = true
+rundrive-infrastructure.workspace = true
+rundrive-ui.workspace = true
+async-trait.workspace = true
+directories.workspace = true
+ksni.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+gpui-kit = { version = "0.13.0", default-features = false, features = [
+    "gpui-pre",
+    "component",
+    "assets",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true

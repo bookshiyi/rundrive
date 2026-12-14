@@ -1,0 +1,351 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use reqwest::StatusCode;
+use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE, RETRY_AFTER};
+use rundrive_application::{
+    AppResult, CancelToken, ChunkOutcome, DownloadSink, GraphGateway, ListChildrenRequest,
+    UploadSession,
+};
+use rundrive_domain::{
+    AppError, Drive, DriveId, DriveItem, FolderPage, ItemId, ItemName, UserProfile,
+};
+
+use crate::auth::TokenRefresher;
+use crate::graph::dto::{
+    ChildrenDto, ChunkProgressDto, DriveDto, DriveRootDto, GraphErrorEnvelope, ItemDto,
+    UploadSessionDto, UserDto,
+};
+use crate::graph::endpoints;
+use crate::token::TokenManager;
+
+pub const GRAPH_BASE_URL: &str = "https://graph.microsoft.com/v1.0";
+
+pub struct GraphClient {
+    http: reqwest::Client,
+    tokens: Arc<TokenManager>,
+    refresher: Arc<dyn TokenRefresher>,
+    base_url: String,
+}
+
+impl GraphClient {
+    pub fn new(
+        http: reqwest::Client,
+        tokens: Arc<TokenManager>,
+        refresher: Arc<dyn TokenRefresher>,
+        base_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            http,
+            tokens,
+            refresher,
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+        }
+    }
+
+    async fn send_authorized<F>(&self, build: F) -> AppResult<reqwest::Response>
+    where
+        F: Fn() -> reqwest::RequestBuilder,
+    {
+        let mut refreshed = false;
+        loop {
+            let token = match self.tokens.access_token().await {
+                Some(token) => token,
+                None => {
+                    if refreshed {
+                        return Err(AppError::AuthRequired);
+                    }
+                    self.refresher.refresh_access_token().await?;
+                    refreshed = true;
+                    continue;
+                }
+            };
+            let response = build()
+                .bearer_auth(token)
+                .send()
+                .await
+                .map_err(map_reqwest)?;
+            if response.status() == StatusCode::UNAUTHORIZED && !refreshed {
+                refreshed = true;
+                self.refresher.refresh_access_token().await?;
+                continue;
+            }
+            return check_status(response).await;
+        }
+    }
+}
+
+#[async_trait]
+impl GraphGateway for GraphClient {
+    async fn get_me(&self) -> AppResult<UserProfile> {
+        let url = endpoints::me(&self.base_url);
+        let response = self
+            .send_authorized(|| {
+                self.http
+                    .get(&url)
+                    .query(&[("$select", endpoints::ME_SELECT)])
+            })
+            .await?;
+        let dto: UserDto = decode_json(response).await?;
+        dto.into_domain()
+    }
+
+    async fn get_default_drive(&self) -> AppResult<Drive> {
+        let url = endpoints::drive(&self.base_url);
+        let response = self
+            .send_authorized(|| {
+                self.http
+                    .get(&url)
+                    .query(&[("$select", endpoints::DRIVE_SELECT)])
+            })
+            .await?;
+        let dto: DriveDto = decode_json(response).await?;
+
+        // A separate root request is more stable than nested `$expand`
+        // projection syntax across Graph versions.
+        let root_url = endpoints::default_drive_root(&self.base_url);
+        let root_response = self
+            .send_authorized(|| {
+                self.http
+                    .get(&root_url)
+                    .query(&[("$select", endpoints::ROOT_SELECT)])
+            })
+            .await?;
+        let root: DriveRootDto = decode_json(root_response).await?;
+        dto.into_domain(ItemId::new(root.id)?)
+    }
+
+    async fn list_children(&self, request: ListChildrenRequest) -> AppResult<FolderPage> {
+        let response = match &request.page {
+            Some(page) => {
+                let url = page.as_str().to_string();
+                self.send_authorized(|| self.http.get(&url)).await?
+            }
+            None => {
+                let url = match &request.folder_id {
+                    Some(folder_id) => endpoints::item_children(&self.base_url, folder_id),
+                    None => endpoints::root_children(&self.base_url),
+                };
+                self.send_authorized(|| {
+                    self.http.get(&url).query(&[
+                        ("$select", endpoints::ITEM_SELECT),
+                        ("$top", endpoints::CHILDREN_TOP),
+                    ])
+                })
+                .await?
+            }
+        };
+        let dto: ChildrenDto = decode_json(response).await?;
+        dto.into_domain()
+    }
+
+    async fn download(
+        &self,
+        _drive_id: &DriveId,
+        item_id: &ItemId,
+        sink: &mut dyn DownloadSink,
+        cancel: &CancelToken,
+    ) -> AppResult<u64> {
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        let url = endpoints::item_content(&self.base_url, item_id);
+        let response = self.send_authorized(|| self.http.get(&url)).await?;
+
+        let mut stream = response.bytes_stream();
+        let mut written = 0u64;
+        while let Some(chunk) = stream.next().await {
+            if cancel.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
+            let chunk = chunk.map_err(map_reqwest)?;
+            sink.write_chunk(&chunk)?;
+            written += chunk.len() as u64;
+        }
+        Ok(written)
+    }
+
+    async fn upload_small(
+        &self,
+        _drive_id: &DriveId,
+        parent_id: &ItemId,
+        name: &ItemName,
+        data: Vec<u8>,
+    ) -> AppResult<DriveItem> {
+        let url = endpoints::simple_upload(&self.base_url, parent_id, name);
+        let response = self
+            .send_authorized(|| {
+                self.http
+                    .put(&url)
+                    .header(CONTENT_TYPE, "application/octet-stream")
+                    .body(data.clone())
+            })
+            .await?;
+        let dto: ItemDto = decode_json(response).await?;
+        dto.into_domain()
+    }
+
+    async fn create_upload_session(
+        &self,
+        _drive_id: &DriveId,
+        parent_id: &ItemId,
+        name: &ItemName,
+        _total_bytes: u64,
+    ) -> AppResult<UploadSession> {
+        let url = endpoints::create_upload_session(&self.base_url, parent_id, name);
+        let body = serde_json::json!({
+            "item": {
+                "@microsoft.graph.conflictBehavior": "rename",
+                "name": name.as_str(),
+            }
+        });
+        let response = self
+            .send_authorized(|| self.http.post(&url).json(&body))
+            .await?;
+        let dto: UploadSessionDto = decode_json(response).await?;
+        Ok(UploadSession::new(dto.upload_url))
+    }
+
+    async fn upload_chunk(
+        &self,
+        session: &UploadSession,
+        offset: u64,
+        total_bytes: u64,
+        data: &[u8],
+    ) -> AppResult<ChunkOutcome> {
+        let end = offset
+            .checked_add(data.len().saturating_sub(1) as u64)
+            .ok_or_else(|| AppError::Protocol("chunk offset overflow".to_string()))?;
+        let content_range = format!("bytes {offset}-{end}/{total_bytes}");
+        let request = self
+            .http
+            .put(session.expose_url())
+            .header(CONTENT_RANGE, content_range)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .body(data.to_vec());
+        let response = request.send().await.map_err(map_reqwest)?;
+
+        match response.status() {
+            StatusCode::NOT_FOUND => Err(AppError::UploadSessionExpired),
+            status if status == StatusCode::ACCEPTED => {
+                let dto: ChunkProgressDto = decode_json(response).await?;
+                Ok(ChunkOutcome::InProgress {
+                    next_offset: dto.next_offset(),
+                })
+            }
+            status if status.is_success() => {
+                let dto: ItemDto = decode_json(response).await?;
+                Ok(ChunkOutcome::Complete(dto.into_domain()?))
+            }
+            _ => {
+                check_status(response).await?;
+                Err(AppError::Protocol(
+                    "unexpected upload chunk response".to_string(),
+                ))
+            }
+        }
+    }
+
+    async fn cancel_upload_session(&self, session: &UploadSession) -> AppResult<()> {
+        let response = self
+            .http
+            .delete(session.expose_url())
+            .send()
+            .await
+            .map_err(map_reqwest)?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        check_status(response).await.map(|_| ())
+    }
+
+    async fn create_folder(
+        &self,
+        _drive_id: &DriveId,
+        parent_id: &ItemId,
+        name: &ItemName,
+    ) -> AppResult<DriveItem> {
+        let url = endpoints::create_folder(&self.base_url, parent_id);
+        let body = serde_json::json!({
+            "name": name.as_str(),
+            "folder": {},
+            "@microsoft.graph.conflictBehavior": "rename"
+        });
+        let response = self
+            .send_authorized(|| self.http.post(&url).json(&body))
+            .await?;
+        let dto: ItemDto = decode_json(response).await?;
+        dto.into_domain()
+    }
+}
+
+async fn decode_json<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> AppResult<T> {
+    response
+        .json::<T>()
+        .await
+        .map_err(|error| AppError::Protocol(format!("could not decode Graph response: {error}")))
+}
+
+async fn check_status(response: reqwest::Response) -> AppResult<reqwest::Response> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    let status = response.status();
+    let retry_after = response
+        .headers()
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    let detail = graph_error_detail(response).await;
+
+    match status {
+        StatusCode::UNAUTHORIZED => Err(AppError::AuthRequired),
+        StatusCode::FORBIDDEN => Err(AppError::PermissionDenied(detail)),
+        StatusCode::NOT_FOUND => Err(AppError::NotFound(detail)),
+        StatusCode::CONFLICT => Err(AppError::Conflict(detail)),
+        status
+            if status == StatusCode::TOO_MANY_REQUESTS
+                || status == StatusCode::SERVICE_UNAVAILABLE
+                || status.as_u16() == 509 =>
+        {
+            Err(AppError::Busy {
+                retry_after_secs: retry_after,
+            })
+        }
+        StatusCode::INSUFFICIENT_STORAGE => Err(AppError::QuotaExceeded),
+        _ => Err(AppError::Protocol(format!(
+            "Graph request failed with HTTP {status}: {detail}"
+        ))),
+    }
+}
+
+async fn graph_error_detail(response: reqwest::Response) -> String {
+    let body = response.text().await.unwrap_or_default();
+    let parsed = serde_json::from_str::<GraphErrorEnvelope>(&body).ok();
+    if let Some(error) = parsed.and_then(|envelope| envelope.error) {
+        let code = error.code.unwrap_or_else(|| "unknown".to_string());
+        let message = error.message.unwrap_or_default();
+        let detail = format!("{code}: {message}");
+        return truncate(&detail, 300);
+    }
+    truncate(body.trim(), 300)
+}
+
+fn truncate(value: &str, max: usize) -> String {
+    if value.chars().count() <= max {
+        value.to_string()
+    } else {
+        value.chars().take(max).collect()
+    }
+}
+
+fn map_reqwest(error: reqwest::Error) -> AppError {
+    if error.is_timeout() {
+        AppError::Network("request timed out".to_string())
+    } else if error.is_connect() {
+        AppError::Network("could not connect to the server".to_string())
+    } else {
+        AppError::Network(error.to_string())
+    }
+}

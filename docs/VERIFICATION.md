@@ -1,0 +1,140 @@
+# RunDrive MVP — manual verification checklist
+
+Use this after the automated suite passes. The automated tests do not need a Microsoft account; the live flow does.
+
+## Prerequisites
+
+- Linux desktop running Wayland (`echo "$XDG_SESSION_TYPE"` → `wayland`).
+- A working Vulkan or OpenGL driver.
+- `xdg-desktop-portal` and a file-chooser portal backend.
+- A Secret Service provider (GNOME Keyring, KWallet, oo7, etc.).
+- A Microsoft Entra app registration:
+  - supported account type: Personal Microsoft accounts only;
+  - redirect URI: `http://localhost/callback` under Mobile and desktop applications;
+  - delegated permissions: `Files.ReadWrite`, `offline_access`, `User.Read`;
+  - no client secret.
+  See `docs/microsoft-app-registration.md`.
+
+Set the client id:
+
+```bash
+export RUNDRIVE_CLIENT_ID="your-application-client-id"
+```
+
+or put it in `~/.config/rundrive/config.toml`:
+
+```toml
+client_id = "your-application-client-id"
+tenant = "consumers"
+```
+
+## Build and automated checks
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Expected: all pass. The Secret Service live test remains ignored unless explicitly run.
+
+Wayland-only checks:
+
+```bash
+cargo tree -e features -p gpui-pre-linux -f "{p} {f}"
+cargo tree -e features -p gpui-pre-platform -f "{p} {f}"
+cargo tree -i x11rb        # must be "package not found"
+cargo tree -i x11-dl       # must be "package not found"
+ldd target/debug/rundrive | grep -i x11   # must be empty
+```
+
+## Tray smoke test (no Microsoft account needed)
+
+The tray can be verified over D-Bus while the app shows onboarding:
+
+```bash
+./target/debug/rundrive >/tmp/rundrive.log 2>&1 &
+pid=$!
+sleep 6
+
+name=$(busctl --user list | awk '/StatusNotifierItem-.*rundrive/ {print $1; exit}')
+echo "$name"
+gdbus introspect --session --dest "$name" --object-path /StatusNotifierItem | head
+gdbus call --session --dest "$name" --object-path /StatusNotifierItem \
+  --method org.kde.StatusNotifierItem.Activate 0 0
+
+# menu layout: ids 1=Show, 3=Quit in the current implementation
+gdbus call --session --dest "$name" --object-path /MenuBar \
+  --method com.canonical.dbusmenu.GetLayout -- 0 -1 "[]"
+
+# click Quit
+gdbus call --session --dest "$name" --object-path /MenuBar \
+  --method com.canonical.dbusmenu.Event -- 3 clicked "<''>" 0
+sleep 2
+ps -p "$pid" >/dev/null && echo STILL_RUNNING || echo EXITED
+```
+
+Observed on 2026-12-14 (Plasma 6 Wayland): the SNI name was
+`org.kde.StatusNotifierItem-<pid>-1`, `Activate` returned `()`, process stayed
+alive, and clicking the `Quit` menu item exited the process cleanly.
+
+## Live flow
+
+1. Start the app:
+   ```bash
+   cargo run -p rundrive
+   ```
+2. Click **Sign in with Microsoft**.
+3. The system browser opens the Microsoft consent page. Sign in with a personal account and consent.
+4. The browser returns to the loopback callback; the app shows the account name and drive quota.
+5. Quit and restart the app. It should restore the session without a browser prompt (refresh token in Secret Service).
+6. Browse:
+   - open a folder by double-clicking;
+   - use the breadcrumb and Up;
+   - press Refresh;
+   - load more than one page if the folder has enough items;
+   - type in search to filter the current folder.
+7. Download a small file:
+   - select a file and choose Download;
+   - pick a destination in the save dialog;
+   - verify progress, completion, and that the final file exists;
+   - verify no `.partial` file remains;
+   - cancel another download mid-flight and verify the `.partial` is removed.
+8. Download a large file (>10 MiB or at least several MiB) and verify streaming/progress.
+9. Upload a small file (<10 MiB):
+   - choose Upload;
+   - pick one or more local files;
+   - verify they appear in the current folder after refresh.
+10. Upload a large file (>10 MiB):
+    - verify it uses an upload session (logs at debug level);
+    - verify completion and the remote size.
+11. Create a folder:
+    - use New folder, enter a name, verify it appears.
+12. Transfer panel:
+    - pause/resume the queue;
+    - cancel a running transfer;
+    - retry a failed transfer (e.g. temporarily disconnect the network);
+    - clear finished transfers.
+13. Tray:
+    - tray icon is visible;
+    - **Show RunDrive** activates the existing window;
+    - closing the window does not exit the process;
+    - **Quit** exits cleanly.
+14. Settings (click the bottom-left account/avatar; there is no sidebar Settings
+    or Quit item):
+    - theme switches;
+    - theme persists after restart; no client-id information is shown in the GUI;
+    - sign out returns to onboarding and removes the stored token;
+    - about shows RunDrive, bookshiyi, MIT, and the non-affiliation notice.
+
+## Expected limitations
+
+- Wayland compositors may only mark the window as demanding attention on tray “Show”; forced focus is not guaranteed.
+- The MVP is a remote browser with on-demand transfers, not a background sync engine.
+- Business/SharePoint, shared folders, multi-account, FUSE, autostart, and X11 are out of scope.
+- If the app is sandboxed (Flatpak), Secret Service may need the portal backend; native builds are the primary target.
+
+## Record results
+
+Append the date, app commit/version, account type, and observed results to `docs/PROGRESS.md` or `docs/UI_PROGRESS.md`. Do not paste tokens, authorization codes, or full download URLs.

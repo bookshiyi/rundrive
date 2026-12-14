@@ -1,0 +1,100 @@
+# GOAL: RunDrive MVP
+
+Status: complete — implementation, automated verification, and user acceptance passed
+Owner: bookshiyi
+Last updated: 2026-12-14
+
+## One-line goal
+
+Ship a Wayland-only Linux desktop client for a **single personal Microsoft OneDrive account** that can browse the remote drive and upload/download files on demand, with a clean, long-term-maintainable architecture.
+
+## MVP scope (Plan C)
+
+- Personal OneDrive only (`consumers` authority, `Files.ReadWrite offline_access User.Read`).
+- Single account.
+- Remote file browser:
+  - root folder, folder navigation, breadcrumb
+  - paginated children listing
+  - refresh, loading and error states
+  - file/folder metadata (name, size, modified time)
+- On-demand download:
+  - choose destination via system file dialog
+  - progress, cancel, retry
+  - write to `.partial` then atomically rename
+- On-demand upload:
+  - choose one or more local files via system file dialog
+  - upload into the current remote folder
+  - simple upload for small files, resumable upload session for large files
+  - progress, cancel, retry
+  - create folder (nice-to-have; include if low risk)
+- Tray icon:
+  - show/focus main window
+  - quit
+- Settings:
+  - signed-in account, sign out
+  - theme
+  - about / version
+  - no client-id information is displayed in the GUI; configuration is via `config.toml`/`RUNDRIVE_CLIENT_ID` only
+- Wayland only. No X11 fallback.
+- No autostart.
+
+## Definition of done
+
+1. `cargo build` succeeds on the current Linux/Wayland machine.
+2. `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` pass.
+3. `cargo test --workspace` passes; non-trivial logic is covered by tests written TDD-style.
+4. App launches under Wayland and opens a window without XWayland.
+5. A personal OneDrive account can sign in through the system browser and the token survives restart.
+6. User can browse folders, download a file to a chosen path, and upload a file to the current folder.
+7. A large upload (>10 MiB) uses an upload session and survives a simulated interruption where practical.
+8. Tray icon can show/focus the window and quit the app.
+9. `docs/PROGRESS.md` reflects completed work, test coverage, and known gaps.
+
+## Verification log
+
+- 2026-12-14: user configured a public client id, completed Microsoft sign-in,
+  and confirmed the remote file listing (root browsing).
+- 2026-12-14: tray StatusNotifierItem registered; `Activate` kept the process
+  alive; DBusMenu `Quit` exited cleanly on Plasma 6 Wayland.
+- 2026-12-14: automated suite 195 passed, 0 failed, 1 ignored; build succeeds;
+  binary has no X11 library dependency.
+- 2026-12-14: user exercised download, small upload, large upload, create folder,
+  restart/session restore, and sign-out; reported no major issues.
+- 2026-12-14: GUI client-id surfaces removed; sidebar menu reduced to My files +
+  Transfers; sidebar Sign out and Quit removed; account/avatar opens Settings;
+  sidebar expansion/collapse and RunDrive rename verified.
+- 2026-12-14: an unrequested auto-update/release feature was removed to keep the
+  MVP within its documented non-goals; no update-check code remains.
+
+## Explicit non-goals for this MVP
+
+- OneDrive for Business / SharePoint
+- shared folders / `remoteItem`
+- multiple accounts
+- full local sync engine / delta cursor / background sync
+- FUSE / virtual filesystem
+- selective sync
+- sharing links, versions, recycle bin
+- autostart
+- auto-update
+- Windows / macOS / X11
+- beta Microsoft Graph APIs
+
+## Product/legal constraints
+
+- App name: **RunDrive**
+- Publisher: **bookshiyi**
+- Description wording: “RunDrive is a Linux client that works with Microsoft OneDrive.”
+- Do not use Microsoft/OneDrive logos or imply official affiliation.
+- Use Microsoft Graph v1.0 only. Do not call beta endpoints.
+- Desktop OAuth is a public client: **never ship a client secret**.
+- Do not use OneDrive for system backup data; this app is for the user's own files.
+
+## Working agreement for agents
+
+- Read `AGENTS.md` and `docs/PLAN.md` before coding.
+- Work in small vertical slices; keep the app runnable.
+- Prefer existing official APIs and mature crates over hand-rolled implementations.
+- Update `docs/PROGRESS.md` after each meaningful milestone.
+- If a requirement is ambiguous, choose the smallest reversible option and record it in `docs/PROGRESS.md`.
+- Do not add autostart, business accounts, FUSE, or a full sync engine to this MVP.

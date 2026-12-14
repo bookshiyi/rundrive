@@ -1,0 +1,28 @@
+[package]
+name = "rundrive-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+rundrive-application.workspace = true
+rundrive-domain.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+gpui-kit = { version = "0.13.0", default-features = false, features = [
+    "gpui-pre",
+    "component",
+    "assets",
+] }
+
+[dev-dependencies]
+gpui-kit = { version = "0.13.0", default-features = false, features = [
+    "gpui-pre",
+    "component",
+    "assets",
+    "test-support",
+] }
