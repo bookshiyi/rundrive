@@ -13,3 +13,4 @@ pub mod runtime;
 pub mod settings;
 pub mod stores;
 pub mod token;
+pub mod update;

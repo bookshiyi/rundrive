@@ -1,0 +1,85 @@
+name: Integrity
+
+# 被 ci.yml 和 release.yml 复用：Linux/Wayland 是唯一门禁平台。
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # 门禁不需要调试符号；构建仍是 debug profile。
+  CARGO_PROFILE_DEV_DEBUG: "false"
+  CARGO_PROFILE_TEST_DEBUG: "false"
+
+jobs:
+  integrity:
+    name: fmt + clippy + test (linux-x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      # Linux 用 lld 链接，比默认 GNU ld 快；放在 rust-cache 之前，
+      # 让 RUSTFLAGS 进入缓存键。
+      - name: Configure Linux linker
+        run: echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: integrity
+          cache-targets: true
+          cache-bin: false
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # 新 runner 镜像可能不带 apt 索引，先更新，否则所有包都会
+      # 报 "Unable to locate package"。
+      - name: Update apt lists
+        run: sudo apt-get update
+
+      # Wayland-only：故意不装 libxkbcommon-x11-dev / libx11-dev。
+      # 如果这里开始需要 X11 头文件，说明 feature 配置退化了。
+      - name: Install Linux dependencies
+        uses: awalsh128/cache-apt-pkgs-action@v2
+        with:
+          packages: >-
+            clang libclang-dev cmake pkg-config lld
+            libwayland-dev libxkbcommon-dev
+            libfontconfig1-dev libfreetype-dev
+            libvulkan-dev
+          # 换了 Ubuntu 大版本要递增：缓存键只含包列表/版本号（非 x86 还带架构），
+          # 不区分发行版，否则可能复用旧发行版的 .deb。
+          version: 2.0
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      # 对应 AGENTS.md 的 Wayland 检查。注意 gpui-kit 的 dev-dependency
+      # 会打开 gpui-pre 的 test-support，从而让 gpui-pre 出现 x11 feature；
+      # 真正决定 Linux 后端的是 gpui-pre-linux 自己的 x11 feature。
+      - name: Verify Wayland-only feature set
+        shell: bash
+        run: |
+          tree="$(cargo tree -e features -i gpui-pre-linux --locked)"
+          if grep -q 'gpui-pre-linux feature "x11"' <<<"$tree"; then
+            echo "::error::gpui-pre-linux is built with x11; RunDrive is Wayland-only"
+            exit 1
+          fi
+          if ! grep -q 'gpui-pre-linux feature "wayland"' <<<"$tree"; then
+            echo "::error::gpui-pre-linux is missing the wayland feature"
+            exit 1
+          fi
+          echo "Wayland backend present, no gpui-pre-linux x11 feature"
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --all-targets --locked

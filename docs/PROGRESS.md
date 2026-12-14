@@ -42,8 +42,9 @@ Latest product changes:
   expanded, and is not persisted.
 - Sidebar menu is only My files + Transfers. Sidebar Settings, Sign out, and Quit
   were removed; the account/avatar opens Settings, and Settings owns Sign out.
-- An unrequested auto-update/release feature was removed completely; the MVP
-  contains no update-check code or `.github` release/packaging automation.
+- In-app updates ship as a separate follow-up PR: the app checks the public
+  static release manifest, verifies the archive SHA-256, replaces the running
+  binary, and restarts. CI/packaging automation (`.github/`) ships with it.
 
 Latest automated verification:
 
@@ -51,7 +52,7 @@ Latest automated verification:
 cargo fmt --all -- --check                              FMT_OK
 cargo check --workspace                                 CHECK_OK
 cargo clippy --workspace --all-targets -- -D warnings    CLIPPY_OK
-cargo test --workspace                                  250 passed, 0 failed, 1 ignored
+cargo test --workspace                                  264 passed, 0 failed, 1 ignored
 cargo build -p rundrive                                 BUILD_OK
 ldd target/debug/rundrive | grep -i x11                  no output
 timeout 12 ./target/debug/rundrive                      tray started, Intel Vulkan, window created
@@ -557,9 +558,91 @@ UI review verification: `cargo fmt --all`, `cargo check --workspace`,
 `cargo test --workspace` are green (250 passed, 1 ignored) after the backend
 transfer/auth changes landed.
 
+## In-app updates (2026-12-14)
+
+Reference implementation: `repos/cam4u` (`src/update.rs`, `src/app/update.rs`,
+release manifest generation). Ported to the workspace layering:
+
+- `application`: `UpdateGateway` port plus `UpdateInfo`, `InstallOutcome`, and
+  `UpdateProgress`; no HTTP or filesystem types leak into the trait.
+- `infrastructure::update`: `GitHubUpdater` reads the public static manifest at
+  `https://github.com/bookshiyi/rundrive/releases/latest/download/latest.json`,
+  selects the target-triple archive, verifies its SHA-256, replaces the running
+  binary, and can exec the updated binary. It never calls the GitHub API.
+  `RUNDRIVE_UPDATE_MANIFEST` is honoured only in debug builds or with
+  `RUNDRIVE_UPDATE_DEV`.
+- `ui`: `UpdateState`/`UpdateAction` reduce checking, available, progress,
+  installed, and failure states. A small sidebar entry appears when a release is
+  known; Settings has the update card (release notes, progress, retry). Startup
+  checks are delayed by 3 s and automatic failures stay silent. Development
+  builds skip checks unless `RUNDRIVE_UPDATE_DEV` is set; a successful install
+  restarts after 800 ms.
+- `app`: wires `GitHubUpdater` into `UiEnvironment`.
+- Release pipeline: `gen_manifest.py` writes `latest.json` (schema 1, absolute
+  asset URLs, SHA-256 digests, release-page `notes_url`), `release.yml` uploads
+  it with the archives, and `verify-published.sh` checks the stable URL after
+  publishing.
+
+Tests added:
+
+- `infrastructure::update::tests::manifest_selects_the_linux_asset_for_each_target`
+- `infrastructure::update::tests::check_reports_a_newer_release_from_the_manifest`
+- `infrastructure::update::tests::check_reports_up_to_date_when_the_manifest_matches`
+- `infrastructure::update::tests::check_reports_a_missing_manifest_as_an_error`
+- `infrastructure::update::tests::runtime_override_is_only_used_when_allowed`
+- `infrastructure::update::tests::compile_time_manifest_is_used_before_the_default`
+- `infrastructure::update::tests::the_default_is_the_public_github_release_manifest`
+- `infrastructure::update::tests::install_downloads_verifies_and_replaces_the_binary`
+- `ui::state::tests::an_available_update_is_installed_in_place`
+- `ui::state::tests::automatic_check_failures_stay_silent_but_manual_ones_show`
+- `ui::state::tests::a_manual_up_to_date_check_is_reported`
+- `ui::state::tests::install_failure_keeps_the_release_visible_for_a_retry`
+- `ui::state::tests::active_transfers_block_an_update_but_failed_ones_do_not`
+- `ui::app::tests::the_settings_screen_renders_an_available_update`
+
+Manual script check: `gen_manifest.py` over two fake tar.gz archives wrote
+schema-1 `latest.json` with version `0.2.0`, both asset names, and the tag page
+`notes_url`.
+
+Verified locally (offline cargo after the new crates were cached):
+
+```text
+cargo fmt --all -- --check                              FMT_OK
+cargo check --workspace --offline --locked              CHECK_OK
+cargo clippy --workspace --all-targets --offline -- -D warnings  CLIPPY_OK
+cargo test --workspace --offline                         209 passed, 0 failed, 1 ignored
+python3 gen_manifest.py over fake archives               latest.json OK
+```
+
+Not yet verified: downloading/installing a real release archive in a packaged
+build (it replaces the running executable, so it stays a manual check), and the
+new release-workflow steps on GitHub-hosted runners.
+
+## Rebase onto the reviewed MVP (2026-12-14)
+
+PR #2 (the reviewed MVP) was squash-merged to `main` first, then this branch was
+rebuilt on top of it so the PR diff is update-only instead of a full app
+snapshot. The port used a 3-way patch from the original update branch; only
+`README.md`, `crates/ui/src/app.rs`, and `crates/ui/src/lib.rs` needed manual
+conflicts, and the update card/notification wiring now follows the reviewed
+`action_notification` and `PendingDownloads` code.
+
+Doc corrections made during the port: `GOAL.md` no longer lists auto-update as a
+non-goal or claims the feature was removed, `README.md` keeps the update section
+plus the CI/packaging section, and the test counts reflect the merged tree.
+
+Verification on the rebased branch:
+
+```text
+cargo fmt --all -- --check                              FMT_OK
+cargo check --workspace                                 CHECK_OK
+cargo clippy --workspace --all-targets -- -D warnings    CLIPPY_OK
+cargo test --workspace                                  264 passed, 0 failed, 1 ignored
+```
+
 ## Next step
 
-MVP is complete and user-accepted. Optional post-MVP polish: transfer sheet with
-per-row ETA, drag-and-drop upload, a custom tray icon, packaging/desktop
-integration, and a review of the deliberately leaked `on_window_closed`
-subscription.
+PR #1 (updates + CI) is ready for review; nothing else is pending.
+Optional post-MVP polish: transfer sheet with per-row ETA, drag-and-drop upload,
+a custom tray icon, packaging/desktop integration, and a review of the
+deliberately leaked `on_window_closed` subscription.

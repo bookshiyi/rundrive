@@ -9,6 +9,7 @@ use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::component::{
     ActiveTheme as _, WindowExt as _,
@@ -23,15 +24,15 @@ use gpui_kit::{
     PathPromptOptions, Render, Styled, Subscription, Window, div,
 };
 use rundrive_application::{
-    AppEvent, AppServices, AppSettings, CancelToken, DownloadRequest, ListChildrenRequest,
-    SettingsStore, TaskSpawner, UploadRequest,
+    AppEvent, AppServices, AppSettings, CancelToken, DownloadRequest, InstallOutcome,
+    ListChildrenRequest, SettingsStore, TaskSpawner, UpdateGateway, UpdateProgress, UploadRequest,
 };
 use rundrive_domain::{DriveItem, ItemId, ItemName, LocalPath, TransferId};
 
 use crate::components::files_table::FilesTableDelegate;
 use crate::state::{
     BrowserAction, PendingDownloads, QueueAction, QueueStatus, Screen, SettingsAction, ThemeChoice,
-    UiAction, UiState,
+    UiAction, UiState, UpdateAction,
 };
 
 /// One local file that passed the OneDrive name rules and may be enqueued.
@@ -96,6 +97,8 @@ pub struct UiEnvironment {
     pub download_dir: PathBuf,
     /// Package version shown on the About panel.
     pub version: String,
+    /// In-app updater, or `None` in tests and headless builds.
+    pub updater: Option<Arc<dyn UpdateGateway>>,
 }
 
 impl fmt::Debug for UiEnvironment {
@@ -103,6 +106,7 @@ impl fmt::Debug for UiEnvironment {
         f.debug_struct("UiEnvironment")
             .field("download_dir", &self.download_dir)
             .field("version", &self.version)
+            .field("updater", &self.updater.is_some())
             .finish()
     }
 }
@@ -112,6 +116,7 @@ impl Default for UiEnvironment {
         Self {
             download_dir: std::env::temp_dir(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            updater: None,
         }
     }
 }
@@ -246,6 +251,7 @@ impl RunDriveApp {
         self.pump_events(cx);
         self.load_settings(cx);
         self.restore(cx);
+        self.start_update_check(false, cx);
     }
 
     // -----------------------------------------------------------------------
@@ -1064,6 +1070,135 @@ impl RunDriveApp {
     }
 
     // -----------------------------------------------------------------------
+    // Updates
+    // -----------------------------------------------------------------------
+
+    /// Checks the release manifest. Automatic checks are delayed so startup
+    /// traffic does not compete with session restore; automatic failures stay
+    /// silent and retry on the next launch.
+    pub(crate) fn start_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
+        let Some(updater) = self.environment.updater.clone() else {
+            if manual {
+                self.state.apply(UiAction::Update(UpdateAction::CheckFailed(
+                    "Updates are only available in packaged builds.".to_string(),
+                )));
+                cx.notify();
+            }
+            return;
+        };
+        if !self.state.update().can_check() {
+            return;
+        }
+        // Never let a development build replace itself unless explicitly asked.
+        if cfg!(debug_assertions) && !env_flag("RUNDRIVE_UPDATE_DEV") {
+            if manual {
+                self.state.apply(UiAction::Update(UpdateAction::CheckFailed(
+                    "Update checks are disabled in development builds.".to_string(),
+                )));
+                cx.notify();
+            }
+            return;
+        }
+
+        self.state
+            .apply(UiAction::Update(UpdateAction::CheckStarted { manual }));
+        cx.notify();
+
+        self.spawn_actions(cx, async move {
+            if !manual {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            match updater.check().await {
+                Ok(Some(info)) => vec![UiAction::Update(UpdateAction::Available(info))],
+                Ok(None) => vec![UiAction::Update(UpdateAction::UpToDate)],
+                Err(error) => vec![UiAction::Update(UpdateAction::CheckFailed(
+                    error.to_string(),
+                ))],
+            }
+        });
+    }
+
+    /// Downloads and installs the known release, streaming progress into the UI.
+    /// A successful install restarts the app after a short delay.
+    pub(crate) fn install_update(&mut self, cx: &mut Context<Self>) {
+        let Some(updater) = self.environment.updater.clone() else {
+            return;
+        };
+        if !self.state.update().can_install() {
+            return;
+        }
+        // Replacing the binary restarts the process, so let queued/running
+        // transfers finish instead of silently losing them.
+        if self.state.queue().has_active_transfers() {
+            self.state
+                .apply(UiAction::Update(UpdateAction::InstallFailed(
+                    "Wait for active transfers to finish, or cancel them, before updating."
+                        .to_string(),
+                )));
+            cx.notify();
+            return;
+        }
+        let (Some(spawner), Some(handle)) = (self.spawner.clone(), self.window_handle) else {
+            return;
+        };
+
+        self.state
+            .apply(UiAction::Update(UpdateAction::InstallStarted));
+        cx.notify();
+
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<UiAction>();
+        let progress_sender = sender.clone();
+        let progress: UpdateProgress = Arc::new(move |downloaded, total| {
+            let _ = progress_sender.send(UiAction::Update(UpdateAction::Progress {
+                downloaded,
+                total,
+            }));
+        });
+        spawner.spawn(Box::pin(async move {
+            let action = match updater.install(progress).await {
+                Ok(InstallOutcome::Installed) => UpdateAction::Installed,
+                Ok(InstallOutcome::UpToDate) => UpdateAction::UpToDate,
+                Err(error) => UpdateAction::InstallFailed(error.to_string()),
+            };
+            let _ = sender.send(UiAction::Update(action));
+        }));
+
+        cx.spawn(async move |this, cx| {
+            while let Some(action) = receiver.recv().await {
+                let updated = cx.update_window(handle, |_, window, cx| {
+                    this.update(cx, |this, cx| this.apply_ui_action(action, window, cx))
+                        .is_ok()
+                });
+                if !matches!(updated, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn schedule_restart(&self, cx: &mut Context<Self>) {
+        let Some(updater) = self.environment.updater.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(800))
+                .await;
+            // Execs the new binary on success; only a failure returns here.
+            if let Err(error) = updater.restart() {
+                let message = error.to_string();
+                let _ = this.update(cx, |app, cx| {
+                    app.state
+                        .apply(UiAction::Update(UpdateAction::InstallFailed(message)));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    // -----------------------------------------------------------------------
     // Plumbing
     // -----------------------------------------------------------------------
 
@@ -1119,6 +1254,7 @@ impl RunDriveApp {
         let notification = action_notification(&action);
 
         let load_first_page = matches!(action, UiAction::DriveLoaded(_));
+        let update_installed = matches!(&action, UiAction::Update(UpdateAction::Installed));
 
         if let UiAction::Settings(SettingsAction::Loaded { theme }) = &action {
             crate::theme::apply(*theme, Some(window), cx);
@@ -1148,6 +1284,9 @@ impl RunDriveApp {
         if finished_upload && self.state.is_signed_in() && self.state.browser().drive_id().is_some()
         {
             self.refresh(cx);
+        }
+        if update_installed {
+            self.schedule_restart(cx);
         }
 
         if let Some((title, message)) = notification {
@@ -1211,8 +1350,18 @@ fn action_notification(action: &UiAction) -> Option<(&'static str, String)> {
         UiAction::Settings(SettingsAction::SaveFailed(message)) => {
             Some(("Could not save settings", message.clone()))
         }
+        UiAction::Update(UpdateAction::InstallFailed(message)) => {
+            Some(("Could not update RunDrive", message.clone()))
+        }
         _ => None,
     }
+}
+
+fn env_flag(name: &str) -> bool {
+    matches!(
+        std::env::var(name).as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes") | Ok("on")
+    )
 }
 
 impl Render for RunDriveApp {
@@ -1298,6 +1447,30 @@ mod tests {
         let state = view.read_with(cx, |view, _| view.state().clone());
         assert!(state.can_sign_in());
         assert_eq!(state.status(), &SessionStatus::SignedOut);
+    }
+
+    #[gpui_kit::test]
+    fn the_settings_screen_renders_an_available_update(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(init);
+        let mut state = signed_in_state();
+        state.apply(UiAction::Update(UpdateAction::Available(
+            rundrive_application::UpdateInfo::new(
+                "9.9.9",
+                Some("2026-12-14T00:00:00Z".to_string()),
+                Some("https://github.com/bookshiyi/rundrive/releases/tag/v9.9.9".to_string()),
+            ),
+        )));
+        state.apply(UiAction::ShowScreen(Screen::Settings));
+
+        let (view, cx) =
+            cx.add_window_view(|window, cx| RunDriveApp::with_state(state, window, cx));
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        let update = view.read_with(cx, |view, _| view.state().update().clone());
+        assert_eq!(update.status(), &crate::state::UpdateStatus::Available);
+        assert!(update.can_install());
     }
 
     #[gpui_kit::test]

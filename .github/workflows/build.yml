@@ -1,0 +1,128 @@
+name: Build
+
+on:
+  # 被 ci.yml（debug）和 release.yml（release + 打包）复用。
+  # 各平台在矩阵里展开：目前只有 Linux（Wayland）是门禁平台，
+  # Windows/macOS 标记为 experimental，失败只提示、不拦流程。
+  workflow_call:
+    inputs:
+      profile:
+        description: "debug 或 release"
+        required: true
+        type: string
+      package:
+        description: "release 构建后打 Linux tar.gz 并上传 artifact"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # CI/发布门禁都不需要调试符号；构建仍是 debug profile。
+  CARGO_PROFILE_DEV_DEBUG: "false"
+  CARGO_PROFILE_TEST_DEBUG: "false"
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # artifact 名就是 target triple，发布时不再重命名。
+          - os: ubuntu-latest
+            name: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            experimental: false
+          - os: ubuntu-24.04-arm
+            name: linux-aarch64
+            target: aarch64-unknown-linux-gnu
+            experimental: false
+          - os: macos-latest
+            name: macos-aarch64
+            target: aarch64-apple-darwin
+            experimental: true
+          - os: windows-latest
+            name: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            experimental: true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    # RunDrive 目前是 Wayland-only 产品，Windows/macOS 只是编译冒烟，
+    # 允许失败但不影响 Linux 门禁和发布。
+    continue-on-error: ${{ matrix.experimental }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # Linux 用 lld 链接，比默认 GNU ld 快；放在 rust-cache 之前，
+      # 让 RUSTFLAGS 进入缓存键。
+      - name: Configure Linux linker
+        if: runner.os == 'Linux'
+        run: echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # debug 与 release 分开，并加上平台名，避免互相驱逐。
+          key: ${{ inputs.profile }}-${{ matrix.name }}
+          # release 只缓存 registry，避免多平台 target 目录挤占缓存配额。
+          cache-targets: ${{ inputs.profile == 'debug' }}
+          cache-bin: false
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # 新 runner 镜像可能不带 apt 索引，先更新，否则所有包都会
+      # 报 "Unable to locate package"。
+      - name: Update apt lists
+        if: runner.os == 'Linux'
+        run: sudo apt-get update
+
+      # Wayland-only：故意不装 libxkbcommon-x11-dev / libx11-dev。
+      # 如果这里开始需要 X11 头文件，说明 feature 配置退化了。
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        uses: awalsh128/cache-apt-pkgs-action@v2
+        with:
+          packages: >-
+            clang libclang-dev cmake pkg-config lld
+            libwayland-dev libxkbcommon-dev
+            libfontconfig1-dev libfreetype-dev
+            libvulkan-dev
+          # 换了 Ubuntu 大版本要递增：缓存键只含包列表/版本号（非 x86 还带架构），
+          # 不区分发行版，否则可能复用旧发行版的 .deb。
+          version: 2.0
+
+      # 普通 CI 用 debug（不带 --target，复用原生 target 缓存）；
+      # 发布构建用 release + 显式 target。
+      - name: Build
+        shell: bash
+        run: |
+          if [ "${{ inputs.profile }}" = "release" ]; then
+            cargo build --release --locked --target ${{ matrix.target }} -p rundrive
+          else
+            cargo build --all-targets --locked
+          fi
+
+      # 只有 Linux 归档会作为发布资产；Windows/macOS 暂不打包。
+      - name: Package
+        if: inputs.package && inputs.profile == 'release' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          bash .github/packaging/linux/package.sh \
+            "${{ matrix.target }}" \
+            "target/${{ matrix.target }}/release/rundrive"
+
+      - uses: actions/upload-artifact@v7
+        if: inputs.package && inputs.profile == 'release' && runner.os == 'Linux'
+        with:
+          name: rundrive-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7

@@ -236,13 +236,13 @@ cargo fmt --all
 cargo fmt --all -- --check                 # exit 0
 cargo check --workspace                    # Finished
 cargo clippy --workspace --all-targets -- -D warnings   # Finished, no warnings
-cargo test --workspace                     # 250 passed, 0 failed, 1 ignored
+cargo test --workspace                     # 264 passed, 0 failed, 1 ignored
 cargo build -p rundrive                    # Finished
 ```
 
 Test breakdown after this change: app 4, application 51 (3 unit + 19 queue + 29
-use cases), domain 25, infrastructure 81 passed (+1 ignored), ui 89
-(34 unit + 55 reducer), plus doc tests with no items. Total: 250 passed,
+use cases), domain 25, infrastructure 89 passed (+1 ignored), ui 95
+(40 unit + 55 reducer), plus doc tests with no items. Total: 264 passed,
 0 failed, 1 ignored. This navigation slice contributes the two sidebar tests and
 the updated row-count assertions.
 

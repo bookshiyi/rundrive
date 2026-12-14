@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -101,6 +102,23 @@ pub trait AccountStore: Send + Sync {
 
 pub trait EventSink: Send + Sync {
     fn emit(&self, event: crate::AppEvent);
+}
+
+/// Receives download progress from an update install.
+///
+/// `total` is `None` when the server does not advertise a content length.
+pub type UpdateProgress = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
+
+/// Checks the release manifest and installs the current platform's package.
+///
+/// The implementation downloads over HTTPS and replaces the running binary; it
+/// never uses the GitHub API, so checking for updates needs no credentials.
+#[async_trait]
+pub trait UpdateGateway: Send + Sync {
+    async fn check(&self) -> AppResult<Option<crate::models::UpdateInfo>>;
+    async fn install(&self, progress: UpdateProgress) -> AppResult<crate::models::InstallOutcome>;
+    /// Relaunches the updated binary. On success this does not return.
+    fn restart(&self) -> AppResult<()>;
 }
 
 pub trait Clock: Send + Sync {

@@ -56,15 +56,16 @@ Ship a Wayland-only Linux desktop client for a **single personal Microsoft OneDr
   and confirmed the remote file listing (root browsing).
 - 2026-12-14: tray StatusNotifierItem registered; `Activate` kept the process
   alive; DBusMenu `Quit` exited cleanly on Plasma 6 Wayland.
-- 2026-12-14: automated suite 250 passed, 0 failed, 1 ignored; build succeeds;
+- 2026-12-14: automated suite 264 passed, 0 failed, 1 ignored; build succeeds;
   binary has no X11 library dependency.
 - 2026-12-14: user exercised download, small upload, large upload, create folder,
   restart/session restore, and sign-out; reported no major issues.
 - 2026-12-14: GUI client-id surfaces removed; sidebar menu reduced to My files +
   Transfers; sidebar Sign out and Quit removed; account/avatar opens Settings;
   sidebar expansion/collapse and RunDrive rename verified.
-- 2026-12-14: an unrequested auto-update/release feature was removed to keep the
-  MVP within its documented non-goals; no update-check code remains.
+- 2026-12-14: in-app updates landed as a follow-up PR (static release manifest,
+  SHA-256 verification, binary replacement, restart) together with the CI,
+  packaging, and release workflows.
 
 ## Explicit non-goals for this MVP
 
@@ -76,7 +77,6 @@ Ship a Wayland-only Linux desktop client for a **single personal Microsoft OneDr
 - selective sync
 - sharing links, versions, recycle bin
 - autostart
-- auto-update
 - Windows / macOS / X11
 - beta Microsoft Graph APIs
 

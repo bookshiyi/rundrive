@@ -15,13 +15,13 @@ pub type AppResult<T> = Result<T, rundrive_domain::AppError>;
 
 pub use events::AppEvent;
 pub use models::{
-    AuthSession, CancelToken, ChunkOutcome, DownloadRequest, ListChildrenRequest,
-    SIMPLE_UPLOAD_LIMIT, TransferQueueStatus, TransferSnapshot, UPLOAD_CHUNK_SIZE, UploadRequest,
-    UploadResult, UploadSession,
+    AuthSession, CancelToken, ChunkOutcome, DownloadRequest, InstallOutcome, ListChildrenRequest,
+    SIMPLE_UPLOAD_LIMIT, TransferQueueStatus, TransferSnapshot, UPLOAD_CHUNK_SIZE, UpdateInfo,
+    UploadRequest, UploadResult, UploadSession,
 };
 pub use ports::{
     AccountStore, AuthGateway, Clock, DownloadSink, EventSink, GraphGateway, LocalFileStore,
-    SecretStore, TaskFuture, TaskSpawner, Timer, UploadSource,
+    SecretStore, TaskFuture, TaskSpawner, Timer, UpdateGateway, UpdateProgress, UploadSource,
 };
 pub use services::AppServices;
 pub use settings::{AppSettings, SettingsStore};

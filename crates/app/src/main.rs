@@ -30,6 +30,7 @@ use rundrive_infrastructure::runtime::{BackendRuntime, TokioTimer};
 use rundrive_infrastructure::settings::TomlSettingsStore;
 use rundrive_infrastructure::stores::{JsonAccountStore, SecretServiceStore};
 use rundrive_infrastructure::token::TokenManager;
+use rundrive_infrastructure::update::GitHubUpdater;
 use rundrive_ui::{RunDriveApp, ThemeChoice, UiCommand, UiEnvironment};
 
 /// Shown in the GUI when this build has no usable sign-in configuration.
@@ -144,6 +145,7 @@ fn main() {
     let environment = UiEnvironment {
         download_dir: download_directory(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        updater: Some(Arc::new(GitHubUpdater::new())),
     };
 
     let (tray_handle, tray_actions) = match tray::spawn_tray() {

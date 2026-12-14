@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    # 所有分支都跑；标签（v*）只触发 release.yml。
+    branches: ["**"]
+  pull_request:
+
+# 同一分支/PR 只保留最新一次运行；用 head_ref || ref_name 把
+# “向分支 push”和“该分支的 PR”归到同一个组，避免同一次提交跑两遍。
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # 先在一个平台完成完整检查（fmt + clippy + test + Wayland feature 断言）；
+  # 失败就不进入多平台编译。
+  integrity:
+    name: integrity (linux-x86_64)
+    uses: ./.github/workflows/integrity.yml
+
+  # 普通 CI 只做多平台 debug 编译，不发布。
+  # Linux 是门禁平台；Windows/macOS 在 build.yml 里标记为 experimental。
+  build:
+    name: build
+    needs: integrity
+    uses: ./.github/workflows/build.yml
+    with:
+      profile: debug
