@@ -1,0 +1,66 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/domain",
+    "crates/application",
+    "crates/infrastructure",
+    "crates/ui",
+    "crates/app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+authors = ["bookshiyi"]
+repository = "https://github.com/bookshiyi/rundrive"
+description = "RunDrive is a Linux client that works with Microsoft OneDrive."
+
+[workspace.dependencies]
+rundrive-domain = { path = "crates/domain" }
+rundrive-application = { path = "crates/application" }
+rundrive-infrastructure = { path = "crates/infrastructure" }
+rundrive-ui = { path = "crates/ui" }
+
+async-trait = "0.1.89"
+chrono = { version = "0.4.42", default-features = false, features = ["std", "clock"] }
+thiserror = "2.0.17"
+tracing = "0.1.41"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+tokio = { version = "1.48.0", features = [
+    "rt-multi-thread",
+    "macros",
+    "sync",
+    "time",
+    "fs",
+    "io-util",
+] }
+futures-util = "0.3.31"
+reqwest = { version = "0.12.24", default-features = false, features = [
+    "rustls-tls",
+    "stream",
+    "json",
+    "charset",
+    "http2",
+] }
+oauth2 = { version = "5.0.0", default-features = false, features = [
+    "reqwest",
+    "rustls-tls",
+] }
+url = "2.5.7"
+oo7 = { version = "0.7.3", default-features = false, features = [
+    "tokio",
+    "native_crypto",
+] }
+directories = "6.0.0"
+ksni = { version = "0.3.9", features = ["blocking"] }
+toml = "0.9.8"
+toml_edit = "0.25.21"
+tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2.3"
+tiny_http = "0.12.0"
+open = "5.3.2"
+tempfile = "3.23.0"
+wiremock = "0.6.5"

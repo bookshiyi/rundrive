@@ -1,0 +1,154 @@
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use rundrive_domain::{
+    Account, AccountId, Drive, DriveId, DriveItem, FolderPage, ItemId, ItemName, PageToken,
+    RefreshToken, Transfer, TransferId, UserProfile,
+};
+
+use crate::AppResult;
+use crate::models::{AuthSession, CancelToken, ChunkOutcome, ListChildrenRequest, UploadSession};
+
+/// An executor-agnostic background task.
+pub type TaskFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+/// Spawns background work on the injected runtime.
+///
+/// The application never names Tokio; `app` supplies the adapter.
+pub trait TaskSpawner: Send + Sync {
+    fn spawn(&self, task: TaskFuture);
+}
+
+/// Sleeps for the injected duration. Used for rate-limit resume timers.
+pub trait Timer: Send + Sync {
+    fn sleep(&self, duration: Duration) -> TaskFuture;
+}
+
+/// Interactive Authorization Code + PKCE flow and token refresh.
+///
+/// `sign_in` and `restore` install the access token in the infrastructure token
+/// manager; callers only receive the refresh token they need to persist.
+#[async_trait]
+pub trait AuthGateway: Send + Sync {
+    async fn sign_in(&self) -> AppResult<AuthSession>;
+    async fn restore(&self, refresh_token: &RefreshToken) -> AppResult<AuthSession>;
+    async fn sign_out(&self) -> AppResult<()>;
+}
+
+#[async_trait]
+pub trait GraphGateway: Send + Sync {
+    async fn get_me(&self) -> AppResult<UserProfile>;
+    async fn get_default_drive(&self) -> AppResult<Drive>;
+    async fn list_children(&self, request: ListChildrenRequest) -> AppResult<FolderPage>;
+    async fn download(
+        &self,
+        drive_id: &DriveId,
+        item_id: &ItemId,
+        sink: &mut dyn DownloadSink,
+        cancel: &CancelToken,
+    ) -> AppResult<u64>;
+    async fn upload_small(
+        &self,
+        drive_id: &DriveId,
+        parent_id: &ItemId,
+        name: &ItemName,
+        data: Vec<u8>,
+    ) -> AppResult<DriveItem>;
+    async fn create_upload_session(
+        &self,
+        drive_id: &DriveId,
+        parent_id: &ItemId,
+        name: &ItemName,
+        total_bytes: u64,
+    ) -> AppResult<UploadSession>;
+    async fn upload_chunk(
+        &self,
+        session: &UploadSession,
+        offset: u64,
+        total_bytes: u64,
+        data: &[u8],
+    ) -> AppResult<ChunkOutcome>;
+    async fn cancel_upload_session(&self, session: &UploadSession) -> AppResult<()>;
+    async fn create_folder(
+        &self,
+        drive_id: &DriveId,
+        parent_id: &ItemId,
+        name: &ItemName,
+    ) -> AppResult<DriveItem>;
+}
+
+#[async_trait]
+pub trait SecretStore: Send + Sync {
+    async fn save_refresh_token(
+        &self,
+        account_id: &AccountId,
+        token: &RefreshToken,
+    ) -> AppResult<()>;
+    async fn load_refresh_token(&self, account_id: &AccountId) -> AppResult<Option<RefreshToken>>;
+    async fn delete_refresh_token(&self, account_id: &AccountId) -> AppResult<()>;
+}
+
+#[async_trait]
+pub trait AccountStore: Send + Sync {
+    async fn load(&self) -> AppResult<Option<Account>>;
+    async fn save(&self, account: &Account) -> AppResult<()>;
+    async fn clear(&self) -> AppResult<()>;
+}
+
+pub trait EventSink: Send + Sync {
+    fn emit(&self, event: crate::AppEvent);
+}
+
+pub trait Clock: Send + Sync {
+    fn now(&self) -> DateTime<Utc>;
+}
+
+/// Writes downloaded bytes to a target. Implementations own `.partial` handling
+/// and the atomic rename in `finish`.
+pub trait DownloadSink: Send {
+    fn write_chunk(&mut self, chunk: &[u8]) -> AppResult<()>;
+    fn finish(&mut self) -> AppResult<()>;
+    fn abort(&mut self);
+}
+
+/// Sequential reader used by uploads. Implementations must be bounded by
+/// `max`; returning an empty vector signals end of file.
+#[async_trait]
+pub trait UploadSource: Send {
+    fn len(&self) -> u64;
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Repositions the next read to an absolute byte offset.
+    ///
+    /// Upload sessions may report a next expected range that is behind or
+    /// ahead of the previous chunk, so sequential reads alone are not enough.
+    async fn seek_to(&mut self, position: u64) -> AppResult<()>;
+
+    async fn read_chunk(&mut self, max: usize) -> AppResult<Vec<u8>>;
+}
+
+/// Local filesystem boundary for download targets and upload sources.
+#[async_trait]
+pub trait LocalFileStore: Send + Sync {
+    async fn open_source(&self, path: &Path) -> AppResult<Box<dyn UploadSource>>;
+
+    /// Creates a download sink whose staging file is unique per transfer.
+    async fn create_sink(
+        &self,
+        path: &Path,
+        transfer_id: &TransferId,
+    ) -> AppResult<Box<dyn DownloadSink>>;
+}
+
+/// Convenience alias documenting that `PageToken` is opaque to the domain.
+pub type OpaquePageToken = PageToken;
+
+/// Convenience alias used by the transfer queue.
+pub type TransferSnapshot = Transfer;

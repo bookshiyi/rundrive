@@ -1,0 +1,180 @@
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use chrono::{DateTime, Utc};
+use rundrive_domain::{
+    DriveId, DriveItem, ItemId, ItemName, LocalPath, PageToken, RefreshToken, Transfer,
+    TransferDirection, TransferId, TransferState,
+};
+
+/// Tokens obtained by an authentication flow.
+///
+/// The access token never reaches the application or UI; infrastructure keeps
+/// it in memory and this struct only carries the refresh token that must be
+/// persisted in Secret Service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthSession {
+    pub refresh_token: RefreshToken,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListChildrenRequest {
+    pub drive_id: DriveId,
+    pub folder_id: Option<ItemId>,
+    pub page: Option<PageToken>,
+}
+
+/// Cooperative cancellation flag shared with the infrastructure streaming loop.
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadRequest {
+    pub drive_id: DriveId,
+    pub item_id: ItemId,
+    pub name: ItemName,
+    pub size: u64,
+    pub destination: LocalPath,
+    pub transfer_id: TransferId,
+    pub cancel: CancelToken,
+}
+
+#[derive(Debug, Clone)]
+pub struct UploadRequest {
+    pub drive_id: DriveId,
+    pub parent_id: ItemId,
+    pub name: ItemName,
+    pub source: LocalPath,
+    pub transfer_id: TransferId,
+    pub cancel: CancelToken,
+}
+
+/// A pre-authenticated Graph upload session URL.
+///
+/// The URL is itself a bearer capability; `Debug` redacts it so it cannot leak
+/// into logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UploadSession {
+    upload_url: String,
+}
+
+impl UploadSession {
+    pub fn new(upload_url: impl Into<String>) -> Self {
+        Self {
+            upload_url: upload_url.into(),
+        }
+    }
+
+    /// Exposes the upload URL for the Graph client only.
+    pub fn expose_url(&self) -> &str {
+        &self.upload_url
+    }
+}
+
+impl fmt::Debug for UploadSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("UploadSession(<redacted>)")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChunkOutcome {
+    InProgress { next_offset: Option<u64> },
+    Complete(DriveItem),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadResult {
+    pub item: DriveItem,
+    pub transfer: Transfer,
+}
+
+/// UI-facing snapshot of one transfer managed by the queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferSnapshot {
+    pub id: TransferId,
+    pub direction: TransferDirection,
+    pub item_id: Option<ItemId>,
+    pub name: ItemName,
+    pub state: TransferState,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub error: Option<String>,
+    pub progress_percent: u8,
+}
+
+impl From<&Transfer> for TransferSnapshot {
+    fn from(transfer: &Transfer) -> Self {
+        Self {
+            id: transfer.id().clone(),
+            direction: transfer.direction(),
+            item_id: transfer.item_id().cloned(),
+            name: transfer.name().clone(),
+            state: transfer.state(),
+            bytes_done: transfer.bytes_done(),
+            bytes_total: transfer.bytes_total(),
+            error: transfer.error().map(str::to_string),
+            progress_percent: transfer.progress_percent(),
+        }
+    }
+}
+
+/// Read-only queue status for the UI status bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferQueueStatus {
+    /// True when manual pause or a rate-limit pause is active.
+    pub paused: bool,
+    pub manually_paused: bool,
+    pub rate_limited_until: Option<DateTime<Utc>>,
+    pub running: usize,
+    pub max_concurrent: usize,
+}
+
+/// Files at or below this size use a single `PUT .../content` request.
+pub const SIMPLE_UPLOAD_LIMIT: u64 = 10 * 1024 * 1024;
+
+/// Chunk size for resumable uploads. 10 MiB is a multiple of 320 KiB, as
+/// required by the Graph upload-session API.
+pub const UPLOAD_CHUNK_SIZE: usize = 10 * 1024 * 1024;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_chunk_size_is_a_multiple_of_320_kib() {
+        const GRAPH_GRANULARITY: usize = 320 * 1024;
+        assert_eq!(UPLOAD_CHUNK_SIZE % GRAPH_GRANULARITY, 0);
+    }
+
+    #[test]
+    fn cancel_token_is_shared_between_clones() {
+        let token = CancelToken::new();
+        let clone = token.clone();
+        assert!(!clone.is_cancelled());
+        token.cancel();
+        assert!(clone.is_cancelled());
+    }
+
+    #[test]
+    fn upload_session_debug_is_redacted() {
+        let session = UploadSession::new("https://upload.example/secret-session");
+        let debug = format!("{session:?}");
+        assert!(!debug.contains("secret-session"));
+    }
+}
