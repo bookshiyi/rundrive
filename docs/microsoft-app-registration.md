@@ -65,17 +65,11 @@ If a tutorial tells you to create a client secret for a desktop app, it is wrong
 RunDrive reads the client id in this order:
 
 1. `RUNDRIVE_CLIENT_ID` environment variable;
-2. `client_id` in the config file;
-3. a built-in public client id, if the build provides one.
+2. `client_id` in the config file.
 
-For local development:
-
-```bash
-export RUNDRIVE_CLIENT_ID="your-application-client-id"
-cargo run -p rundrive
-```
-
-Open-source users can either use the project's public client id or register their own app and set `RUNDRIVE_CLIENT_ID`.
+No public client id is baked into the build, so one of the two must be set.
+Open-source users must register their own app and set `RUNDRIVE_CLIENT_ID` (or
+`client_id` in the config file).
 
 ## 7. Runtime endpoints
 

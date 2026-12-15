@@ -146,4 +146,4 @@ alive, and clicking the `Quit` menu item exited the process cleanly.
 
 ## Record results
 
-Append the date, app commit/version, account type, and observed results to `docs/PROGRESS.md` or `docs/UI_PROGRESS.md`. Do not paste tokens, authorization codes, or full download URLs.
+Append the date, app commit/version, account type, and observed results to `docs/PROGRESS.md`. Do not paste tokens, authorization codes, or full download URLs.

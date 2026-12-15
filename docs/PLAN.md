@@ -1,7 +1,7 @@
 # RunDrive — Architecture & MVP Plan
 
-Status: active
-Last updated: 2026-12-13
+Status: implemented (MVP); post-MVP in-app updates added 2026-12-14
+Last updated: 2026-12-14
 
 ## 1. Product decisions
 
@@ -125,14 +125,13 @@ Hard rules:
 ```text
 AccountId, DriveId, ItemId        # newtypes
 Account { id, display_name, account_type, tenant_id }
-Drive { id, drive_type, quota_total, quota_used }
+Drive { id, root_item_id, quota }
 DriveItem {
-  id, parent_id, name, is_folder,
-  size, etag, ctag, mtime, web_url,
+  id, name, kind, size, mtime,
 }
-RemotePath, LocalPath
+LocalPath
 Transfer { id, item_id, direction, state, bytes_done, bytes_total }
-TransferState = Queued | Running | Paused | Failed | Done | Cancelled
+TransferState = Queued | Running | Failed | Done | Cancelled
 AppError / DomainError
 ```
 
@@ -155,7 +154,7 @@ trait GraphGateway {
     async fn list_children(&self, drive_id, folder_id, page: Option<PageToken>)
         -> Result<FolderPage>;
     async fn download(&self, drive_id, item_id, sink) -> Result<DownloadResult>;
-    async fn upload_small(&self, drive_id, parent_id, name, reader, size)
+    async fn upload_small(&self, drive_id, parent_id, name, data)
         -> Result<DriveItem>;
     async fn create_upload_session(&self, drive_id, parent_id, name, size)
         -> Result<UploadSession>;
@@ -183,6 +182,10 @@ trait EventSink {
 trait Clock { fn now(&self) -> DateTime<Utc>; }
 ```
 
+Post-MVP additions: `LocalFileStore` (download sinks / upload sources),
+`TaskSpawner` and `Timer` (executor/clock injection for the queue), and
+`UpdateGateway` (in-app updates).
+
 Use `async-trait` if the trait must be used as `dyn`. If a port never needs dynamic dispatch, prefer native `async fn` in traits to reduce dependencies.
 
 ## 7. Use cases
@@ -205,9 +208,9 @@ RetryTransfer
 
 - commands come in through an `mpsc` channel;
 - progress and completion go out through `EventSink`;
-- concurrency limit starts at 4;
-- retries use bounded exponential backoff with jitter;
-- 429/503/509 pauses the queue and honors `Retry-After`.
+- concurrency limit is 3 for the MVP;
+- 429/503/509 pauses the queue and honors `Retry-After`; busy failures are
+  auto-requeued up to 3 times (no general exponential backoff yet).
 
 The UI never owns a `reqwest::Client` or a token.
 
@@ -290,7 +293,7 @@ All HTTP work runs on a dedicated Tokio runtime in a background thread. GPUI has
 
 Use `oo7` for Secret Service / Flatpak portal support:
 
-- service: `io.github.bookshiyi.RunDrive`;
+- service: `io.github.bookshiyi.rundrive`;
 - attribute: `account=<account-id>`;
 - label: `RunDrive OneDrive refresh token`;
 - store only the refresh token; access token in memory.
@@ -315,11 +318,13 @@ logs:   ~/.local/state/rundrive/logs
 Config file `config.toml` supports:
 
 ```toml
-client_id = "..."          # optional override; default baked-in public client id
+client_id = "..."          # required public client id; no default is baked in
 tenant = "consumers"       # consumers | common | tenant-id
 ```
 
-The default client id is public and safe to ship. Document how open-source users can register their own.
+No public client id ships with the build. Users register their own public
+client and set `client_id` or `RUNDRIVE_CLIENT_ID`; the README documents the
+steps.
 
 ## 9. UI plan (GPUI Kit)
 
@@ -434,7 +439,11 @@ Future, not in this MVP:
 - shared folders;
 - multiple accounts;
 - sharing links, versions, recycle bin;
-- autostart, auto-update;
+- autostart;
 - Windows/macOS.
+
+Shipped after the MVP: in-app updates from a static GitHub release manifest
+(`self_update`, SHA-256 verification, binary replacement, restart). See
+`docs/PROGRESS.md`.
 
 The clean architecture leaves room for these via new application services and infrastructure implementations, without rewriting the UI or domain.

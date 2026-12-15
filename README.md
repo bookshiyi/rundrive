@@ -15,7 +15,7 @@ The MVP is implemented: OAuth + Secret Service session persistence, Microsoft
 Graph v1.0 browsing with pagination, on-demand download/upload (including
 resumable upload sessions), transfer queue, onboarding, remote browser, transfer
 panel, settings, and a StatusNotifierItem tray. Automated verification is green
-(264 tests). The user confirmed sign-in, browse, download/upload, large upload,
+(260 tests). The user confirmed sign-in, browse, download/upload, large upload,
 create folder, restart restore, and sign-out on Wayland.
 
 Project docs:
@@ -23,10 +23,10 @@ Project docs:
 - `GOAL.md` — MVP definition of done
 - `docs/PLAN.md` — architecture and API plan
 - `docs/gpui-kit-integration.md` — GPUI Kit 0.13 / Wayland notes
-- `docs/UI_TASKS.md` — UI phases and acceptance criteria
 - `docs/VERIFICATION.md` — manual live-account verification checklist
 - `docs/microsoft-app-registration.md` — Entra app registration guide
-- `docs/PROGRESS.md` — implementation and TDD log
+- `docs/PROGRESS.md` — current status, API, and verification
+- `docs/HISTORY.md` — archived phase/TDD log
 
 Development follows TDD: non-trivial domain/application/infrastructure logic
 gets failing tests first, then the smallest implementation that passes.
