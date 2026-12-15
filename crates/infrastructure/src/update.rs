@@ -30,7 +30,9 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 /// but only in debug builds or when `RUNDRIVE_UPDATE_DEV` is explicitly set, so
 /// a release install cannot be redirected by a stray environment variable.
 pub fn manifest_url() -> String {
-    let allow_runtime_override = cfg!(debug_assertions) || env_flag("RUNDRIVE_UPDATE_DEV");
+    // A shipped release must not be redirectable through the environment; the
+    // runtime override exists only so debug builds can point at a test server.
+    let allow_runtime_override = cfg!(debug_assertions);
     let runtime = std::env::var("RUNDRIVE_UPDATE_MANIFEST").ok();
     resolve_manifest_url(
         runtime.as_deref(),
@@ -56,13 +58,6 @@ fn resolve_manifest_url(
         return url;
     }
     DEFAULT_MANIFEST_URL.to_string()
-}
-
-fn env_flag(name: &str) -> bool {
-    matches!(
-        std::env::var(name).as_deref(),
-        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes") | Ok("on")
-    )
 }
 
 /// Checks the manifest and installs the archive for the current target.

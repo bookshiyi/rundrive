@@ -119,7 +119,6 @@ async fn queue_emits_queued_running_progress_and_done_in_order() {
     let rank = |state: &TransferState| match state {
         TransferState::Queued => 0,
         TransferState::Running => 1,
-        TransferState::Paused => 2,
         TransferState::Failed | TransferState::Done | TransferState::Cancelled => 3,
     };
     assert!(
@@ -368,7 +367,7 @@ async fn busy_error_pauses_the_whole_queue_until_retry_after_and_auto_retries() 
 
     let first = queue.enqueue_download(download_request("busy", "item-busy", 1));
     let status = wait_for_status(&queue, |status| status.rate_limited_until.is_some()).await;
-    assert!(status.paused);
+    assert!(status.is_paused());
     assert_eq!(graph.downloads_for(&ItemId::new("item-busy").unwrap()), 1);
     assert_eq!(queue.transfers()[0].state, TransferState::Queued);
 
@@ -385,7 +384,7 @@ async fn busy_error_pauses_the_whole_queue_until_retry_after_and_auto_retries() 
     assert!(transfers.iter().all(|t| t.state == TransferState::Done));
     assert_eq!(graph.downloads_for(&ItemId::new("item-busy").unwrap()), 2);
     assert_eq!(graph.downloads_for(&ItemId::new("item-queued").unwrap()), 1);
-    assert!(!queue.is_paused());
+    assert!(!queue.status().is_paused());
     assert_ne!(first, second);
 }
 
@@ -549,17 +548,7 @@ async fn app_services_exposes_the_queue_api_without_transport_types() {
     let events = Arc::new(FakeEvents::default());
     let clock = Arc::new(ManualClock::default());
     let timer = Arc::new(ManualTimer::default());
-    let services = rundrive_application::AppServices::new(
-        Arc::new(FakeAuth::default()),
-        graph.clone(),
-        Arc::new(FakeSecrets::default()),
-        Arc::new(FakeAccounts::default()),
-        events.clone(),
-        local,
-        clock,
-        Arc::new(TokioSpawner),
-        timer,
-    );
+    let services = test_services(graph.clone(), local, events.clone(), clock, timer);
 
     let id = services.enqueue_download(download_request("api", "item-api", 1));
     graph.release_downloads(1);
@@ -573,7 +562,7 @@ async fn app_services_exposes_the_queue_api_without_transport_types() {
     let transfers = services.transfers();
     assert_eq!(transfers.len(), 1);
     assert_eq!(transfers[0].state, TransferState::Done);
-    assert!(!services.is_paused());
+    assert!(!services.queue_status().is_paused());
     assert_eq!(services.queue_status().max_concurrent, 3);
     assert_eq!(services.clear_finished(), 1);
     assert!(services.transfers().is_empty());
@@ -661,17 +650,7 @@ async fn sign_out_cancels_running_transfers_without_emitting_failed() {
     let events = Arc::new(FakeEvents::default());
     let clock = Arc::new(ManualClock::default());
     let timer = Arc::new(ManualTimer::default());
-    let services = rundrive_application::AppServices::new(
-        Arc::new(FakeAuth::default()),
-        graph.clone(),
-        Arc::new(FakeSecrets::default()),
-        Arc::new(FakeAccounts::default()),
-        events.clone(),
-        local.clone(),
-        clock,
-        Arc::new(TokioSpawner),
-        timer,
-    );
+    let services = test_services(graph.clone(), local.clone(), events.clone(), clock, timer);
 
     let id = services.enqueue_download(download_request("signout", "item-signout", 1));
     wait_for_active(&graph, 1).await;
@@ -706,24 +685,17 @@ async fn sign_out_resets_the_queue_and_never_starts_old_queued_jobs() {
     let events = Arc::new(FakeEvents::default());
     let clock = Arc::new(ManualClock::default());
     let timer = Arc::new(ManualTimer::default());
-    let services = rundrive_application::AppServices::new(
-        Arc::new(FakeAuth::default()),
-        graph.clone(),
-        Arc::new(FakeSecrets::default()),
-        Arc::new(FakeAccounts::default()),
-        events.clone(),
-        local,
-        clock,
-        Arc::new(TokioSpawner),
-        timer,
-    );
+    let services = test_services(graph.clone(), local, events.clone(), clock, timer);
 
     services.set_paused(true);
     let old = services.enqueue_download(download_request("old", "item-old", 1));
     services.sign_out().await.unwrap();
 
     assert!(services.transfers().is_empty());
-    assert!(!services.is_paused(), "sign-out resets the manual pause");
+    assert!(
+        !services.queue_status().is_paused(),
+        "sign-out resets the manual pause"
+    );
     services.set_paused(false);
     graph.release_downloads(2);
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -755,21 +727,11 @@ async fn app_services_transfer_ids_share_a_sequence_within_the_same_millisecond(
     let events = Arc::new(FakeEvents::default());
     let clock = Arc::new(ManualClock::default());
     let timer = Arc::new(ManualTimer::default());
-    let services = rundrive_application::AppServices::new(
-        Arc::new(FakeAuth::default()),
-        graph,
-        Arc::new(FakeSecrets::default()),
-        Arc::new(FakeAccounts::default()),
-        events,
-        local,
-        clock,
-        Arc::new(TokioSpawner),
-        timer,
-    );
+    let services = test_services(graph, local, events, clock, timer);
 
     let first = services.next_transfer_id("download");
     let second = services.next_transfer_id("download");
-    let third = services.transfer_ids().next("download");
+    let third = services.next_transfer_id("download");
 
     assert_ne!(first, second);
     assert_ne!(second, third);

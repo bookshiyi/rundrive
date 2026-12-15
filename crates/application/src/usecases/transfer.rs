@@ -83,8 +83,8 @@ impl DownloadFile {
 
         match result {
             Ok(_) => {
-                if let Err(error) = sink.finish() {
-                    sink.abort();
+                if let Err(error) = sink.finish().await {
+                    sink.abort().await;
                     self.mark_failed(&mut transfer, &error);
                     return Err(error);
                 }
@@ -96,7 +96,7 @@ impl DownloadFile {
                 Ok(transfer)
             }
             Err(error) => {
-                sink.abort();
+                sink.abort().await;
                 if error.is_cancelled() {
                     if transfer.state() == TransferState::Running {
                         transfer.cancel()?;
@@ -150,12 +150,13 @@ impl ProgressSink<'_> {
     }
 }
 
+#[async_trait::async_trait]
 impl DownloadSink for ProgressSink<'_> {
-    fn write_chunk(&mut self, chunk: &[u8]) -> AppResult<()> {
+    async fn write_chunk(&mut self, chunk: &[u8]) -> AppResult<()> {
         if self.cancel.is_cancelled() {
             return Err(AppError::Cancelled);
         }
-        self.inner.write_chunk(chunk)?;
+        self.inner.write_chunk(chunk).await?;
         // Downloads use the bytes actually streamed; the listing can be stale.
         self.transfer.advance_saturating(chunk.len() as u64)?;
         if self.should_emit() {
@@ -168,12 +169,12 @@ impl DownloadSink for ProgressSink<'_> {
         Ok(())
     }
 
-    fn finish(&mut self) -> AppResult<()> {
-        self.inner.finish()
+    async fn finish(&mut self) -> AppResult<()> {
+        self.inner.finish().await
     }
 
-    fn abort(&mut self) {
-        self.inner.abort();
+    async fn abort(&mut self) {
+        self.inner.abort().await;
     }
 }
 
@@ -277,7 +278,12 @@ impl UploadFile {
 
         match self
             .graph
-            .upload_small(&request.drive_id, &request.parent_id, &request.name, data)
+            .upload_small(
+                &request.drive_id,
+                &request.parent_id,
+                &request.name,
+                data.into(),
+            )
             .await
         {
             Ok(item) => {
@@ -316,7 +322,20 @@ impl UploadFile {
 
         let mut offset = 0u64;
         let mut restarted = false;
+        let mut rewinds = 0u8;
+        // One chunk per iteration for a healthy session, plus one full replay
+        // after a restart. A server that keeps asking for the same or an
+        // ever-earlier range must fail instead of spinning forever.
+        let max_iterations = (total / UPLOAD_CHUNK_SIZE as u64)
+            .saturating_mul(2)
+            .saturating_add(32);
+        let mut iterations = 0u64;
         loop {
+            iterations += 1;
+            if iterations > max_iterations {
+                self.cancel_session(&session).await;
+                return self.protocol_failure(transfer, "upload session made no progress");
+            }
             if request.cancel.is_cancelled() {
                 self.cancel_session(&session).await;
                 transfer.cancel()?;
@@ -360,9 +379,10 @@ impl UploadFile {
                 );
             }
 
+            let chunk_len = chunk.len() as u64;
             let outcome = self
                 .graph
-                .upload_chunk(&session, offset, total, &chunk)
+                .upload_chunk(&session, offset, total, chunk.into())
                 .await;
             let outcome = match outcome {
                 Ok(outcome) => outcome,
@@ -421,7 +441,7 @@ impl UploadFile {
                 ChunkOutcome::InProgress { next_offset } => {
                     let next = match next_offset {
                         Some(next) => next,
-                        None => offset + chunk.len() as u64,
+                        None => offset + chunk_len,
                     };
                     // `next == offset` means the server made no progress and
                     // retrying the same range forever would loop.
@@ -431,6 +451,16 @@ impl UploadFile {
                             transfer,
                             "upload session reported an invalid next offset",
                         );
+                    }
+                    if next < offset {
+                        rewinds += 1;
+                        if rewinds > 4 {
+                            self.cancel_session(&session).await;
+                            return self.protocol_failure(
+                                transfer,
+                                "upload session kept rewinding progress",
+                            );
+                        }
                     }
                     offset = next;
                     if let Err(error) = transfer.set_progress(next) {
@@ -476,8 +506,7 @@ impl UploadFile {
 
 /// Generates short, unique transfer ids for the transfer queue.
 ///
-/// Clones share the same counter, so holding a factory (or calling
-/// `AppServices::transfer_ids`) never resets the sequence.
+/// Clones share the same counter, so the sequence never resets.
 #[derive(Clone)]
 pub struct TransferIdFactory {
     clock: Arc<dyn Clock>,
@@ -493,18 +522,22 @@ impl TransferIdFactory {
     }
 
     pub fn next(&self, prefix: &str) -> TransferId {
-        let prefix = if prefix.is_empty() {
-            "transfer"
-        } else {
-            prefix
-        };
+        // The prefix is caller-supplied; sanitize it so the generated id always
+        // fits the domain limit instead of silently falling back to a different
+        // id when a long or malformed prefix is passed.
+        let mut prefix: String = prefix
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+            .take(32)
+            .collect();
+        if prefix.is_empty() {
+            prefix.push_str("transfer");
+        }
         let sequence = self.counter.fetch_add(1, Ordering::Relaxed);
         let raw = format!(
             "{prefix}-{}-{sequence}",
             self.clock.now().timestamp_millis()
         );
-        TransferId::new(raw).unwrap_or_else(|_| {
-            TransferId::new(format!("transfer-{sequence}")).expect("id is valid")
-        })
+        TransferId::new(raw).expect("generated transfer id is within the domain limits")
     }
 }

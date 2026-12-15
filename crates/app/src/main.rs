@@ -16,8 +16,8 @@ use gpui_kit::{
     WindowOptions, px, size,
 };
 use rundrive_application::{
-    AccountStore, AppEvent, AppResult, AppServices, AuthGateway, Clock, SecretStore, SettingsStore,
-    TaskSpawner, Timer,
+    AccountStore, AppDependencies, AppEvent, AppResult, AppServices, AuthGateway, Clock,
+    SecretStore, SettingsStore, TaskSpawner, Timer,
 };
 use rundrive_domain::{AppError, RefreshToken};
 use rundrive_infrastructure::auth::{OAuthClient, OAuthConfig, TokenRefresher};
@@ -31,7 +31,8 @@ use rundrive_infrastructure::settings::TomlSettingsStore;
 use rundrive_infrastructure::stores::{JsonAccountStore, SecretServiceStore};
 use rundrive_infrastructure::token::TokenManager;
 use rundrive_infrastructure::update::GitHubUpdater;
-use rundrive_ui::{RunDriveApp, ThemeChoice, UiCommand, UiEnvironment};
+use rundrive_ui::{RunDriveApp, ThemeChoice, UiEnvironment};
+use tray::TrayAction;
 
 /// Shown in the GUI when this build has no usable sign-in configuration.
 ///
@@ -111,10 +112,12 @@ fn main() {
 
     let spawner: Arc<dyn TaskSpawner> = runtime.clone();
     let timer: Arc<dyn Timer> = Arc::new(TokioTimer);
+    let settings_store: Arc<dyn SettingsStore> =
+        Arc::new(TomlSettingsStore::new(paths.config_file()));
     let (event_sink, event_receiver) = event_channel();
     let services =
         match build_services_with_events(&config, &paths, event_sink, spawner.clone(), timer) {
-            Ok(services) => Arc::new(services),
+            Ok(services) => Arc::new(services.with_settings(settings_store)),
             Err(error) => {
                 tracing::error!(%error, "could not build application services");
                 eprintln!("RunDrive could not start: {error}");
@@ -133,9 +136,7 @@ fn main() {
         }
     }));
 
-    let settings_store: Arc<dyn SettingsStore> =
-        Arc::new(TomlSettingsStore::new(paths.config_file()));
-    let initial_settings = settings_store.load().unwrap_or_else(|error| {
+    let initial_settings = services.load_settings().unwrap_or_else(|error| {
         tracing::warn!(%error, "could not read settings; using defaults");
         rundrive_application::AppSettings::default()
     });
@@ -145,7 +146,7 @@ fn main() {
     let environment = UiEnvironment {
         download_dir: download_directory(),
         version: env!("CARGO_PKG_VERSION").to_string(),
-        updater: Some(Arc::new(GitHubUpdater::new())),
+        theme,
     };
 
     let (tray_handle, tray_actions) = match tray::spawn_tray() {
@@ -168,7 +169,6 @@ fn main() {
     let opener: Rc<dyn Fn(&mut gpui_kit::App)> = {
         let services = services.clone();
         let spawner = spawner.clone();
-        let settings_store = settings_store.clone();
         let event_tx = event_tx.clone();
         let environment = environment.clone();
         let window_handle = window_handle.clone();
@@ -177,7 +177,6 @@ fn main() {
                 cx,
                 services.clone(),
                 spawner.clone(),
-                settings_store.clone(),
                 event_tx.subscribe(),
                 environment.clone(),
                 window_handle.clone(),
@@ -213,8 +212,8 @@ fn main() {
                     let _tray_handle = tray_handle;
                     let mut actions = actions;
                     while let Some(action) = actions.recv().await {
-                        match rundrive_ui::tray::map_tray_action(action) {
-                            UiCommand::ShowWindow => {
+                        match action {
+                            TrayAction::Show => {
                                 let handle = *window_handle.borrow();
                                 match handle {
                                     Some(handle) => {
@@ -229,7 +228,7 @@ fn main() {
                                     None => cx.update(|cx| opener(cx)),
                                 }
                             }
-                            UiCommand::Quit => {
+                            TrayAction::Quit => {
                                 cx.update(|cx| cx.quit());
                                 break;
                             }
@@ -255,7 +254,6 @@ fn open_main_window(
     cx: &mut gpui_kit::App,
     services: Arc<AppServices>,
     spawner: Arc<dyn TaskSpawner>,
-    settings_store: Arc<dyn SettingsStore>,
     events: tokio::sync::broadcast::Receiver<AppEvent>,
     environment: UiEnvironment,
     window_handle: Rc<RefCell<Option<AnyWindowHandle>>>,
@@ -274,15 +272,7 @@ fn open_main_window(
         move |window, cx| {
             *window_handle.borrow_mut() = Some(window.window_handle());
             cx.new(|cx| {
-                let mut app = RunDriveApp::new(
-                    services,
-                    spawner,
-                    settings_store,
-                    events,
-                    environment,
-                    window,
-                    cx,
-                );
+                let mut app = RunDriveApp::new(services, spawner, events, environment, window, cx);
                 app.start(window, cx);
                 app
             })
@@ -333,20 +323,21 @@ fn build_services_with_events(
         }
     }
 
-    let graph = Arc::new(GraphClient::new(http, tokens, refresher, GRAPH_BASE_URL));
+    let graph = Arc::new(GraphClient::new(http, tokens, refresher, GRAPH_BASE_URL)?);
     let local_files = Arc::new(LocalFiles::new());
 
-    Ok(AppServices::new(
+    Ok(AppServices::new(AppDependencies {
         auth,
         graph,
         secrets,
         accounts,
-        event_sink,
+        events: event_sink,
         local_files,
         clock,
         spawner,
         timer,
-    ))
+    })
+    .with_updater(Arc::new(GitHubUpdater::new())))
 }
 
 #[cfg(test)]
@@ -433,15 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tray_action_mapping_reaches_the_ui_commands() {
-        use rundrive_ui::TrayAction;
-        assert_eq!(
-            rundrive_ui::tray::map_tray_action(TrayAction::Quit),
-            UiCommand::Quit
-        );
-        assert_eq!(
-            rundrive_ui::tray::map_tray_action(TrayAction::Show),
-            UiCommand::ShowWindow
-        );
+    fn the_tray_actions_are_the_two_menu_entries() {
+        assert_ne!(TrayAction::Show, TrayAction::Quit);
     }
 }

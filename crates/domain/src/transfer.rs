@@ -34,7 +34,6 @@ pub enum TransferDirection {
 pub enum TransferState {
     Queued,
     Running,
-    Paused,
     Failed,
     Done,
     Cancelled,
@@ -51,7 +50,6 @@ impl fmt::Display for TransferState {
         let name = match self {
             Self::Queued => "queued",
             Self::Running => "running",
-            Self::Paused => "paused",
             Self::Failed => "failed",
             Self::Done => "done",
             Self::Cancelled => "cancelled",
@@ -140,7 +138,7 @@ impl Transfer {
 
     pub fn start(&mut self) -> Result<(), DomainError> {
         match self.state {
-            TransferState::Queued | TransferState::Paused => {
+            TransferState::Queued => {
                 self.state = TransferState::Running;
                 self.error = None;
                 Ok(())
@@ -218,19 +216,9 @@ impl Transfer {
         Ok(())
     }
 
-    pub fn pause(&mut self) -> Result<(), DomainError> {
-        match self.state {
-            TransferState::Running => {
-                self.state = TransferState::Paused;
-                Ok(())
-            }
-            from => Err(self.invalid_transition("pause", from)),
-        }
-    }
-
     pub fn fail(&mut self, message: impl Into<String>) -> Result<(), DomainError> {
         match self.state {
-            TransferState::Running => {
+            TransferState::Queued | TransferState::Running => {
                 self.state = TransferState::Failed;
                 self.error = Some(message.into());
                 Ok(())
@@ -270,10 +258,7 @@ impl Transfer {
 
     pub fn cancel(&mut self) -> Result<(), DomainError> {
         match self.state {
-            TransferState::Queued
-            | TransferState::Running
-            | TransferState::Paused
-            | TransferState::Failed => {
+            TransferState::Queued | TransferState::Running | TransferState::Failed => {
                 self.state = TransferState::Cancelled;
                 Ok(())
             }
@@ -309,15 +294,6 @@ mod tests {
             ItemName::new("file.bin").unwrap(),
             total,
         )
-    }
-
-    #[test]
-    fn paused_transfer_can_resume() {
-        let mut transfer = transfer(10);
-        transfer.start().unwrap();
-        transfer.pause().unwrap();
-        transfer.start().unwrap();
-        assert_eq!(transfer.state(), TransferState::Running);
     }
 
     #[test]

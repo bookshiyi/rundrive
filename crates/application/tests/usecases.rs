@@ -864,4 +864,8 @@ async fn transfer_id_factory_generates_unique_prefixed_ids() {
     assert!(first.as_str().starts_with("download-"));
     assert!(second.as_str().starts_with("download-"));
     assert_ne!(first, second);
+
+    // A malformed prefix is sanitized, never silently replaced by a different id.
+    let sanitized = factory.next("bad prefix\twith/separators");
+    assert!(sanitized.as_str().starts_with("badprefixwithseparators-"));
 }

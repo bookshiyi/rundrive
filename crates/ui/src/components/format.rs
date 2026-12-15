@@ -93,13 +93,11 @@ mod tests {
     fn folders_have_no_size_and_files_do() {
         let folder = DriveItem::folder(
             ItemId::new("f1").unwrap(),
-            None,
             ItemName::new("Documents").unwrap(),
             time(),
         );
         let file = DriveItem::file(
             ItemId::new("i1").unwrap(),
-            None,
             ItemName::new("a.txt").unwrap(),
             2048,
             time(),

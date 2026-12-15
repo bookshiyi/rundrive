@@ -12,8 +12,8 @@ use rundrive_domain::{
     LocalPath, PageToken, Transfer, TransferDirection, TransferId, TransferState,
 };
 use rundrive_ui::state::{
-    BrowserAction, BrowserState, FolderStatus, PendingDownloads, QueueAction, QueueState,
-    QueueStatus, Screen, SettingsAction, SettingsState, ThemeChoice, UiAction, UiState,
+    BrowserAction, BrowserState, FolderStatus, PendingDownloads, QueueAction, QueueState, Screen,
+    SettingsAction, SettingsState, ThemeChoice, UiAction, UiState,
 };
 
 fn item_id(raw: &str) -> ItemId {
@@ -33,7 +33,6 @@ fn account() -> Account {
 fn drive() -> Drive {
     Drive::new(
         DriveId::new("drive-1").unwrap(),
-        "personal".to_string(),
         item_id("root-1"),
         Some(DriveQuota::new(100, 10, 90)),
     )
@@ -44,17 +43,11 @@ fn time() -> chrono::DateTime<Utc> {
 }
 
 fn folder(id: &str, name: &str) -> DriveItem {
-    DriveItem::folder(item_id(id), None, ItemName::new(name).unwrap(), time())
+    DriveItem::folder(item_id(id), ItemName::new(name).unwrap(), time())
 }
 
 fn file(id: &str, name: &str, size: u64) -> DriveItem {
-    DriveItem::file(
-        item_id(id),
-        None,
-        ItemName::new(name).unwrap(),
-        size,
-        time(),
-    )
+    DriveItem::file(item_id(id), ItemName::new(name).unwrap(), size, time())
 }
 
 fn token(raw: &str) -> PageToken {
@@ -114,9 +107,8 @@ fn snapshot(transfer: &Transfer) -> TransferSnapshot {
     TransferSnapshot::from(transfer)
 }
 
-fn queue_status() -> QueueStatus {
-    QueueStatus {
-        paused: false,
+fn queue_status() -> TransferQueueStatus {
+    TransferQueueStatus {
         manually_paused: false,
         running: 0,
         max_concurrent: 3,
@@ -335,7 +327,7 @@ fn load_failure_is_visible_and_retryable() {
     });
 
     assert_eq!(browser.status(), &FolderStatus::Error("401".to_string()));
-    assert!(browser.is_retryable());
+    assert!(browser.error().is_some());
     assert!(browser.items().is_empty());
 }
 
@@ -546,7 +538,6 @@ fn loading_a_new_drive_invalidates_any_previous_generation() {
 
     browser.set_drive(&Drive::new(
         DriveId::new("drive-2").unwrap(),
-        "personal".to_string(),
         item_id("root-2"),
         None,
     ));
@@ -848,8 +839,7 @@ fn a_rate_limited_queue_reports_the_reason() {
     let mut queue = QueueState::new();
     queue.apply(QueueAction::Refreshed {
         transfers: vec![snapshot(&transfer(TransferState::Queued, 0))],
-        status: QueueStatus {
-            paused: true,
+        status: TransferQueueStatus {
             manually_paused: false,
             running: 0,
             max_concurrent: 3,
@@ -906,8 +896,7 @@ fn the_pause_control_follows_manual_pause_and_yields_to_rate_limits() {
 
     queue.apply(QueueAction::Refreshed {
         transfers: vec![],
-        status: QueueStatus {
-            paused: true,
+        status: TransferQueueStatus {
             manually_paused: false,
             running: 0,
             max_concurrent: 3,
@@ -930,8 +919,7 @@ fn resuming_manually_never_clears_an_active_rate_limit() {
     let mut queue = QueueState::new();
     queue.apply(QueueAction::Refreshed {
         transfers: vec![],
-        status: QueueStatus {
-            paused: true,
+        status: TransferQueueStatus {
             manually_paused: true,
             running: 0,
             max_concurrent: 3,
@@ -1034,16 +1022,13 @@ fn a_failed_browser_load_while_signed_in_stays_in_the_shell() {
 #[test]
 fn settings_load_adopts_the_persisted_theme() {
     let mut settings = SettingsState::new();
-    assert!(!settings.is_loaded());
 
     settings.apply(SettingsAction::Loaded {
         theme: ThemeChoice::Dark,
     });
 
-    assert!(settings.is_loaded());
     assert_eq!(settings.theme(), ThemeChoice::Dark);
     assert!(!settings.is_dirty());
-    assert!(!settings.can_save());
     assert!(settings.note().is_none());
 }
 
@@ -1053,12 +1038,12 @@ fn changing_the_theme_marks_settings_dirty_and_savable() {
     settings.apply(SettingsAction::Loaded {
         theme: ThemeChoice::System,
     });
-    assert!(!settings.can_save());
+    assert!(!settings.is_dirty());
 
     settings.apply(SettingsAction::ThemeChanged(ThemeChoice::Light));
     assert_eq!(settings.theme(), ThemeChoice::Light);
     assert!(settings.is_dirty());
-    assert!(settings.can_save());
+    assert!(settings.is_dirty());
     assert!(settings.note().is_none());
 
     settings.apply(SettingsAction::SaveRequested);
@@ -1068,7 +1053,7 @@ fn changing_the_theme_marks_settings_dirty_and_savable() {
     });
 
     assert!(!settings.is_dirty());
-    assert!(!settings.can_save());
+    assert!(!settings.is_dirty());
     assert_eq!(settings.note(), Some("Settings saved."));
 }
 
@@ -1084,7 +1069,7 @@ fn reverting_a_theme_change_clears_the_dirty_flag() {
 
     settings.apply(SettingsAction::ThemeChanged(ThemeChoice::Dark));
     assert!(!settings.is_dirty());
-    assert!(!settings.can_save());
+    assert!(!settings.is_dirty());
 }
 
 #[test]
@@ -1162,7 +1147,7 @@ fn a_save_that_finishes_after_another_theme_change_keeps_the_newer_choice_dirty(
         settings.is_dirty(),
         "the saved theme is Dark, so Light is still pending"
     );
-    assert!(settings.can_save());
+    assert!(settings.is_dirty());
 }
 
 #[test]
@@ -1181,25 +1166,6 @@ fn a_late_save_does_not_revert_the_choice_in_the_other_order() {
 
     assert_eq!(settings.theme(), ThemeChoice::Dark);
     assert!(settings.is_dirty());
-}
-
-#[test]
-fn a_settings_load_failure_is_distinct_from_a_save_failure() {
-    let mut settings = SettingsState::new();
-    settings.apply(SettingsAction::LoadFailed(
-        "could not read the settings file".to_string(),
-    ));
-
-    assert_eq!(
-        settings.load_error(),
-        Some("could not read the settings file")
-    );
-    assert_eq!(
-        settings.save_error(),
-        None,
-        "a read failure is not a write failure"
-    );
-    assert!(!settings.is_loaded());
 }
 
 #[test]
@@ -1238,21 +1204,27 @@ fn a_signed_out_ui_ignores_late_transfer_events_and_queue_refreshes() {
     }));
 
     assert!(state.queue().transfers().is_empty());
-    assert!(state.transfer().is_none());
     assert!(!state.is_signed_in());
 }
 
 #[test]
-fn queue_status_converts_from_the_application_read_model() {
-    let application = TransferQueueStatus {
-        paused: true,
+fn queue_status_reports_manual_and_rate_limit_pauses() {
+    let manual = TransferQueueStatus {
         manually_paused: true,
         rate_limited_until: None,
         running: 1,
         max_concurrent: 3,
     };
-    let status = QueueStatus::from(application);
-    assert!(status.paused);
-    assert!(status.manually_paused);
-    assert_eq!(status.running, 1);
+    assert!(manual.is_paused());
+    assert!(manual.manually_paused);
+    assert_eq!(manual.running, 1);
+
+    let rate_limited = TransferQueueStatus {
+        manually_paused: false,
+        rate_limited_until: Some(Utc.with_ymd_and_hms(2026, 12, 14, 10, 31, 0).unwrap()),
+        running: 0,
+        max_concurrent: 3,
+    };
+    assert!(rate_limited.is_paused());
+    assert!(!rate_limited.manually_paused);
 }

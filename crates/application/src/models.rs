@@ -76,11 +76,11 @@ impl CancelToken {
     }
 
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.store(true, Ordering::Release);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.load(Ordering::Acquire)
     }
 }
 
@@ -178,12 +178,28 @@ impl From<&Transfer> for TransferSnapshot {
 /// Read-only queue status for the UI status bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferQueueStatus {
-    /// True when manual pause or a rate-limit pause is active.
-    pub paused: bool,
     pub manually_paused: bool,
     pub rate_limited_until: Option<DateTime<Utc>>,
     pub running: usize,
     pub max_concurrent: usize,
+}
+
+impl Default for TransferQueueStatus {
+    fn default() -> Self {
+        Self {
+            manually_paused: false,
+            rate_limited_until: None,
+            running: 0,
+            max_concurrent: crate::transfer_queue::MAX_CONCURRENT_TRANSFERS,
+        }
+    }
+}
+
+impl TransferQueueStatus {
+    /// True when a manual pause or an active rate-limit pause is in effect.
+    pub fn is_paused(&self) -> bool {
+        self.manually_paused || self.rate_limited_until.is_some()
+    }
 }
 
 /// Files at or below this size use a single `PUT .../content` request.

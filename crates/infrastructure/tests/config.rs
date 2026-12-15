@@ -7,10 +7,6 @@ fn config_defaults_to_consumers_without_a_client_id() {
     let config = Config::from_toml_str("").unwrap();
     assert!(config.client_id().is_none());
     assert_eq!(config.tenant(), "consumers");
-    assert_eq!(
-        config.authority_url(),
-        "https://login.microsoftonline.com/consumers"
-    );
 }
 
 #[test]

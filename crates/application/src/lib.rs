@@ -23,7 +23,7 @@ pub use ports::{
     AccountStore, AuthGateway, Clock, DownloadSink, EventSink, GraphGateway, LocalFileStore,
     SecretStore, TaskFuture, TaskSpawner, Timer, UpdateGateway, UpdateProgress, UploadSource,
 };
-pub use services::AppServices;
+pub use services::{AppDependencies, AppServices};
 pub use settings::{AppSettings, SettingsStore};
 pub use transfer_queue::{
     DEFAULT_RATE_LIMIT_PAUSE_SECS, MAX_BUSY_AUTO_RETRIES, MAX_CONCURRENT_TRANSFERS, TransferQueue,

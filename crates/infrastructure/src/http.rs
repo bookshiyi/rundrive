@@ -21,7 +21,7 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Builds the shared reqwest client used for Graph, OAuth, and downloads.
-pub fn client_builder(user_agent: impl Into<String>) -> reqwest::ClientBuilder {
+fn client_builder(user_agent: impl Into<String>) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(user_agent.into())
         .connect_timeout(CONNECT_TIMEOUT)

@@ -2,8 +2,7 @@ use std::path::PathBuf;
 
 use rundrive_domain::{
     Account, AccountId, AccountType, AppError, DomainError, DriveId, FolderPage, ItemId, ItemKind,
-    ItemName, LocalPath, PageToken, RemotePath, Transfer, TransferDirection, TransferId,
-    TransferState,
+    ItemName, LocalPath, PageToken, Transfer, TransferDirection, TransferId, TransferState,
 };
 
 #[test]
@@ -93,37 +92,6 @@ fn listing_names_stay_permissive_but_uploads_reject_onedrive_rules() {
 }
 
 #[test]
-fn remote_path_is_normalized_and_never_escapes_root() {
-    let root = RemotePath::root();
-    assert!(root.is_root());
-    assert_eq!(root.to_string(), "/");
-
-    let path = RemotePath::parse("/Documents/2026/report.pdf").unwrap();
-    assert!(!path.is_root());
-    assert_eq!(path.segments().len(), 3);
-    assert_eq!(path.to_string(), "/Documents/2026/report.pdf");
-    assert_eq!(path.parent().unwrap().to_string(), "/Documents/2026");
-    assert_eq!(
-        path.child(&ItemName::new("next.txt").unwrap()).to_string(),
-        "/Documents/2026/report.pdf/next.txt"
-    );
-
-    assert!(RemotePath::parse("").is_err());
-    assert!(RemotePath::parse("Documents//x").is_err());
-    assert!(RemotePath::parse("/../x").is_err());
-    assert!(RemotePath::parse("/a/./b").is_err());
-    assert!(RemotePath::parse("a/b").is_err());
-    assert_eq!(
-        RemotePath::parse("/Documents")
-            .unwrap()
-            .parent()
-            .unwrap()
-            .to_string(),
-        "/"
-    );
-}
-
-#[test]
 fn local_path_is_validated() {
     assert!(LocalPath::new(PathBuf::new()).is_err());
     let path = LocalPath::new(PathBuf::from("/home/user/report.pdf")).unwrap();
@@ -131,7 +99,6 @@ fn local_path_is_validated() {
         path.as_path(),
         std::path::Path::new("/home/user/report.pdf")
     );
-    assert_eq!(path.file_name(), Some("report.pdf"));
 }
 
 #[test]
@@ -175,7 +142,6 @@ fn account_requires_display_name_and_personal_type() {
 fn drive_exposes_the_root_item_id() {
     let drive = rundrive_domain::Drive::new(
         DriveId::new("drive-1").unwrap(),
-        "personal".to_string(),
         ItemId::new("root-item-1").unwrap(),
         Some(rundrive_domain::DriveQuota::new(100, 10, 90)),
     );
@@ -187,7 +153,6 @@ fn drive_exposes_the_root_item_id() {
 fn drive_item_kind_helpers_work() {
     let folder = rundrive_domain::DriveItem::folder(
         ItemId::new("f1").unwrap(),
-        None,
         ItemName::new("Documents").unwrap(),
         chrono::Utc::now(),
     );
@@ -196,7 +161,6 @@ fn drive_item_kind_helpers_work() {
 
     let file = rundrive_domain::DriveItem::file(
         ItemId::new("x1").unwrap(),
-        None,
         ItemName::new("report.pdf").unwrap(),
         1024,
         chrono::Utc::now(),
@@ -218,7 +182,6 @@ fn transfer_follows_the_documented_state_machine() {
 
     assert_eq!(transfer.state(), TransferState::Queued);
     transfer.start().unwrap();
-    assert_eq!(transfer.state(), TransferState::Running);
     transfer.advance(40).unwrap();
     assert_eq!(transfer.bytes_done(), 40);
     assert!(
@@ -226,13 +189,6 @@ fn transfer_follows_the_documented_state_machine() {
         "progress must not exceed total"
     );
 
-    transfer.pause().unwrap();
-    assert!(
-        transfer.advance(1).is_err(),
-        "paused transfers do not advance"
-    );
-
-    transfer.start().unwrap();
     transfer.fail("network reset").unwrap();
     assert_eq!(transfer.state(), TransferState::Failed);
     assert_eq!(transfer.error(), Some("network reset"));
@@ -277,15 +233,17 @@ fn invalid_transitions_are_rejected() {
         ItemName::new("a.bin").unwrap(),
         10,
     );
-    assert!(transfer.pause().is_err(), "queued transfer cannot pause");
     assert!(
         transfer.complete().is_err(),
         "queued transfer cannot complete"
     );
     assert!(
-        transfer.fail("nope").is_err(),
-        "queued transfer cannot fail"
+        transfer.advance(1).is_err(),
+        "queued transfer cannot advance"
     );
+
+    transfer.fail("queued jobs may fail").unwrap();
+    assert_eq!(transfer.state(), TransferState::Failed);
 }
 
 #[test]

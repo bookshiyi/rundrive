@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
 use rundrive_application::{
-    AccountStore, AppEvent, AppResult, AuthGateway, AuthSession, CancelToken, ChunkOutcome, Clock,
-    DownloadSink, EventSink, GraphGateway, ListChildrenRequest, LocalFileStore, SecretStore,
-    TaskFuture, TaskSpawner, Timer, UploadSession, UploadSource,
+    AccountStore, AppDependencies, AppEvent, AppResult, AppServices, AuthGateway, AuthSession,
+    CancelToken, ChunkOutcome, Clock, DownloadSink, EventSink, GraphGateway, ListChildrenRequest,
+    LocalFileStore, SecretStore, TaskFuture, TaskSpawner, Timer, UploadSession, UploadSource,
 };
 use rundrive_domain::{
     Account, AccountId, AccountType, AppError, Drive, DriveId, DriveItem, DriveQuota, FolderPage,
@@ -37,7 +37,6 @@ pub fn test_profile() -> UserProfile {
     UserProfile::new(
         AccountId::new("account-1").unwrap(),
         "Ada Lovelace".to_string(),
-        Some("ada@example.com".to_string()),
     )
     .unwrap()
 }
@@ -45,7 +44,6 @@ pub fn test_profile() -> UserProfile {
 pub fn test_drive() -> Drive {
     Drive::new(
         DriveId::new("drive-1").unwrap(),
-        "personal".to_string(),
         ItemId::new("root-1").unwrap(),
         Some(DriveQuota::new(1000, 250, 750)),
     )
@@ -54,7 +52,6 @@ pub fn test_drive() -> Drive {
 pub fn test_item(name: &str, size: u64) -> DriveItem {
     DriveItem::file(
         ItemId::new("item-1").unwrap(),
-        None,
         ItemName::new(name).unwrap(),
         size,
         test_time(),
@@ -64,7 +61,6 @@ pub fn test_item(name: &str, size: u64) -> DriveItem {
 pub fn test_folder(name: &str) -> DriveItem {
     DriveItem::folder(
         ItemId::new("folder-1").unwrap(),
-        None,
         ItemName::new(name).unwrap(),
         test_time(),
     )
@@ -383,8 +379,9 @@ impl SharedSink {
     }
 }
 
+#[async_trait]
 impl DownloadSink for SharedSink {
-    fn write_chunk(&mut self, chunk: &[u8]) -> AppResult<()> {
+    async fn write_chunk(&mut self, chunk: &[u8]) -> AppResult<()> {
         let mut sink = self.0.lock().unwrap();
         if let Some(err) = sink.write_error.clone() {
             return Err(err);
@@ -393,12 +390,12 @@ impl DownloadSink for SharedSink {
         Ok(())
     }
 
-    fn finish(&mut self) -> AppResult<()> {
+    async fn finish(&mut self) -> AppResult<()> {
         self.0.lock().unwrap().finished = true;
         Ok(())
     }
 
-    fn abort(&mut self) {
+    async fn abort(&mut self) {
         self.0.lock().unwrap().aborted = true;
     }
 }
@@ -665,7 +662,7 @@ impl GraphGateway for FakeGraph {
             if cancel.is_cancelled() {
                 return Err(AppError::Cancelled);
             }
-            sink.write_chunk(chunk)?;
+            sink.write_chunk(chunk).await?;
             written += chunk.len() as u64;
             if let Some((after, token)) = &cancel_after
                 && index + 1 == *after
@@ -687,12 +684,12 @@ impl GraphGateway for FakeGraph {
         _drive_id: &DriveId,
         _parent_id: &ItemId,
         name: &ItemName,
-        data: Vec<u8>,
+        data: bytes::Bytes,
     ) -> AppResult<DriveItem> {
         self.upload_small_calls
             .lock()
             .unwrap()
-            .push((name.clone(), data));
+            .push((name.clone(), data.to_vec()));
         Ok(self.upload_small_item.clone())
     }
 
@@ -715,7 +712,7 @@ impl GraphGateway for FakeGraph {
         _session: &UploadSession,
         offset: u64,
         _total: u64,
-        data: &[u8],
+        data: bytes::Bytes,
     ) -> AppResult<ChunkOutcome> {
         self.chunk_data
             .lock()
@@ -766,6 +763,27 @@ impl GraphGateway for FakeGraph {
 
 pub fn page_token(raw: &str) -> PageToken {
     PageToken::new(raw).unwrap()
+}
+
+/// Builds `AppServices` for queue tests with fake auth/secret/account ports.
+pub fn test_services(
+    graph: Arc<FakeGraph>,
+    local: Arc<FakeLocalFiles>,
+    events: Arc<FakeEvents>,
+    clock: Arc<ManualClock>,
+    timer: Arc<ManualTimer>,
+) -> AppServices {
+    AppServices::new(AppDependencies {
+        auth: Arc::new(FakeAuth::default()),
+        graph,
+        secrets: Arc::new(FakeSecrets::default()),
+        accounts: Arc::new(FakeAccounts::default()),
+        events,
+        local_files: local,
+        clock,
+        spawner: Arc::new(TokioSpawner),
+        timer,
+    })
 }
 
 pub fn local_path(path: &str) -> rundrive_domain::LocalPath {

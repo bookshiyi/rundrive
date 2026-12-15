@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use rundrive_domain::{Account, AccountType, AppError};
+use rundrive_domain::{Account, AccountType};
 
 use crate::AppResult;
 use crate::events::AppEvent;
@@ -143,16 +143,10 @@ impl SignOut {
 }
 
 fn account_from_profile(profile: rundrive_domain::UserProfile) -> AppResult<Account> {
-    let account = Account::new(
+    Ok(Account::new(
         profile.id().clone(),
         profile.display_name().to_string(),
         AccountType::Personal,
         "consumers".to_string(),
-    )?;
-    if account.account_type() != AccountType::Personal {
-        return Err(AppError::Other(
-            "only personal accounts are supported".to_string(),
-        ));
-    }
-    Ok(account)
+    )?)
 }

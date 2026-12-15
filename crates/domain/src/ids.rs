@@ -46,10 +46,6 @@ macro_rules! string_id {
             pub fn as_str(&self) -> &str {
                 &self.0
             }
-
-            pub fn into_inner(self) -> String {
-                self.0
-            }
         }
 
         impl fmt::Display for $name {
@@ -85,10 +81,6 @@ impl PageToken {
 
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-
-    pub fn into_inner(self) -> String {
-        self.0
     }
 }
 
@@ -135,11 +127,6 @@ impl RefreshToken {
     /// Exposes the raw token for the secret store only.
     pub fn expose_secret(&self) -> &str {
         &self.0
-    }
-
-    /// Keeps `expose_secret` explicit at call sites that intentionally move it.
-    pub fn into_secret(self) -> String {
-        self.0
     }
 }
 

@@ -1,0 +1,563 @@
+//! Pure view-model state for the whole window.
+//!
+//! Each screen owns a small reducer in its own module; [`UiState`] is the only
+//! type the GPUI layer holds.
+
+mod browser;
+mod downloads;
+mod queue;
+mod session;
+mod settings;
+mod update;
+
+pub use browser::{BreadcrumbSegment, BrowserAction, BrowserState, FolderStatus};
+pub use downloads::PendingDownloads;
+pub use queue::{QueueAction, QueueState};
+pub use session::{Screen, SessionStatus};
+pub use settings::{SettingsAction, SettingsState, ThemeChoice};
+pub use update::{UpdateAction, UpdateState, UpdateStatus};
+
+use rundrive_application::AppEvent;
+use rundrive_domain::{Account, Drive, Transfer};
+
+use crate::components::format::format_bytes;
+
+// ---------------------------------------------------------------------------
+// Top-level UI state
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiAction {
+    RestoreStarted,
+    RestoreFinished(Option<Account>),
+    RestoreFailed(String),
+    SignInStarted,
+    SignInFinished(Account),
+    SignOutStarted,
+    SignedOut,
+    DriveLoaded(Drive),
+    TransferUpdated(Transfer),
+    Failed(String),
+    ShowScreen(Screen),
+    /// Collapse the shell sidebar to icons, or expand it again.
+    ToggleSidebar,
+    Browser(BrowserAction),
+    Queue(QueueAction),
+    Settings(SettingsAction),
+    Update(UpdateAction),
+    DismissMessage,
+}
+
+/// Pure view-model state for the whole window.
+///
+/// Keeping reduction independent of GPUI makes the state machine unit-testable
+/// without a window, executor, or network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiState {
+    status: SessionStatus,
+    drive: Option<Drive>,
+    message: Option<String>,
+    screen: Screen,
+    sidebar_collapsed: bool,
+    browser: BrowserState,
+    queue: QueueState,
+    settings: SettingsState,
+    update: UpdateState,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            status: SessionStatus::Checking,
+            drive: None,
+            message: None,
+            screen: Screen::Files,
+            sidebar_collapsed: false,
+            browser: BrowserState::new(),
+            queue: QueueState::new(),
+            settings: SettingsState::new(),
+            update: UpdateState::new(),
+        }
+    }
+}
+
+impl UiState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn signed_out() -> Self {
+        Self {
+            status: SessionStatus::SignedOut,
+            ..Self::default()
+        }
+    }
+
+    /// Test/constructor helper for a ready browser with a signed-in account.
+    pub fn signed_in(account: Account, drive: Drive) -> Self {
+        let mut state = Self::default();
+        state.apply(UiAction::RestoreFinished(Some(account)));
+        state.apply(UiAction::DriveLoaded(drive));
+        state
+    }
+
+    pub fn status(&self) -> &SessionStatus {
+        &self.status
+    }
+
+    pub fn account(&self) -> Option<&Account> {
+        match &self.status {
+            SessionStatus::SignedIn(account) => Some(account),
+            _ => None,
+        }
+    }
+
+    pub fn drive(&self) -> Option<&Drive> {
+        self.drive.as_ref()
+    }
+
+    pub fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+
+    pub fn screen(&self) -> Screen {
+        self.screen
+    }
+
+    /// Icons-only sidebar. Starts expanded and is not persisted.
+    pub fn sidebar_collapsed(&self) -> bool {
+        self.sidebar_collapsed
+    }
+
+    pub fn browser(&self) -> &BrowserState {
+        &self.browser
+    }
+
+    pub fn queue(&self) -> &QueueState {
+        &self.queue
+    }
+
+    pub fn settings(&self) -> &SettingsState {
+        &self.settings
+    }
+
+    pub fn update(&self) -> &UpdateState {
+        &self.update
+    }
+
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self.status,
+            SessionStatus::Checking | SessionStatus::SigningIn
+        )
+    }
+
+    pub fn is_signed_in(&self) -> bool {
+        matches!(self.status, SessionStatus::SignedIn(_))
+    }
+
+    pub fn can_sign_in(&self) -> bool {
+        matches!(
+            self.status,
+            SessionStatus::SignedOut | SessionStatus::Error(_)
+        )
+    }
+
+    pub fn status_text(&self) -> String {
+        match &self.status {
+            SessionStatus::Checking => "Checking your saved session…".to_string(),
+            SessionStatus::SignedOut => {
+                "Sign in to browse and transfer files in your OneDrive.".to_string()
+            }
+            SessionStatus::SigningIn => {
+                "Waiting for Microsoft sign-in in your browser…".to_string()
+            }
+            SessionStatus::SignedIn(account) => {
+                format!("Signed in as {}.", account.display_name())
+            }
+            SessionStatus::Error(message) => format!("Something went wrong: {message}"),
+        }
+    }
+
+    pub fn quota_text(&self) -> Option<String> {
+        let quota = self.drive.as_ref()?.quota()?;
+        Some(format!(
+            "{} free of {}",
+            format_bytes(quota.remaining),
+            format_bytes(quota.total)
+        ))
+    }
+
+    pub fn apply(&mut self, action: UiAction) {
+        match action {
+            UiAction::RestoreStarted => {
+                self.status = SessionStatus::Checking;
+                self.message = None;
+            }
+            UiAction::RestoreFinished(Some(account)) => {
+                self.status = SessionStatus::SignedIn(account);
+                self.message = None;
+            }
+            UiAction::RestoreFinished(None) => {
+                self.status = SessionStatus::SignedOut;
+                self.message = None;
+            }
+            UiAction::RestoreFailed(message) => {
+                self.status = SessionStatus::Error(message);
+                self.message = None;
+            }
+            UiAction::SignInStarted => {
+                self.status = SessionStatus::SigningIn;
+                self.message = None;
+            }
+            UiAction::SignInFinished(account) => {
+                self.status = SessionStatus::SignedIn(account);
+                self.message = None;
+            }
+            UiAction::SignOutStarted => {
+                self.message = None;
+            }
+            UiAction::SignedOut => {
+                self.status = SessionStatus::SignedOut;
+                self.drive = None;
+                self.message = None;
+                self.screen = Screen::Files;
+                self.browser.clear();
+                self.queue.clear();
+                // Settings are app-wide (theme) and survive sign-out.
+            }
+            UiAction::DriveLoaded(drive) => {
+                self.browser.set_drive(&drive);
+                self.drive = Some(drive);
+                self.message = None;
+            }
+            UiAction::TransferUpdated(transfer) => {
+                // Late events from a queue reset arrive after sign-out; they must
+                // not resurrect rows in the signed-out UI.
+                if !self.is_signed_in() {
+                    return;
+                }
+                self.queue.apply(QueueAction::Updated(transfer.clone()));
+            }
+            UiAction::Failed(message) => match self.status {
+                SessionStatus::SignedIn(_) => {
+                    self.message = Some(message);
+                }
+                _ => {
+                    self.status = SessionStatus::Error(message);
+                    self.message = None;
+                }
+            },
+            UiAction::ShowScreen(screen) => self.screen = screen,
+            UiAction::ToggleSidebar => self.sidebar_collapsed = !self.sidebar_collapsed,
+            UiAction::Browser(action) => self.browser.apply(action),
+            UiAction::Queue(action) => {
+                // The queue snapshot is only meaningful for a signed-in session.
+                if !self.is_signed_in() {
+                    return;
+                }
+                self.queue.apply(action);
+            }
+            UiAction::Settings(action) => self.settings.apply(action),
+            UiAction::Update(action) => self.update.apply(action),
+            UiAction::DismissMessage => self.message = None,
+        }
+    }
+
+    pub fn apply_event(&mut self, event: &AppEvent) {
+        if let Some(action) = action_for_event(event) {
+            self.apply(action);
+        }
+    }
+}
+
+/// Maps an application event to a UI action.
+///
+/// `TransferQueueChanged` has no payload: the view re-reads the authoritative
+/// queue snapshot through `AppServices::transfers()`.
+pub fn action_for_event(event: &AppEvent) -> Option<UiAction> {
+    match event {
+        AppEvent::SignedIn { account } => Some(UiAction::SignInFinished(account.clone())),
+        AppEvent::SessionRestored { account } => {
+            Some(UiAction::RestoreFinished(Some(account.clone())))
+        }
+        AppEvent::SignedOut => Some(UiAction::SignedOut),
+        AppEvent::DriveLoaded { drive } => Some(UiAction::DriveLoaded(drive.clone())),
+        AppEvent::TransferUpdated { transfer } => Some(UiAction::TransferUpdated(transfer.clone())),
+        AppEvent::TransferQueueChanged => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rundrive_application::UpdateInfo;
+    use rundrive_domain::{
+        AccountId, AccountType, DriveId, DriveQuota, ItemId, ItemName, TransferDirection,
+        TransferId,
+    };
+
+    fn account() -> Account {
+        Account::new(
+            AccountId::new("account-1").unwrap(),
+            "Ada Lovelace".to_string(),
+            AccountType::Personal,
+            "consumers".to_string(),
+        )
+        .unwrap()
+    }
+
+    fn drive() -> Drive {
+        Drive::new(
+            DriveId::new("drive-1").unwrap(),
+            ItemId::new("root-1").unwrap(),
+            Some(DriveQuota::new(100, 10, 90)),
+        )
+    }
+
+    #[test]
+    fn initial_state_is_checking_and_not_actionable() {
+        let state = UiState::new();
+        assert_eq!(state.status(), &SessionStatus::Checking);
+        assert!(state.is_busy());
+        assert!(!state.can_sign_in());
+        assert!(state.account().is_none());
+    }
+
+    #[test]
+    fn restore_without_account_moves_to_onboarding() {
+        let mut state = UiState::new();
+        state.apply(UiAction::RestoreFinished(None));
+        assert_eq!(state.status(), &SessionStatus::SignedOut);
+        assert!(state.can_sign_in());
+        assert!(!state.is_signed_in());
+    }
+
+    #[test]
+    fn restore_with_account_signs_in_and_shows_the_account() {
+        let mut state = UiState::new();
+        state.apply(UiAction::RestoreFinished(Some(account())));
+        assert!(state.is_signed_in());
+        assert_eq!(state.account().unwrap(), &account());
+        assert!(state.status_text().contains("Ada Lovelace"));
+    }
+
+    #[test]
+    fn sign_in_transitions_through_signing_in() {
+        let mut state = UiState::signed_out();
+        state.apply(UiAction::SignInStarted);
+        assert_eq!(state.status(), &SessionStatus::SigningIn);
+        assert!(state.is_busy());
+        assert!(!state.can_sign_in());
+
+        state.apply(UiAction::SignInFinished(account()));
+        assert!(state.is_signed_in());
+        assert!(!state.is_busy());
+    }
+
+    #[test]
+    fn sign_in_failure_is_visible_and_retryable() {
+        let mut state = UiState::signed_out();
+        state.apply(UiAction::SignInStarted);
+        state.apply(UiAction::Failed("browser was closed".to_string()));
+        assert!(matches!(state.status(), SessionStatus::Error(_)));
+        assert!(state.can_sign_in());
+        assert!(state.status_text().contains("browser was closed"));
+    }
+
+    #[test]
+    fn drive_load_failure_keeps_the_signed_in_session() {
+        let mut state = UiState::new();
+        state.apply(UiAction::RestoreFinished(Some(account())));
+        state.apply(UiAction::Failed("offline".to_string()));
+        assert!(state.is_signed_in());
+        assert_eq!(state.message(), Some("offline"));
+    }
+
+    #[test]
+    fn drive_is_loaded_and_cleared_on_sign_out() {
+        let mut state = UiState::new();
+        state.apply(UiAction::RestoreFinished(Some(account())));
+        state.apply(UiAction::DriveLoaded(drive()));
+        assert_eq!(state.drive().unwrap(), &drive());
+        assert_eq!(state.quota_text().as_deref(), Some("90 B free of 100 B"));
+
+        state.apply(UiAction::SignedOut);
+        assert_eq!(state.status(), &SessionStatus::SignedOut);
+        assert!(state.drive().is_none());
+        assert!(state.account().is_none());
+    }
+
+    #[test]
+    fn transfer_events_are_exposed_for_the_status_bar() {
+        let mut state = UiState::new();
+        state.apply(UiAction::RestoreFinished(Some(account())));
+        let transfer = Transfer::new(
+            TransferId::new("t1").unwrap(),
+            TransferDirection::Download,
+            Some(ItemId::new("i1").unwrap()),
+            ItemName::new("report.pdf").unwrap(),
+            100,
+        );
+        state.apply_event(&AppEvent::TransferUpdated {
+            transfer: transfer.clone(),
+        });
+        assert_eq!(state.queue().transfers().len(), 1);
+        assert_eq!(state.queue().transfers()[0].id, transfer.id().clone());
+    }
+
+    #[test]
+    fn queue_changed_events_do_not_disturb_session_state() {
+        let mut state = UiState::new();
+        state.apply_event(&AppEvent::SessionRestored { account: account() });
+        state.apply_event(&AppEvent::TransferQueueChanged);
+        assert!(state.is_signed_in());
+        assert!(state.drive().is_none());
+    }
+
+    #[test]
+    fn application_events_reduce_through_the_same_state_machine() {
+        let mut state = UiState::new();
+        state.apply_event(&AppEvent::SessionRestored { account: account() });
+        assert!(state.is_signed_in());
+        state.apply_event(&AppEvent::DriveLoaded { drive: drive() });
+        assert!(state.drive().is_some());
+        state.apply_event(&AppEvent::SignedOut);
+        assert!(!state.is_signed_in());
+    }
+
+    fn update_info() -> UpdateInfo {
+        UpdateInfo::new(
+            "0.2.0",
+            Some("2026-12-14T00:00:00Z".to_string()),
+            Some("https://github.com/bookshiyi/rundrive/releases/tag/v0.2.0".to_string()),
+        )
+    }
+
+    #[test]
+    fn an_available_update_is_installed_in_place() {
+        let mut state = UiState::new();
+        state.apply(UiAction::Update(UpdateAction::CheckStarted {
+            manual: true,
+        }));
+        assert_eq!(state.update().status(), &UpdateStatus::Checking);
+        assert!(!state.update().can_check());
+
+        state.apply(UiAction::Update(UpdateAction::Available(update_info())));
+        assert_eq!(state.update().status(), &UpdateStatus::Available);
+        assert!(state.update().has_known_update());
+        assert!(state.update().can_install());
+
+        state.apply(UiAction::Update(UpdateAction::InstallStarted));
+        assert!(matches!(
+            state.update().status(),
+            UpdateStatus::Downloading { downloaded: 0, .. }
+        ));
+        assert!(!state.update().can_install());
+
+        state.apply(UiAction::Update(UpdateAction::Progress {
+            downloaded: 50,
+            total: Some(100),
+        }));
+        assert_eq!(
+            state.update().status(),
+            &UpdateStatus::Downloading {
+                downloaded: 50,
+                total: Some(100)
+            }
+        );
+
+        state.apply(UiAction::Update(UpdateAction::Installed));
+        assert_eq!(state.update().status(), &UpdateStatus::Installed);
+        assert!(state.update().is_busy());
+    }
+
+    #[test]
+    fn automatic_check_failures_stay_silent_but_manual_ones_show() {
+        let mut state = UiState::new();
+        state.apply(UiAction::Update(UpdateAction::CheckStarted {
+            manual: false,
+        }));
+        state.apply(UiAction::Update(UpdateAction::CheckFailed(
+            "offline".to_string(),
+        )));
+        assert_eq!(state.update().status(), &UpdateStatus::Idle);
+
+        state.apply(UiAction::Update(UpdateAction::CheckStarted {
+            manual: true,
+        }));
+        state.apply(UiAction::Update(UpdateAction::CheckFailed(
+            "offline".to_string(),
+        )));
+        assert_eq!(
+            state.update().status(),
+            &UpdateStatus::CheckFailed("offline".to_string())
+        );
+        assert!(state.update().can_check());
+    }
+
+    #[test]
+    fn a_manual_up_to_date_check_is_reported() {
+        let mut state = UiState::new();
+        state.apply(UiAction::Update(UpdateAction::CheckStarted {
+            manual: false,
+        }));
+        state.apply(UiAction::Update(UpdateAction::Available(update_info())));
+        state.apply(UiAction::Update(UpdateAction::CheckStarted {
+            manual: true,
+        }));
+        state.apply(UiAction::Update(UpdateAction::UpToDate));
+        assert_eq!(state.update().status(), &UpdateStatus::UpToDate);
+        assert!(state.update().info().is_none());
+        assert!(!state.update().has_known_update());
+    }
+
+    #[test]
+    fn install_failure_keeps_the_release_visible_for_a_retry() {
+        let mut state = UiState::new();
+        state.apply(UiAction::Update(UpdateAction::Available(update_info())));
+        state.apply(UiAction::Update(UpdateAction::InstallStarted));
+        state.apply(UiAction::Update(UpdateAction::InstallFailed(
+            "not writable".to_string(),
+        )));
+        assert_eq!(
+            state.update().status(),
+            &UpdateStatus::InstallFailed("not writable".to_string())
+        );
+        assert!(state.update().has_known_update());
+        assert!(state.update().can_install());
+    }
+
+    #[test]
+    fn active_transfers_block_an_update_but_failed_ones_do_not() {
+        fn transfer(id: &str) -> Transfer {
+            Transfer::new(
+                TransferId::new(id).unwrap(),
+                TransferDirection::Upload,
+                None,
+                ItemName::new("file.bin").unwrap(),
+                10,
+            )
+        }
+
+        let mut queue = QueueState::new();
+        let mut running = transfer("t1");
+        running.start().unwrap();
+        queue.apply(QueueAction::Updated(running));
+        assert!(queue.has_active_transfers());
+
+        queue.clear();
+        let mut failed = transfer("t2");
+        failed.start().unwrap();
+        failed.fail("offline").unwrap();
+        queue.apply(QueueAction::Updated(failed));
+        assert!(!queue.has_active_transfers());
+
+        queue.clear();
+        let mut done = transfer("t3");
+        done.start().unwrap();
+        done.complete().unwrap();
+        queue.apply(QueueAction::Updated(done));
+        assert!(!queue.has_active_transfers());
+    }
+}

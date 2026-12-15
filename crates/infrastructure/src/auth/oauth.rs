@@ -242,7 +242,7 @@ impl OAuthClient {
             .transpose()?;
         let persisted = rotated.clone();
         let session = self
-            .store_standard_response(response, rotated.unwrap_or_else(|| refresh_token.clone()))
+            .install_response(response, rotated.unwrap_or_else(|| refresh_token.clone()))
             .await?;
 
         if let Some(rotated) = persisted
@@ -313,20 +313,10 @@ impl OAuthClient {
                         .to_string(),
                 )
             })?;
-        let expires_in = response
-            .expires_in()
-            .unwrap_or_else(|| Duration::from_secs(3600));
-        self.tokens
-            .set_token_response(
-                response.access_token().secret(),
-                expires_in,
-                Some(refresh_token.clone()),
-            )
-            .await;
-        Ok(AuthSession { refresh_token })
+        self.install_response(response, refresh_token).await
     }
 
-    async fn store_standard_response(
+    async fn install_response(
         &self,
         response: BasicTokenResponse,
         refresh_token: RefreshToken,
@@ -427,16 +417,8 @@ where
         RequestTokenError::Parse(_, _) => {
             AppError::Network("could not parse the OAuth token response".to_string())
         }
-        RequestTokenError::Other(message) => {
-            if message.contains("empty error response")
-                || message.contains("unexpected response Content-Type")
-            {
-                AppError::Network(format!(
-                    "OAuth token endpoint returned no usable response: {message}"
-                ))
-            } else {
-                AppError::Protocol(message)
-            }
-        }
+        RequestTokenError::Other(message) => AppError::Network(format!(
+            "OAuth token endpoint returned no usable response: {message}"
+        )),
     }
 }

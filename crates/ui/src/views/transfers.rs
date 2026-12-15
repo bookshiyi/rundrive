@@ -30,7 +30,7 @@ pub fn render(app: &mut RunDriveApp, cx: &mut Context<RunDriveApp>) -> AnyElemen
     let status_text = app.state().queue().status_text();
     let has_finished = app.state().queue().has_finished();
     let error = app.state().queue().last_error().map(str::to_string);
-    let transfers: Vec<TransferSnapshot> = app.state().queue().transfers().to_vec();
+    let transfers = app.state().queue().transfers();
 
     let mut header = h_flex()
         .gap_2()

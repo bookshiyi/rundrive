@@ -28,9 +28,9 @@ impl TomlSettingsStore {
 
     fn read_document(&self) -> AppResult<DocumentMut> {
         match std::fs::read_to_string(&self.path) {
-            Ok(raw) => raw
-                .parse::<DocumentMut>()
-                .map_err(|error| AppError::Other(format!("could not parse config.toml: {error}"))),
+            Ok(raw) => raw.parse::<DocumentMut>().map_err(|error| {
+                AppError::Protocol(format!("could not parse config.toml: {error}"))
+            }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(DocumentMut::new()),
             Err(error) => Err(AppError::Io(format!(
                 "could not read {}: {error}",

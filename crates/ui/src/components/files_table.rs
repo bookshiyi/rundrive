@@ -16,7 +16,6 @@ use rundrive_domain::DriveItem;
 
 use crate::components::format::{FileKind, file_kind, format_modified, size_label};
 
-pub const COLUMN_NAME: usize = 0;
 pub const COLUMN_SIZE: usize = 1;
 pub const COLUMN_MODIFIED: usize = 2;
 pub const COLUMN_COUNT: usize = 3;
@@ -48,10 +47,6 @@ impl FilesTableDelegate {
 
     pub fn items(&self) -> &[DriveItem] {
         &self.items
-    }
-
-    pub fn item_at(&self, row: usize) -> Option<&DriveItem> {
-        self.items.get(row)
     }
 }
 

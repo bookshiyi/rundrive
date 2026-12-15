@@ -11,7 +11,6 @@ use serde::Deserialize;
 pub struct UserDto {
     pub id: String,
     pub display_name: String,
-    pub user_principal_name: Option<String>,
 }
 
 impl UserDto {
@@ -19,7 +18,6 @@ impl UserDto {
         Ok(UserProfile::new(
             AccountId::new(self.id)?,
             self.display_name,
-            self.user_principal_name,
         )?)
     }
 }
@@ -28,8 +26,6 @@ impl UserDto {
 #[serde(rename_all = "camelCase")]
 pub struct DriveDto {
     pub id: String,
-    #[serde(default)]
-    pub drive_type: String,
     pub quota: Option<QuotaDto>,
 }
 
@@ -48,7 +44,6 @@ impl DriveDto {
     pub fn into_domain(self, root_item_id: ItemId) -> AppResult<Drive> {
         Ok(Drive::new(
             DriveId::new(self.id)?,
-            self.drive_type,
             root_item_id,
             self.quota
                 .map(|quota| DriveQuota::new(quota.total, quota.used, quota.remaining)),
@@ -68,28 +63,13 @@ pub struct ItemDto {
     pub name: String,
     pub size: Option<u64>,
     pub last_modified_date_time: Option<DateTime<Utc>>,
-    pub e_tag: Option<String>,
-    pub c_tag: Option<String>,
     pub folder: Option<serde_json::Value>,
-    pub file: Option<serde_json::Value>,
-    pub parent_reference: Option<ParentReferenceDto>,
-    pub web_url: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ParentReferenceDto {
-    pub id: Option<String>,
 }
 
 impl ItemDto {
     pub fn into_domain(self) -> AppResult<DriveItem> {
         let id = ItemId::new(self.id)?;
         let name = ItemName::new(self.name)?;
-        let parent_id = match self.parent_reference.and_then(|parent| parent.id) {
-            Some(raw) if !raw.is_empty() => Some(ItemId::new(raw)?),
-            _ => None,
-        };
         let kind = if self.folder.is_some() {
             ItemKind::Folder
         } else {
@@ -97,14 +77,13 @@ impl ItemDto {
         };
         Ok(DriveItem::new(
             id,
-            parent_id,
             name.into_inner(),
             kind,
             self.size.unwrap_or(0),
-            self.last_modified_date_time.unwrap_or_else(Utc::now),
-            self.e_tag,
-            self.c_tag,
-            self.web_url,
+            // A missing timestamp is shown as the epoch, not as "now", so a
+            // partial Graph response cannot make an old item look fresh.
+            self.last_modified_date_time
+                .unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
         ))
     }
 }
@@ -136,7 +115,6 @@ impl ChildrenDto {
 #[serde(rename_all = "camelCase")]
 pub struct UploadSessionDto {
     pub upload_url: String,
-    pub expiration_date_time: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Deserialize)]

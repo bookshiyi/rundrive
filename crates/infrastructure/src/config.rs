@@ -1,17 +1,7 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use serde::Deserialize;
 use thiserror::Error;
-
-use rundrive_application::Clock;
-
-/// Default public client id placeholder.
-///
-/// Open-source users can register their own public client and set
-/// `client_id` in `config.toml` or `RUNDRIVE_CLIENT_ID`. No client secret is
-/// ever used or accepted.
-pub const PLACEHOLDER_CLIENT_ID: &str = "";
 
 pub const DEFAULT_TENANT: &str = "consumers";
 pub const CLIENT_ID_ENV: &str = "RUNDRIVE_CLIENT_ID";
@@ -49,10 +39,9 @@ impl Config {
             toml::from_str(raw).map_err(|error| ConfigError::Parse(error.to_string()))?;
         let tenant = file.tenant.unwrap_or_else(|| DEFAULT_TENANT.to_string());
         validate_tenant(&tenant)?;
-        let client_id = normalize_optional(file.client_id.or_else(|| {
-            let placeholder = PLACEHOLDER_CLIENT_ID.trim();
-            (!placeholder.is_empty()).then(|| placeholder.to_string())
-        }));
+        // No public client id is baked into the build; users register their own
+        // public client and set `client_id` or `RUNDRIVE_CLIENT_ID`.
+        let client_id = normalize_optional(file.client_id);
         Ok(Self { client_id, tenant })
     }
 
@@ -85,10 +74,6 @@ impl Config {
 
     pub fn tenant(&self) -> &str {
         &self.tenant
-    }
-
-    pub fn authority_url(&self) -> String {
-        format!("https://login.microsoftonline.com/{}", self.tenant)
     }
 }
 
@@ -139,6 +124,8 @@ impl AppPaths {
         })
     }
 
+    /// Wires roots for tests or portable installs. Logs live under `data_dir`
+    /// because there is no XDG state root in this construction.
     pub fn with_roots(config_dir: PathBuf, data_dir: PathBuf, cache_dir: PathBuf) -> Self {
         let logs_dir = data_dir.join("logs");
         Self {
@@ -147,12 +134,6 @@ impl AppPaths {
             cache_dir,
             logs_dir,
         }
-    }
-
-    /// Wires a root for tests or portable installs.
-    pub fn with_logs(mut self, logs_dir: PathBuf) -> Self {
-        self.logs_dir = logs_dir;
-        self
     }
 
     pub fn config_dir(&self) -> &Path {
@@ -190,15 +171,4 @@ impl AppPaths {
         }
         Ok(())
     }
-}
-
-/// Helper for code that needs to stamp time without depending on `Utc::now`
-/// directly in application code.
-pub fn now(clock: &dyn Clock) -> chrono::DateTime<chrono::Utc> {
-    clock.now()
-}
-
-/// Shared clock for the composition root.
-pub fn system_clock() -> Arc<dyn Clock> {
-    Arc::new(crate::clock::SystemClock)
 }

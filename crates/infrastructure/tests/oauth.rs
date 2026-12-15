@@ -374,7 +374,7 @@ async fn two_concurrent_401s_refresh_once_and_both_succeed() {
         Arc::new(FakeSecrets::default()),
         FakeAccounts::with_account(account()),
     ));
-    let graph = GraphClient::new(reqwest::Client::new(), tokens, oauth, server.uri());
+    let graph = GraphClient::new(reqwest::Client::new(), tokens, oauth, server.uri()).unwrap();
 
     let (first, second) = tokio::join!(graph.get_me(), graph.get_me());
     assert_eq!(first.unwrap().display_name(), "Ada Lovelace");

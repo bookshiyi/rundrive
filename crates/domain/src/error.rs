@@ -68,6 +68,9 @@ pub enum AppError {
     Protocol(String),
 
     #[error("{0}")]
+    Unsupported(&'static str),
+
+    #[error("{0}")]
     Other(String),
 }
 
@@ -79,10 +82,6 @@ fn busy_message(retry_after_secs: Option<u64>) -> String {
 }
 
 impl AppError {
-    pub fn is_auth_error(&self) -> bool {
-        matches!(self, Self::AuthRequired | Self::NotSignedIn)
-    }
-
     pub fn is_cancelled(&self) -> bool {
         matches!(self, Self::Cancelled)
     }

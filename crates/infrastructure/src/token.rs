@@ -50,7 +50,10 @@ impl TokenManager {
         refresh_token: Option<RefreshToken>,
     ) {
         let expires_at = self.clock.now()
-            + Duration::from_std(expires_in).unwrap_or_else(|_| Duration::hours(1));
+            + Duration::from_std(expires_in).unwrap_or_else(|error| {
+                tracing::warn!(%error, "token expiry is out of range; using one hour");
+                Duration::hours(1)
+            });
         self.set_tokens(access_token, expires_at, refresh_token)
             .await;
     }

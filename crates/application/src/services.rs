@@ -1,23 +1,40 @@
 use std::sync::Arc;
 
 use rundrive_domain::{
-    Account, Drive, DriveId, DriveItem, FolderPage, ItemId, ItemName, Transfer, TransferId,
+    Account, AppError, Drive, DriveId, DriveItem, FolderPage, ItemId, ItemName, TransferId,
 };
 
 use crate::AppResult;
 use crate::models::{
-    DownloadRequest, ListChildrenRequest, TransferQueueStatus, TransferSnapshot, UploadRequest,
-    UploadResult,
+    DownloadRequest, InstallOutcome, ListChildrenRequest, TransferQueueStatus, TransferSnapshot,
+    UpdateInfo, UploadRequest,
 };
 use crate::ports::{
     AccountStore, AuthGateway, Clock, EventSink, GraphGateway, LocalFileStore, SecretStore,
-    TaskSpawner, Timer,
+    TaskSpawner, Timer, UpdateGateway, UpdateProgress,
 };
+use crate::settings::{AppSettings, SettingsStore};
 use crate::transfer_queue::TransferQueue;
 use crate::usecases::{
-    CreateFolder, DownloadFile, ListFolder, LoadDrive, RefreshFolder, RestoreSession, SignIn,
-    SignOut, TransferIdFactory, UploadFile,
+    CreateFolder, ListFolder, LoadDrive, RefreshFolder, RestoreSession, SignIn, SignOut,
+    TransferIdFactory,
 };
+
+/// The concrete ports wired by the composition root.
+///
+/// Grouping them keeps `AppServices::new` from taking nine positional
+/// arguments; tests can fill the irrelevant ports with in-memory fakes.
+pub struct AppDependencies {
+    pub auth: Arc<dyn AuthGateway>,
+    pub graph: Arc<dyn GraphGateway>,
+    pub secrets: Arc<dyn SecretStore>,
+    pub accounts: Arc<dyn AccountStore>,
+    pub events: Arc<dyn EventSink>,
+    pub local_files: Arc<dyn LocalFileStore>,
+    pub clock: Arc<dyn Clock>,
+    pub spawner: Arc<dyn TaskSpawner>,
+    pub timer: Arc<dyn Timer>,
+}
 
 /// Composition-facing facade used by the UI.
 ///
@@ -30,43 +47,57 @@ pub struct AppServices {
     secrets: Arc<dyn SecretStore>,
     accounts: Arc<dyn AccountStore>,
     events: Arc<dyn EventSink>,
-    local_files: Arc<dyn LocalFileStore>,
     queue: Arc<TransferQueue>,
     transfer_ids: TransferIdFactory,
+    updater: Option<Arc<dyn UpdateGateway>>,
+    settings: Option<Arc<dyn SettingsStore>>,
 }
 
 impl AppServices {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        auth: Arc<dyn AuthGateway>,
-        graph: Arc<dyn GraphGateway>,
-        secrets: Arc<dyn SecretStore>,
-        accounts: Arc<dyn AccountStore>,
-        events: Arc<dyn EventSink>,
-        local_files: Arc<dyn LocalFileStore>,
-        clock: Arc<dyn Clock>,
-        spawner: Arc<dyn TaskSpawner>,
-        timer: Arc<dyn Timer>,
-    ) -> Self {
-        let queue = Arc::new(TransferQueue::new(
-            graph.clone(),
-            local_files.clone(),
-            events.clone(),
-            clock.clone(),
-            spawner,
-            timer,
-        ));
-        let transfer_ids = TransferIdFactory::new(clock.clone());
-        Self {
+    pub fn new(dependencies: AppDependencies) -> Self {
+        let AppDependencies {
             auth,
             graph,
             secrets,
             accounts,
             events,
             local_files,
+            clock,
+            spawner,
+            timer,
+        } = dependencies;
+        let queue = Arc::new(TransferQueue::new(
+            graph.clone(),
+            local_files,
+            events.clone(),
+            clock.clone(),
+            spawner,
+            timer,
+        ));
+        let transfer_ids = TransferIdFactory::new(clock);
+        Self {
+            auth,
+            graph,
+            secrets,
+            accounts,
+            events,
             queue,
             transfer_ids,
+            updater: None,
+            settings: None,
         }
+    }
+
+    /// Attaches the in-app updater. Tests and headless builds leave it absent.
+    pub fn with_updater(mut self, updater: Arc<dyn UpdateGateway>) -> Self {
+        self.updater = Some(updater);
+        self
+    }
+
+    /// Attaches the settings store used by the Settings screen.
+    pub fn with_settings(mut self, settings: Arc<dyn SettingsStore>) -> Self {
+        self.settings = Some(settings);
+        self
     }
 
     pub async fn sign_in(&self) -> AppResult<Account> {
@@ -127,26 +158,6 @@ impl AppServices {
             .await
     }
 
-    pub async fn download_file(&self, request: DownloadRequest) -> AppResult<Transfer> {
-        DownloadFile::new(
-            self.graph.clone(),
-            self.local_files.clone(),
-            self.events.clone(),
-        )
-        .execute(request)
-        .await
-    }
-
-    pub async fn upload_file(&self, request: UploadRequest) -> AppResult<UploadResult> {
-        UploadFile::new(
-            self.graph.clone(),
-            self.local_files.clone(),
-            self.events.clone(),
-        )
-        .execute(request)
-        .await
-    }
-
     pub async fn create_folder(
         &self,
         drive_id: DriveId,
@@ -158,13 +169,8 @@ impl AppServices {
             .await
     }
 
-    /// Returns a clone of the shared id factory. Clones keep the same counter,
-    /// so the sequence never resets.
-    pub fn transfer_ids(&self) -> TransferIdFactory {
-        self.transfer_ids.clone()
-    }
-
-    /// Generates the next transfer id. Prefer this over holding a factory.
+    /// Generates the next transfer id. The sequence is shared for the lifetime
+    /// of the service, so ids never collide across rapid requests.
     pub fn next_transfer_id(&self, prefix: &str) -> TransferId {
         self.transfer_ids.next(prefix)
     }
@@ -199,16 +205,43 @@ impl AppServices {
         self.queue.set_paused(paused);
     }
 
-    pub fn is_paused(&self) -> bool {
-        self.queue.is_paused()
-    }
-
     pub fn queue_status(&self) -> TransferQueueStatus {
         self.queue.status()
     }
 
-    /// Cancels all queued/running transfers, e.g. before sign-out.
-    pub fn cancel_all_transfers(&self) -> usize {
-        self.queue.cancel_all()
+    pub fn has_updater(&self) -> bool {
+        self.updater.is_some()
+    }
+
+    fn updater(&self) -> AppResult<&dyn UpdateGateway> {
+        self.updater.as_deref().ok_or(AppError::Unsupported(
+            "in-app updates are only available in packaged builds",
+        ))
+    }
+
+    pub async fn check_for_update(&self) -> AppResult<Option<UpdateInfo>> {
+        self.updater()?.check().await
+    }
+
+    pub async fn install_update(&self, progress: UpdateProgress) -> AppResult<InstallOutcome> {
+        self.updater()?.install(progress).await
+    }
+
+    pub fn restart_for_update(&self) -> AppResult<()> {
+        self.updater()?.restart()
+    }
+
+    fn settings_store(&self) -> AppResult<&dyn SettingsStore> {
+        self.settings.as_deref().ok_or(AppError::Unsupported(
+            "settings storage is not wired in this build",
+        ))
+    }
+
+    pub fn load_settings(&self) -> AppResult<AppSettings> {
+        self.settings_store()?.load()
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> AppResult<()> {
+        self.settings_store()?.save(settings)
     }
 }

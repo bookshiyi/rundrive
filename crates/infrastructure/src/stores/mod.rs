@@ -1,9 +1,11 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use rundrive_application::{AccountStore, AppResult, SecretStore};
 use rundrive_domain::{Account, AccountId, AccountType, AppError, RefreshToken};
 use serde::{Deserialize, Serialize};
+use tokio::sync::OnceCell;
 
 const SERVICE_NAME: &str = "io.github.bookshiyi.rundrive";
 const SECRET_LABEL: &str = "RunDrive OneDrive refresh token";
@@ -93,12 +95,24 @@ impl AccountStore for JsonAccountStore {
 
 /// Refresh-token storage backed by Secret Service or the sandbox file portal
 /// through `oo7`.
-#[derive(Debug, Clone, Default)]
-pub struct SecretServiceStore;
+///
+/// The keyring handle is opened lazily once and reused: `oo7::Keyring::new`
+/// performs sandbox detection and opens the D-Bus/file backend, so rebuilding it
+/// per operation is needless work and can re-prompt on a flaky portal.
+#[derive(Clone, Default)]
+pub struct SecretServiceStore {
+    keyring: Arc<OnceCell<oo7::Keyring>>,
+}
+
+impl std::fmt::Debug for SecretServiceStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretServiceStore")
+    }
+}
 
 impl SecretServiceStore {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 
     pub fn attributes(account_id: &AccountId) -> Vec<(String, String)> {
@@ -106,6 +120,16 @@ impl SecretServiceStore {
             ("service".to_string(), SERVICE_NAME.to_string()),
             ("account".to_string(), account_id.as_str().to_string()),
         ]
+    }
+
+    async fn keyring(&self) -> AppResult<&oo7::Keyring> {
+        self.keyring
+            .get_or_try_init(|| async {
+                oo7::Keyring::new()
+                    .await
+                    .map_err(|error| AppError::Io(format!("Secret Service unavailable: {error}")))
+            })
+            .await
     }
 }
 
@@ -116,9 +140,7 @@ impl SecretStore for SecretServiceStore {
         account_id: &AccountId,
         token: &RefreshToken,
     ) -> AppResult<()> {
-        let keyring = oo7::Keyring::new()
-            .await
-            .map_err(|error| AppError::Io(format!("Secret Service unavailable: {error}")))?;
+        let keyring = self.keyring().await?;
         let attributes = Self::attributes(account_id);
         keyring
             .create_item(
@@ -132,9 +154,7 @@ impl SecretStore for SecretServiceStore {
     }
 
     async fn load_refresh_token(&self, account_id: &AccountId) -> AppResult<Option<RefreshToken>> {
-        let keyring = oo7::Keyring::new()
-            .await
-            .map_err(|error| AppError::Io(format!("Secret Service unavailable: {error}")))?;
+        let keyring = self.keyring().await?;
         let attributes = Self::attributes(account_id);
         let items = keyring
             .search_items(&attributes)
@@ -154,9 +174,7 @@ impl SecretStore for SecretServiceStore {
     }
 
     async fn delete_refresh_token(&self, account_id: &AccountId) -> AppResult<()> {
-        let keyring = oo7::Keyring::new()
-            .await
-            .map_err(|error| AppError::Io(format!("Secret Service unavailable: {error}")))?;
+        let keyring = self.keyring().await?;
         let attributes = Self::attributes(account_id);
         keyring
             .delete(&attributes)

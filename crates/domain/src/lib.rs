@@ -15,5 +15,5 @@ pub use ids::{AccountId, DriveId, ItemId, PageToken, RefreshToken};
 pub use models::{
     Account, AccountType, Drive, DriveItem, DriveQuota, FolderPage, ItemKind, UserProfile,
 };
-pub use path::{ItemName, LocalPath, RemotePath};
+pub use path::{ItemName, LocalPath};
 pub use transfer::{Transfer, TransferDirection, TransferId, TransferState};

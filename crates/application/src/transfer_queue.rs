@@ -26,6 +26,10 @@ pub const MAX_BUSY_AUTO_RETRIES: u8 = 3;
 /// Upper bound so a malformed `Retry-After` cannot stall the queue forever.
 const MAX_RATE_LIMIT_PAUSE_SECS: u64 = 60 * 60;
 
+/// The sign-out suppression set only needs a short window; bound it so a
+/// long-lived process cannot accumulate every id ever reset.
+const MAX_RESET_IDS: usize = 1024;
+
 /// Application-owned transfer queue.
 ///
 /// The queue keeps its own snapshots, schedules work through an injected
@@ -36,7 +40,6 @@ pub struct TransferQueue {
     inner: Arc<Mutex<QueueState>>,
     graph: Arc<dyn GraphGateway>,
     local_files: Arc<dyn LocalFileStore>,
-    downstream: Arc<dyn EventSink>,
     event_sink: Arc<dyn EventSink>,
     clock: Arc<dyn Clock>,
     spawner: Arc<dyn TaskSpawner>,
@@ -136,7 +139,7 @@ struct QueueEventSink {
 impl EventSink for QueueEventSink {
     fn emit(&self, mut event: AppEvent) {
         if let AppEvent::TransferUpdated { transfer } = &mut event {
-            let mut state = self.state.lock().expect("transfer queue mutex poisoned");
+            let mut state = lock_state(&self.state);
             if let Some(job) = state.jobs.iter_mut().find(|job| job.id == *transfer.id()) {
                 // Once cancellation has been requested (especially on sign-out),
                 // an auth/network failure must not surface as Failed.
@@ -174,7 +177,6 @@ impl TransferQueue {
             inner,
             graph,
             local_files,
-            downstream: events,
             event_sink,
             clock,
             spawner,
@@ -291,7 +293,7 @@ impl TransferQueue {
                     job.kind.cancel().cancel();
                 } else if matches!(
                     job.transfer.state(),
-                    TransferState::Queued | TransferState::Running | TransferState::Paused
+                    TransferState::Queued | TransferState::Running
                 ) {
                     job.cancel_requested = true;
                     if job.transfer.cancel().is_ok() {
@@ -323,6 +325,12 @@ impl TransferQueue {
             for job in &mut state.jobs {
                 job.cancel_requested = true;
                 job.kind.cancel().cancel();
+            }
+            // The suppression set only needs a short window around sign-out.
+            // Bound it so a long-lived process cannot accumulate every id ever
+            // reset across many sessions.
+            if state.reset_ids.len() + ids.len() > MAX_RESET_IDS {
+                state.reset_ids.clear();
             }
             state.reset_ids.extend(ids);
             state.jobs.clear();
@@ -383,16 +391,11 @@ impl TransferQueue {
         }
     }
 
-    pub fn is_paused(&self) -> bool {
-        self.status().paused
-    }
-
     pub fn status(&self) -> TransferQueueStatus {
         let state = self.lock();
         let now = self.clock.now();
         let rate_limited_until = state.rate_limited_until.filter(|until| *until > now);
         TransferQueueStatus {
-            paused: state.paused || rate_limited_until.is_some(),
             manually_paused: state.paused,
             rate_limited_until,
             running: state.running,
@@ -446,10 +449,7 @@ impl TransferQueue {
     }
 
     async fn run_job(self, id: TransferId, kind: JobKind) {
-        let sink: Arc<dyn EventSink> = Arc::new(QueueEventSink {
-            state: self.inner.clone(),
-            downstream: self.downstream.clone(),
-        });
+        let sink = self.event_sink.clone();
         let result = match kind {
             JobKind::Download(request) => {
                 DownloadFile::new(self.graph.clone(), self.local_files.clone(), sink)
@@ -517,7 +517,7 @@ impl TransferQueue {
                             job.transfer = new_transfer(&kind, total);
                             changed_transfer = Some(job.transfer.clone());
                         } else if job.transfer.state() != TransferState::Failed {
-                            fail_queued_or_running(
+                            fail_if_active(
                                 &mut job.transfer,
                                 AppError::Busy { retry_after_secs }.to_string(),
                             );
@@ -529,7 +529,7 @@ impl TransferQueue {
                 Some(other) => {
                     let job = &mut state.jobs[index];
                     if !job.transfer.state().is_terminal() {
-                        fail_queued_or_running(&mut job.transfer, other.to_string());
+                        fail_if_active(&mut job.transfer, other.to_string());
                         changed_transfer = Some(job.transfer.clone());
                     }
                 }
@@ -586,12 +586,21 @@ impl TransferQueue {
     }
 
     fn emit_changed(&self) {
-        self.downstream.emit(AppEvent::TransferQueueChanged);
+        self.event_sink.emit(AppEvent::TransferQueueChanged);
     }
 
     fn lock(&self) -> MutexGuard<'_, QueueState> {
-        self.inner.lock().expect("transfer queue mutex poisoned")
+        lock_state(&self.inner)
     }
+}
+
+fn lock_state(state: &Mutex<QueueState>) -> MutexGuard<'_, QueueState> {
+    // A panic while holding the queue lock must not poison every later call and
+    // take the whole app down with it. The queue is internal, and recovering the
+    // guard keeps `enqueue`/`status`/event delivery working after a bad job.
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn new_transfer(kind: &JobKind, total: u64) -> Transfer {
@@ -604,11 +613,12 @@ fn new_transfer(kind: &JobKind, total: u64) -> Transfer {
     )
 }
 
-fn fail_queued_or_running(transfer: &mut Transfer, message: String) {
-    if transfer.state() == TransferState::Queued {
-        let _ = transfer.start();
-    }
-    if transfer.state() == TransferState::Running {
-        let _ = transfer.fail(message);
+fn fail_if_active(transfer: &mut Transfer, message: String) {
+    if matches!(
+        transfer.state(),
+        TransferState::Queued | TransferState::Running
+    ) && let Err(error) = transfer.fail(message)
+    {
+        tracing::warn!(%error, "could not mark a transfer as failed");
     }
 }

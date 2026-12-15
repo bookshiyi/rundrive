@@ -7,8 +7,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rundrive_domain::{
-    Account, AccountId, Drive, DriveId, DriveItem, FolderPage, ItemId, ItemName, PageToken,
-    RefreshToken, Transfer, TransferId, UserProfile,
+    Account, AccountId, Drive, DriveId, DriveItem, FolderPage, ItemId, ItemName, RefreshToken,
+    TransferId, UserProfile,
 };
 
 use crate::AppResult;
@@ -52,12 +52,14 @@ pub trait GraphGateway: Send + Sync {
         sink: &mut dyn DownloadSink,
         cancel: &CancelToken,
     ) -> AppResult<u64>;
+    /// `data` is `Bytes` so a retried/duplicated request body does not copy a
+    /// 10 MiB upload chunk.
     async fn upload_small(
         &self,
         drive_id: &DriveId,
         parent_id: &ItemId,
         name: &ItemName,
-        data: Vec<u8>,
+        data: bytes::Bytes,
     ) -> AppResult<DriveItem>;
     async fn create_upload_session(
         &self,
@@ -71,7 +73,7 @@ pub trait GraphGateway: Send + Sync {
         session: &UploadSession,
         offset: u64,
         total_bytes: u64,
-        data: &[u8],
+        data: bytes::Bytes,
     ) -> AppResult<ChunkOutcome>;
     async fn cancel_upload_session(&self, session: &UploadSession) -> AppResult<()>;
     async fn create_folder(
@@ -127,21 +129,22 @@ pub trait Clock: Send + Sync {
 
 /// Writes downloaded bytes to a target. Implementations own `.partial` handling
 /// and the atomic rename in `finish`.
+///
+/// The methods are async so disk writes and `fsync` do not block a Tokio worker
+/// thread while the download streams.
+#[async_trait]
 pub trait DownloadSink: Send {
-    fn write_chunk(&mut self, chunk: &[u8]) -> AppResult<()>;
-    fn finish(&mut self) -> AppResult<()>;
-    fn abort(&mut self);
+    async fn write_chunk(&mut self, chunk: &[u8]) -> AppResult<()>;
+    async fn finish(&mut self) -> AppResult<()>;
+    async fn abort(&mut self);
 }
 
 /// Sequential reader used by uploads. Implementations must be bounded by
 /// `max`; returning an empty vector signals end of file.
+#[allow(clippy::len_without_is_empty)] // EOF is signalled by an empty read.
 #[async_trait]
 pub trait UploadSource: Send {
     fn len(&self) -> u64;
-
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 
     /// Repositions the next read to an absolute byte offset.
     ///
@@ -164,9 +167,3 @@ pub trait LocalFileStore: Send + Sync {
         transfer_id: &TransferId,
     ) -> AppResult<Box<dyn DownloadSink>>;
 }
-
-/// Convenience alias documenting that `PageToken` is opaque to the domain.
-pub type OpaquePageToken = PageToken;
-
-/// Convenience alias used by the transfer queue.
-pub type TransferSnapshot = Transfer;
