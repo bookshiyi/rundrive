@@ -114,8 +114,24 @@ fn default_client(server: &MockServer, tokens: Arc<TokenManager>) -> OAuthClient
 }
 
 #[test]
+fn production_config_uses_the_embedded_personal_registration() {
+    let config = OAuthConfig::production();
+    assert_eq!(
+        config.authorize_url(),
+        "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize"
+    );
+    assert_eq!(
+        config.token_url(),
+        "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
+    );
+}
+
+#[test]
 fn authorization_url_uses_pkce_state_and_least_privilege_scopes() {
-    let config = OAuthConfig::from_parts("public-client-id", "consumers");
+    let config = OAuthConfig::with_authority(
+        "public-client-id",
+        "https://login.microsoftonline.com/consumers",
+    );
     let client = OAuthClient::new(
         reqwest::Client::new(),
         token_manager(),
@@ -146,20 +162,6 @@ fn authorization_url_uses_pkce_state_and_least_privilege_scopes() {
     assert!(scope.contains("offline_access"));
     assert!(scope.contains("User.Read"));
     assert!(!url.as_str().contains("client_secret"));
-}
-
-#[test]
-fn oauth_config_requires_a_client_id() {
-    let result = OAuthConfig::from_config(
-        &rundrive_infrastructure::config::Config::from_toml_str("").unwrap(),
-    );
-    assert_eq!(
-        result.err(),
-        Some(AppError::Configuration(
-            "client id is not configured; set client_id in config.toml or RUNDRIVE_CLIENT_ID"
-                .to_string()
-        ))
-    );
 }
 
 #[tokio::test]

@@ -15,11 +15,22 @@ use tokio::sync::Mutex;
 use url::Url;
 
 use crate::auth::{TokenRefresher, loopback::LoopbackServer};
-use crate::config::Config;
 use crate::token::TokenManager;
 
 pub const SCOPES: [&str; 3] = ["Files.ReadWrite", "offline_access", "User.Read"];
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The application registration compiled into the binary.
+///
+/// This is source configuration, not user configuration: the packaged app never
+/// reads a client id from the environment or the user's config directory.
+const APP_CONFIG: &str = include_str!("../../../../config/app.toml");
+
+#[derive(Debug, serde::Deserialize)]
+struct AppConfigFile {
+    client_id: String,
+    tenant: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OAuthConfig {
@@ -29,35 +40,26 @@ pub struct OAuthConfig {
 }
 
 impl OAuthConfig {
-    pub fn from_config(config: &Config) -> AppResult<Self> {
-        let Some(client_id) = config.client_id() else {
-            return Err(AppError::Configuration(
-                "client id is not configured; set client_id in config.toml or RUNDRIVE_CLIENT_ID"
-                    .to_string(),
-            ));
-        };
-        Ok(Self::from_parts(client_id, config.tenant()))
+    /// The fixed configuration used by the shipped application.
+    pub fn production() -> Self {
+        let file: AppConfigFile = toml::from_str(APP_CONFIG).expect("config/app.toml is valid");
+        assert!(
+            !file.client_id.trim().is_empty(),
+            "config/app.toml must define a client id"
+        );
+        Self::with_authority(
+            file.client_id,
+            format!("https://login.microsoftonline.com/{}", file.tenant),
+        )
     }
 
-    pub fn from_parts(client_id: impl Into<String>, tenant: &str) -> Self {
-        Self {
-            client_id: client_id.into(),
-            authority: format!("https://login.microsoftonline.com/{tenant}"),
-            scopes: SCOPES.iter().map(|scope| scope.to_string()).collect(),
-        }
-    }
-
-    /// Test/advanced override for the authority base URL.
+    /// Test override for the authority base URL.
     pub fn with_authority(client_id: impl Into<String>, authority: impl Into<String>) -> Self {
         Self {
             client_id: client_id.into(),
             authority: authority.into(),
             scopes: SCOPES.iter().map(|scope| scope.to_string()).collect(),
         }
-    }
-
-    pub fn client_id(&self) -> &str {
-        &self.client_id
     }
 
     pub fn authorize_url(&self) -> String {

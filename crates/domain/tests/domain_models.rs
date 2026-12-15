@@ -238,6 +238,6 @@ fn app_error_display_is_safe_and_actionable() {
     let cancelled = AppError::Cancelled;
     assert_eq!(cancelled.to_string(), "operation cancelled");
 
-    let config = AppError::Configuration("client id is not configured".to_string());
-    assert!(config.to_string().contains("client id"));
+    let config = AppError::Configuration("invalid OAuth redirect URL".to_string());
+    assert!(config.to_string().contains("invalid OAuth redirect URL"));
 }

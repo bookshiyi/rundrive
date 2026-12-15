@@ -10,7 +10,6 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, QuitMode, TaskExt, TitlebarOptions, WindowBounds,
     WindowOptions, px, size,
@@ -19,10 +18,10 @@ use rundrive_application::{
     AccountStore, AppDependencies, AppEvent, AppResult, AppServices, AuthGateway, Clock,
     SecretStore, SettingsStore, TaskSpawner, Timer,
 };
-use rundrive_domain::{AppError, RefreshToken};
+use rundrive_domain::AppError;
 use rundrive_infrastructure::auth::{OAuthClient, OAuthConfig, TokenRefresher};
 use rundrive_infrastructure::clock::SystemClock;
-use rundrive_infrastructure::config::{AppPaths, Config};
+use rundrive_infrastructure::config::AppPaths;
 use rundrive_infrastructure::events::event_channel;
 use rundrive_infrastructure::graph::{GRAPH_BASE_URL, GraphClient};
 use rundrive_infrastructure::local_files::LocalFiles;
@@ -33,51 +32,6 @@ use rundrive_infrastructure::token::TokenManager;
 use rundrive_infrastructure::update::GitHubUpdater;
 use rundrive_ui::{RunDriveApp, ThemeChoice, UiEnvironment};
 use tray::TrayAction;
-
-/// Shown in the GUI when this build has no usable sign-in configuration.
-///
-/// Deliberately generic: how sign-in is configured is documented outside the
-/// app, and the window must not expose configuration details.
-const SIGN_IN_NOT_CONFIGURED: &str =
-    "Microsoft sign-in is not configured on this computer. See the RunDrive documentation.";
-
-/// Stand-in auth used when the binary has no usable sign-in configuration. It
-/// keeps the app launchable and surfaces a generic, actionable error instead of
-/// panicking at startup.
-struct MissingClientIdAuth;
-
-#[async_trait]
-impl AuthGateway for MissingClientIdAuth {
-    async fn sign_in(&self) -> AppResult<()> {
-        Err(unconfigured_error())
-    }
-
-    async fn restore(&self, _refresh_token: &RefreshToken) -> AppResult<()> {
-        Err(unconfigured_error())
-    }
-
-    async fn persist_refresh_token(
-        &self,
-        _account_id: &rundrive_domain::AccountId,
-    ) -> AppResult<()> {
-        Err(unconfigured_error())
-    }
-
-    async fn sign_out(&self) -> AppResult<()> {
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl TokenRefresher for MissingClientIdAuth {
-    async fn refresh_access_token(&self, _rejected_access_token: Option<&str>) -> AppResult<()> {
-        Err(unconfigured_error())
-    }
-}
-
-fn unconfigured_error() -> AppError {
-    AppError::Other(SIGN_IN_NOT_CONFIGURED.to_string())
-}
 
 fn main() {
     let paths = match AppPaths::discover() {
@@ -98,14 +52,6 @@ fn main() {
         tracing::warn!(%error, "could not create all RunDrive directories");
     }
 
-    let config = match Config::load(paths.config_dir()) {
-        Ok(config) => config,
-        Err(error) => {
-            tracing::warn!(%error, "falling back to default configuration");
-            Config::from_toml_str("").expect("empty config is valid")
-        }
-    };
-
     let runtime = match BackendRuntime::start() {
         Ok(runtime) => Arc::new(runtime),
         Err(error) => {
@@ -119,15 +65,14 @@ fn main() {
     let settings_store: Arc<dyn SettingsStore> =
         Arc::new(TomlSettingsStore::new(paths.config_file()));
     let (event_sink, event_receiver) = event_channel();
-    let services =
-        match build_services_with_events(&config, &paths, event_sink, spawner.clone(), timer) {
-            Ok(services) => Arc::new(services.with_settings(settings_store)),
-            Err(error) => {
-                tracing::error!(%error, "could not build application services");
-                eprintln!("RunDrive could not start: {error}");
-                return;
-            }
-        };
+    let services = match build_services_with_events(&paths, event_sink, spawner.clone(), timer) {
+        Ok(services) => Arc::new(services.with_settings(settings_store)),
+        Err(error) => {
+            tracing::error!(%error, "could not build application services");
+            eprintln!("RunDrive could not start: {error}");
+            return;
+        }
+    };
 
     // Fan application events out to whichever window is open. A closed window
     // is dropped and a reopened one subscribes again.
@@ -298,7 +243,6 @@ fn open_main_window(
 }
 
 fn build_services_with_events(
-    config: &Config,
     paths: &AppPaths,
     event_sink: Arc<rundrive_infrastructure::events::ChannelEventSink>,
     spawner: Arc<dyn TaskSpawner>,
@@ -317,27 +261,15 @@ fn build_services_with_events(
     let accounts: Arc<dyn AccountStore> = Arc::new(JsonAccountStore::new(paths.account_file()));
 
     let tokens = Arc::new(TokenManager::new(clock.clone()));
-    let auth: Arc<dyn AuthGateway>;
-    let refresher: Arc<dyn TokenRefresher>;
-    match OAuthConfig::from_config(config) {
-        Ok(oauth_config) => {
-            let oauth = Arc::new(OAuthClient::new(
-                http.clone(),
-                tokens.clone(),
-                oauth_config,
-                secrets.clone(),
-                accounts.clone(),
-            ));
-            auth = oauth.clone();
-            refresher = oauth;
-        }
-        Err(error) => {
-            tracing::warn!(%error, "OAuth is not configured; sign-in will explain how to fix it");
-            let missing = Arc::new(MissingClientIdAuth);
-            auth = missing.clone();
-            refresher = missing;
-        }
-    }
+    let oauth = Arc::new(OAuthClient::new(
+        http.clone(),
+        tokens.clone(),
+        OAuthConfig::production(),
+        secrets.clone(),
+        accounts.clone(),
+    ));
+    let auth: Arc<dyn AuthGateway> = oauth.clone();
+    let refresher: Arc<dyn TokenRefresher> = oauth;
 
     let graph = Arc::new(GraphClient::new(http, tokens, refresher, GRAPH_BASE_URL)?);
     let local_files = Arc::new(LocalFiles::new());
@@ -368,56 +300,16 @@ mod tests {
         fn spawn(&self, _task: TaskFuture) {}
     }
 
-    fn test_services(config: &Config, paths: &AppPaths) -> AppResult<AppServices> {
+    fn test_services(paths: &AppPaths) -> AppResult<AppServices> {
         let (sink, _receiver) = event_channel();
-        build_services_with_events(
-            config,
-            paths,
-            sink,
-            Arc::new(NoopSpawner),
-            Arc::new(TokioTimer),
-        )
-    }
-
-    #[tokio::test]
-    async fn unconfigured_auth_reports_a_generic_error_without_configuration_details() {
-        let auth = MissingClientIdAuth;
-        assert_eq!(auth.sign_in().await, Err(unconfigured_error()));
-        assert_eq!(
-            auth.refresh_access_token(None).await,
-            Err(unconfigured_error())
-        );
-        assert_eq!(auth.sign_out().await, Ok(()));
-
-        let message = unconfigured_error().to_string();
-        assert!(
-            message.contains("Microsoft sign-in is not configured on this computer"),
-            "{message}"
-        );
-        assert!(
-            message.contains("See the RunDrive documentation"),
-            "{message}"
-        );
-        let lowered = message.to_lowercase();
-        for needle in [
-            "client id",
-            "client_id",
-            "rundrive_client_id",
-            "config.toml",
-        ] {
-            assert!(
-                !lowered.contains(needle),
-                "the GUI-facing error must not mention {needle:?}: {message}"
-            );
-        }
+        build_services_with_events(paths, sink, Arc::new(NoopSpawner), Arc::new(TokioTimer))
     }
 
     #[test]
-    fn services_wire_without_a_client_id() {
+    fn services_wire_with_the_built_in_client() {
         let dir = tempfile::tempdir().unwrap();
         let paths = AppPaths::with_roots(dir.path().join("config"), dir.path().join("data"));
-        let config = Config::from_toml_str("").unwrap();
-        assert!(test_services(&config, &paths).is_ok());
+        assert!(test_services(&paths).is_ok());
     }
 
     #[test]

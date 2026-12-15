@@ -1,9 +1,9 @@
 //! `config.toml`-backed implementation of the application `SettingsStore` port.
 //!
-//! Only the `theme` key is owned here. `client_id`, `tenant`, comments, and any
-//! unknown keys are configured by hand and must survive a settings save, so the
-//! file is edited as a format-preserving TOML document rather than re-serialized
-//! from scratch. The refresh token stays in Secret Service.
+//! Only the `theme` key is owned here. Comments and unknown keys must survive a
+//! settings save, so the file is edited as a format-preserving TOML document
+//! rather than re-serialized from scratch. The refresh token stays in Secret
+//! Service; sign-in is built into the binary.
 
 use std::path::{Path, PathBuf};
 

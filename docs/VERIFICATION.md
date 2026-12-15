@@ -9,25 +9,8 @@ Use this after the automated suite passes. The automated tests do not need a Mic
 - `xdg-desktop-portal` and a file-chooser portal backend.
 - A Secret Service provider (GNOME Keyring, KWallet, etc.); RunDrive talks to it
   through `oo7`.
-- A Microsoft Entra app registration:
-  - supported account type: Personal Microsoft accounts only;
-  - redirect URI: `http://localhost/callback` under Mobile and desktop applications;
-  - delegated permissions: `Files.ReadWrite`, `offline_access`, `User.Read`;
-  - no client secret.
-  See `docs/microsoft-app-registration.md`.
-
-Set the client id:
-
-```bash
-export RUNDRIVE_CLIENT_ID="your-application-client-id"
-```
-
-or put it in `~/.config/rundrive/config.toml`:
-
-```toml
-client_id = "your-application-client-id"
-tenant = "consumers"
-```
+- A personal Microsoft account for the live flow. No Microsoft developer setup
+  is required; the public client registration is compiled into the binary.
 
 ## Build and automated checks
 

@@ -158,7 +158,6 @@ fn only_the_composition_root_wires_every_layer() {
             "rundrive-domain",
             "rundrive-infrastructure",
             "rundrive-ui",
-            "async-trait",
             "directories",
             "ksni",
             "tokio",

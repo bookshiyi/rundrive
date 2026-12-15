@@ -27,7 +27,6 @@ Project docs:
 - `docs/PLAN.md` — architecture and API plan
 - `docs/gpui-kit-integration.md` — GPUI Kit 0.13 / Wayland notes
 - `docs/VERIFICATION.md` — manual live-account verification checklist
-- `docs/microsoft-app-registration.md` — Entra app registration guide
 - `docs/PROGRESS.md` — current status, API, and verification
 - `docs/HISTORY.md` — archived phase/TDD log
 
@@ -111,29 +110,6 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked
 cargo test --workspace --all-targets --locked   # includes the crate-boundary tests
 ```
-
-## Microsoft app registration
-
-RunDrive is a desktop public client and never uses a client secret.
-
-1. Register a public client in Microsoft Entra with supported account type
-   **Personal Microsoft accounts only**.
-2. Add a redirect URI of type **Mobile and desktop applications**:
-   `http://localhost/callback` (the path must match; Entra ignores the port).
-3. Use the least-privilege delegated scopes
-   `Files.ReadWrite offline_access User.Read`.
-4. Put the application (client) id in `~/.config/rundrive/config.toml`:
-
-   ```toml
-   client_id = "your-public-client-id"
-   tenant = "consumers"
-   ```
-
-   or set `RUNDRIVE_CLIENT_ID=your-public-client-id`.
-
-No client id is baked into this repository yet, so the app launches and shows a
-generic sign-in configuration message instead of starting the browser until one
-is supplied. The GUI never displays client-id details.
 
 ## Security
 

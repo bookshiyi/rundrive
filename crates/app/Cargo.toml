@@ -18,7 +18,6 @@ rundrive-application.workspace = true
 rundrive-domain.workspace = true
 rundrive-infrastructure.workspace = true
 rundrive-ui.workspace = true
-async-trait.workspace = true
 directories.workspace = true
 ksni.workspace = true
 tokio.workspace = true

@@ -38,9 +38,8 @@ This is the current status. The phase-by-phase TDD/change log is archived in
 - Transfer queue: 3 concurrent jobs, manual pause, `Retry-After` pause,
   bounded busy auto-retry, cancel/retry/clear-finished. A rate-limited upload
   chunk is retried in place, so the session and its committed bytes survive.
-- Settings: theme only. `client_id`/`tenant` are hand-configured in
-  `config.toml` or via `RUNDRIVE_CLIENT_ID`; the GUI never shows them and no
-  client id is baked into the build.
+- Settings: theme only. The Microsoft registration is compiled into the binary
+  from `config/app.toml`; users do not configure a client id.
 - Tray (`ksni`): show/focus and quit. Missing StatusNotifier host falls back to
   closing the window and quitting.
 - In-app updates: static `latest.json`, SHA-256 verification, binary
@@ -76,14 +75,14 @@ cargo fmt --all -- --check                              # exit 0
 cargo check --workspace --all-targets --locked          # Finished
 cargo clippy --workspace --all-targets --locked -D warnings  # Finished
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked  # Finished
-cargo test --workspace --all-targets --locked           # 275 passed, 0 failed, 1 ignored
+cargo test --workspace --all-targets --locked           # 270 passed, 0 failed, 1 ignored
 cargo build -p rundrive --locked                        # Finished
 ldd target/debug/rundrive | grep -i x11                  # no output
 ```
 
-Test breakdown: app 11 (4 unit + 7 architecture), application 55 (3 unit +
+Test breakdown: app 10 (3 unit + 7 architecture), application 55 (3 unit +
 18 queue + 34 use-case), domain 23 (9 unit + 14 integration), infrastructure
-98 passed + 1 ignored, ui 88 (38 unit + 50 reducer).
+94 passed + 1 ignored, ui 88 (38 unit + 50 reducer).
 
 Wayland:
 
@@ -113,8 +112,8 @@ keyring daemon via
   installed system font.
 - `cargo tree` under the test profile shows `test-support` due to
   dev-dependency feature unification; release builds do not enable it.
-- No public client id ships with the build; users register their own and set
-  `client_id`/`RUNDRIVE_CLIENT_ID`.
+- The public client registration is compiled from `config/app.toml`; there is no
+  runtime client-id override or user-facing registration step.
 - The tray uses the freedesktop `folder` icon name, not a bundled asset.
 - Pagination is button-driven: the virtualised table can call its delegate
   during the app entity's render, where a re-entrant `Entity::update` would
@@ -230,6 +229,9 @@ load-more retry, chunk retry, error surfaces, and stricter error classification.
   rotation during the profile call cannot be overwritten by the stale token.
   `restore` returns `()` and the gateway persists rotation; sign-out serializes
   with refresh so a late exchange cannot resurrect the session.
+- **One registration source.** The public client id and tenant live in
+  `config/app.toml` and are embedded with `include_str!`; there is no runtime
+  environment or user-config override, and users never register a Microsoft app.
 - **One queue model.** `TransferSnapshot` was deleted; the queue returns the
   domain `Transfer` it already owns. `TransferState::is_active` now backs both
   `active_count` and `has_active_transfers`, so a failed row no longer counts as

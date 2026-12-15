@@ -338,16 +338,12 @@ data:   ~/.local/share/rundrive
 logs:   ~/.local/state/rundrive/logs
 ```
 
-Config file `config.toml` supports:
+`config.toml` under the XDG config directory only stores UI settings such as the
+theme.
 
-```toml
-client_id = "..."          # required public client id; no default is baked in
-tenant = "consumers"       # consumers | common | tenant-id
-```
-
-No public client id ships with the build. Users register their own public
-client and set `client_id` or `RUNDRIVE_CLIENT_ID`; the README documents the
-steps.
+The Microsoft registration is source configuration in `config/app.toml`,
+compiled into the binary with `include_str!`; it is never read from the user's
+config directory or environment.
 
 ## 9. UI plan (GPUI Kit)
 
@@ -376,7 +372,8 @@ Use GPUI Kit components rather than hand-rolling controls.
 4. **Settings**
    - account, theme, about;
    - sign out;
-   - no client-id information is displayed in the GUI; configuration is via `config.toml`/`RUNDRIVE_CLIENT_ID` only.
+   - no client-id information is displayed or configurable in the GUI; the
+     registration is compiled into the binary.
 
 5. **Tray**
    - “Show RunDrive”

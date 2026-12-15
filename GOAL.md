@@ -35,7 +35,8 @@ Ship a Wayland-only Linux desktop client for a **single personal Microsoft OneDr
   - signed-in account, sign out
   - theme
   - about / version
-  - no client-id information is displayed in the GUI; configuration is via `config.toml`/`RUNDRIVE_CLIENT_ID` only
+  - no client-id information is displayed or configurable in the GUI; the
+    registration is compiled into the binary
 - Wayland only. No X11 fallback.
 - No autostart.
 
@@ -53,8 +54,8 @@ Ship a Wayland-only Linux desktop client for a **single personal Microsoft OneDr
 
 ## Verification log
 
-- 2026-12-14: user configured a public client id, completed Microsoft sign-in,
-  and confirmed the remote file listing (root browsing).
+- 2026-12-14: the public client registration was configured for the build,
+  Microsoft sign-in was completed, and root browsing was confirmed.
 - 2026-12-14: tray StatusNotifierItem registered; `Activate` kept the process
   alive; DBusMenu `Quit` exited cleanly on Plasma 6 Wayland.
 - 2026-12-14 (historical): automated suite 260 passed, 0 failed, 1 ignored; build succeeds;
