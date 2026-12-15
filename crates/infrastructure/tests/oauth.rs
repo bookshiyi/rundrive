@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use rundrive_application::{AccountStore, AppResult, GraphGateway, SecretStore};
-use rundrive_domain::{Account, AccountId, AccountType, AppError, RefreshToken};
+use rundrive_application::{AccountStore, AppResult, AuthGateway, GraphGateway, SecretStore};
+use rundrive_domain::{Account, AccountId, AppError, RefreshToken};
+use rundrive_infrastructure::auth::TokenRefresher;
 use rundrive_infrastructure::auth::oauth::{OAuthClient, OAuthConfig};
 use rundrive_infrastructure::clock::SystemClock;
 use rundrive_infrastructure::graph::GraphClient;
@@ -44,14 +45,8 @@ impl SecretStore for FakeSecrets {
             .map(|(_, token)| token.clone()))
     }
 
-    async fn delete_refresh_token(&self, account_id: &AccountId) -> AppResult<()> {
-        let mut guard = self.token.lock().await;
-        if guard
-            .as_ref()
-            .is_some_and(|(stored, _)| stored == account_id)
-        {
-            *guard = None;
-        }
+    async fn clear_refresh_tokens(&self) -> AppResult<()> {
+        *self.token.lock().await = None;
         Ok(())
     }
 }
@@ -90,8 +85,6 @@ fn account() -> Account {
     Account::new(
         AccountId::new("account-1").unwrap(),
         "Ada Lovelace".to_string(),
-        AccountType::Personal,
-        "consumers".to_string(),
     )
     .unwrap()
 }
@@ -164,6 +157,7 @@ fn oauth_config_requires_a_client_id() {
         result.err(),
         Some(AppError::Configuration(
             "client id is not configured; set client_id in config.toml or RUNDRIVE_CLIENT_ID"
+                .to_string()
         ))
     );
 }
@@ -190,18 +184,16 @@ async fn restoring_a_session_exchanges_the_refresh_token_and_rotates_it() {
 
     let tokens = token_manager();
     let client = default_client(&server, tokens.clone());
-    let session = client
+    client
         .restore(&RefreshToken::new("refresh-1").unwrap())
         .await
         .unwrap();
 
-    assert_eq!(session.refresh_token.expose_secret(), "refresh-9");
     assert_eq!(tokens.access_token().await.unwrap(), "access-9");
     assert_eq!(
         tokens.refresh_token().await.unwrap().expose_secret(),
         "refresh-9"
     );
-    assert!(tokens.expires_at().await.unwrap() > Utc::now());
 }
 
 #[tokio::test]
@@ -218,13 +210,16 @@ async fn a_refresh_response_without_a_new_refresh_token_keeps_the_old_one() {
         .await;
 
     let tokens = token_manager();
-    let client = default_client(&server, tokens);
-    let session = client
+    let client = default_client(&server, tokens.clone());
+    client
         .restore(&RefreshToken::new("refresh-1").unwrap())
         .await
         .unwrap();
 
-    assert_eq!(session.refresh_token.expose_secret(), "refresh-1");
+    assert_eq!(
+        tokens.refresh_token().await.unwrap().expose_secret(),
+        "refresh-1"
+    );
 }
 
 #[tokio::test]
@@ -261,11 +256,10 @@ async fn a_rotated_refresh_token_is_persisted_and_used_by_a_later_restore() {
     let accounts = FakeAccounts::with_account(account.clone());
     let client = client(&server, tokens.clone(), secrets.clone(), accounts);
 
-    let first = client
+    client
         .restore(&RefreshToken::new("refresh-1").unwrap())
         .await
         .unwrap();
-    assert_eq!(first.refresh_token.expose_secret(), "refresh-9");
     assert_eq!(
         secrets
             .load_refresh_token(account.id())
@@ -284,8 +278,11 @@ async fn a_rotated_refresh_token_is_persisted_and_used_by_a_later_restore() {
         .await
         .unwrap()
         .unwrap();
-    let second = client.restore(&stored).await.unwrap();
-    assert_eq!(second.refresh_token.expose_secret(), "refresh-10");
+    client.restore(&stored).await.unwrap();
+    assert_eq!(
+        tokens.refresh_token().await.unwrap().expose_secret(),
+        "refresh-10"
+    );
     assert_eq!(tokens.access_token().await.unwrap(), "access-10");
 }
 
@@ -310,15 +307,19 @@ async fn concurrent_restores_call_the_token_endpoint_once() {
         .await;
 
     let tokens = token_manager();
-    let client = default_client(&server, tokens);
+    let client = default_client(&server, tokens.clone());
     let refresh_token = RefreshToken::new("refresh-1").unwrap();
 
     let (first, second) = tokio::join!(
         client.restore(&refresh_token),
         client.restore(&refresh_token)
     );
-    assert_eq!(first.unwrap().refresh_token.expose_secret(), "refresh-9");
-    assert_eq!(second.unwrap().refresh_token.expose_secret(), "refresh-9");
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(
+        tokens.refresh_token().await.unwrap().expose_secret(),
+        "refresh-9"
+    );
 }
 
 #[tokio::test]
@@ -402,6 +403,29 @@ async fn invalid_grant_maps_to_auth_required() {
 }
 
 #[tokio::test]
+async fn invalid_client_is_a_configuration_error_not_a_sign_in_loop() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth2/v2.0/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "error": "invalid_client",
+            "error_description": "AADSTS700016: application not found in the directory"
+        })))
+        .mount(&server)
+        .await;
+
+    let client = default_client(&server, token_manager());
+    let result = client
+        .restore(&RefreshToken::new("refresh-1").unwrap())
+        .await;
+
+    assert!(
+        matches!(result, Err(AppError::Configuration(_))),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
 async fn temporarily_unavailable_is_busy_not_auth_required() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -466,5 +490,75 @@ async fn token_manager_hides_expired_tokens_and_can_be_cleared() {
 
     tokens.clear().await;
     assert!(tokens.access_token().await.is_none());
-    assert!(tokens.expires_at().await.is_none());
+}
+
+#[tokio::test]
+async fn persisting_the_current_token_writes_what_the_gateway_holds() {
+    let server = MockServer::start().await;
+    let tokens = token_manager();
+    let secrets = Arc::new(FakeSecrets::default());
+    let account = account();
+    let accounts = FakeAccounts::with_account(account.clone());
+    let client = client(&server, tokens.clone(), secrets.clone(), accounts);
+
+    tokens
+        .set_tokens(
+            "access-1",
+            Utc::now() + chrono::Duration::hours(1),
+            Some(RefreshToken::new("refresh-current").unwrap()),
+        )
+        .await;
+
+    client.persist_refresh_token(account.id()).await.unwrap();
+
+    assert_eq!(
+        secrets
+            .load_refresh_token(account.id())
+            .await
+            .unwrap()
+            .unwrap()
+            .expose_secret(),
+        "refresh-current"
+    );
+}
+
+#[tokio::test]
+async fn sign_out_prevents_a_late_refresh_from_resurrecting_the_session() {
+    let server = MockServer::start().await;
+    let tokens = token_manager();
+    let secrets = Arc::new(FakeSecrets::default());
+    let account = account();
+    let accounts = FakeAccounts::with_account(account.clone());
+    let client = client(&server, tokens.clone(), secrets, accounts);
+
+    tokens
+        .set_tokens(
+            "access-1",
+            Utc::now() + chrono::Duration::hours(1),
+            Some(RefreshToken::new("refresh-1").unwrap()),
+        )
+        .await;
+    client.sign_out().await.unwrap();
+
+    // A request that read the token just before sign-out still holds it.
+    tokens
+        .set_tokens(
+            "access-1",
+            Utc::now() + chrono::Duration::hours(1),
+            Some(RefreshToken::new("refresh-1").unwrap()),
+        )
+        .await;
+    assert_eq!(
+        client.refresh_access_token(None).await,
+        Err(AppError::AuthRequired)
+    );
+    assert_eq!(
+        client.persist_refresh_token(account.id()).await,
+        Err(AppError::AuthRequired),
+        "a late sign-in persistence must not write after sign-out"
+    );
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "no token exchange may run after sign-out"
+    );
 }

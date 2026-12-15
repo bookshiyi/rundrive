@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
 use rundrive_domain::{
-    Account, AppError, Drive, DriveId, DriveItem, FolderPage, ItemId, ItemName, TransferId,
+    Account, AppError, Drive, DriveItem, FolderPage, ItemId, ItemName, Transfer, TransferId,
 };
 
 use crate::AppResult;
 use crate::models::{
-    DownloadRequest, InstallOutcome, ListChildrenRequest, TransferQueueStatus, TransferSnapshot,
-    UpdateInfo, UploadRequest,
+    DownloadRequest, InstallOutcome, ListChildrenRequest, TransferQueueStatus, UpdateInfo,
+    UploadRequest,
 };
 use crate::ports::{
     AccountStore, AuthGateway, Clock, EventSink, GraphGateway, LocalFileStore, SecretStore,
@@ -46,7 +46,6 @@ pub struct AppServices {
     graph: Arc<dyn GraphGateway>,
     secrets: Arc<dyn SecretStore>,
     accounts: Arc<dyn AccountStore>,
-    events: Arc<dyn EventSink>,
     queue: Arc<TransferQueue>,
     transfer_ids: TransferIdFactory,
     updater: Option<Arc<dyn UpdateGateway>>,
@@ -80,7 +79,6 @@ impl AppServices {
             graph,
             secrets,
             accounts,
-            events,
             queue,
             transfer_ids,
             updater: None,
@@ -101,15 +99,9 @@ impl AppServices {
     }
 
     pub async fn sign_in(&self) -> AppResult<Account> {
-        SignIn::new(
-            self.auth.clone(),
-            self.graph.clone(),
-            self.secrets.clone(),
-            self.accounts.clone(),
-            self.events.clone(),
-        )
-        .execute()
-        .await
+        SignIn::new(self.auth.clone(), self.graph.clone(), self.accounts.clone())
+            .execute()
+            .await
     }
 
     pub async fn restore_session(&self) -> AppResult<Option<Account>> {
@@ -117,7 +109,6 @@ impl AppServices {
             self.auth.clone(),
             self.secrets.clone(),
             self.accounts.clone(),
-            self.events.clone(),
         )
         .execute()
         .await
@@ -132,40 +123,28 @@ impl AppServices {
             self.auth.clone(),
             self.secrets.clone(),
             self.accounts.clone(),
-            self.events.clone(),
         )
         .execute()
         .await
     }
 
     pub async fn load_drive(&self) -> AppResult<Drive> {
-        LoadDrive::new(self.graph.clone(), self.events.clone())
-            .execute()
-            .await
+        LoadDrive::new(self.graph.clone()).execute().await
     }
 
     pub async fn list_folder(&self, request: ListChildrenRequest) -> AppResult<FolderPage> {
         ListFolder::new(self.graph.clone()).execute(request).await
     }
 
-    pub async fn refresh_folder(
-        &self,
-        drive_id: DriveId,
-        folder_id: Option<ItemId>,
-    ) -> AppResult<FolderPage> {
+    pub async fn refresh_folder(&self, folder_id: Option<ItemId>) -> AppResult<FolderPage> {
         RefreshFolder::new(self.graph.clone())
-            .execute(drive_id, folder_id)
+            .execute(folder_id)
             .await
     }
 
-    pub async fn create_folder(
-        &self,
-        drive_id: DriveId,
-        parent_id: ItemId,
-        name: ItemName,
-    ) -> AppResult<DriveItem> {
+    pub async fn create_folder(&self, parent_id: ItemId, name: ItemName) -> AppResult<DriveItem> {
         CreateFolder::new(self.graph.clone())
-            .execute(drive_id, parent_id, name)
+            .execute(parent_id, name)
             .await
     }
 
@@ -197,7 +176,7 @@ impl AppServices {
         self.queue.clear_finished()
     }
 
-    pub fn transfers(&self) -> Vec<TransferSnapshot> {
+    pub fn transfers(&self) -> Vec<Transfer> {
         self.queue.transfers()
     }
 

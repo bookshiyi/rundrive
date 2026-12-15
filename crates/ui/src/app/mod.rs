@@ -98,6 +98,9 @@ pub struct UiEnvironment {
     pub version: String,
     /// Theme parsed by the composition root before the window opens.
     pub theme: ThemeChoice,
+    /// False in development builds unless the composition root opts in; a
+    /// debug binary must not replace itself by accident.
+    pub updates_enabled: bool,
 }
 
 impl Default for UiEnvironment {
@@ -106,15 +109,22 @@ impl Default for UiEnvironment {
             download_dir: std::env::temp_dir(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             theme: ThemeChoice::System,
+            updates_enabled: false,
         }
     }
 }
 
+/// Everything the window needs from the backend. Present exactly when the app
+/// runs with a real composition root; headless tests have no backend at all.
+struct Backend {
+    services: Arc<AppServices>,
+    spawner: Arc<dyn TaskSpawner>,
+    events: Option<tokio::sync::broadcast::Receiver<AppEvent>>,
+}
+
 pub struct RunDriveApp {
     state: UiState,
-    services: Option<Arc<AppServices>>,
-    spawner: Option<Arc<dyn TaskSpawner>>,
-    events: Option<tokio::sync::broadcast::Receiver<AppEvent>>,
+    backend: Option<Backend>,
     environment: UiEnvironment,
     window_handle: Option<AnyWindowHandle>,
     table: Option<Entity<TableState<FilesTableDelegate>>>,
@@ -167,9 +177,11 @@ impl RunDriveApp {
 
         Self {
             state,
-            services: Some(services),
-            spawner: Some(spawner),
-            events: Some(events),
+            backend: Some(Backend {
+                services,
+                spawner,
+                events: Some(events),
+            }),
             environment,
             window_handle: None,
             table: Some(table),
@@ -181,13 +193,12 @@ impl RunDriveApp {
     }
 
     /// Stateless constructor used by the GPUI smoke tests.
+    #[cfg(test)]
     pub fn with_state(state: UiState, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let table = cx.new(|cx| TableState::new(FilesTableDelegate::new(), window, cx));
         let mut app = Self {
             state,
-            services: None,
-            spawner: None,
-            events: None,
+            backend: None,
             environment: UiEnvironment::default(),
             window_handle: None,
             table: Some(table),
@@ -231,7 +242,17 @@ impl RunDriveApp {
 
     /// False in headless tests, where no backend is wired.
     pub(crate) fn is_connected(&self) -> bool {
-        self.services.is_some()
+        self.backend.is_some()
+    }
+
+    pub(crate) fn services(&self) -> Option<Arc<AppServices>> {
+        self.backend
+            .as_ref()
+            .map(|backend| backend.services.clone())
+    }
+
+    pub(crate) fn spawner(&self) -> Option<Arc<dyn TaskSpawner>> {
+        self.backend.as_ref().map(|backend| backend.spawner.clone())
     }
 
     /// Captures the window handle, starts the event pump, and restores the session.
@@ -250,35 +271,6 @@ mod session;
 mod settings;
 mod transfers;
 mod updates;
-
-fn action_notification(action: &UiAction) -> Option<(&'static str, String)> {
-    match action {
-        UiAction::Failed(message) => Some(("Something went wrong", message.clone())),
-        UiAction::Browser(BrowserAction::LoadFailed { message, .. }) => {
-            Some(("Could not load this folder", message.clone()))
-        }
-        UiAction::Browser(BrowserAction::MoreFailed { message, .. }) => {
-            Some(("Could not load more files", message.clone()))
-        }
-        UiAction::Queue(QueueAction::Failed(message)) => {
-            Some(("Transfer action failed", message.clone()))
-        }
-        UiAction::Settings(SettingsAction::SaveFailed(message)) => {
-            Some(("Could not save settings", message.clone()))
-        }
-        UiAction::Update(UpdateAction::InstallFailed(message)) => {
-            Some(("Could not update RunDrive", message.clone()))
-        }
-        _ => None,
-    }
-}
-
-fn env_flag(name: &str) -> bool {
-    matches!(
-        std::env::var(name).as_deref(),
-        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes") | Ok("on")
-    )
-}
 
 impl Render for RunDriveApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -317,14 +309,11 @@ mod tests {
         let account = rundrive_domain::Account::new(
             rundrive_domain::AccountId::new("account-1").unwrap(),
             "Ada Lovelace".to_string(),
-            rundrive_domain::AccountType::Personal,
-            "consumers".to_string(),
         )
         .unwrap();
         let drive = rundrive_domain::Drive::new(
-            rundrive_domain::DriveId::new("drive-1").unwrap(),
             rundrive_domain::ItemId::new("root-1").unwrap(),
-            Some(rundrive_domain::DriveQuota::new(100, 10, 90)),
+            Some(rundrive_domain::DriveQuota::new(100, 90)),
         );
         let mut state = UiState::signed_in(account, drive);
         let generation = state.browser().generation();
@@ -631,15 +620,6 @@ mod tests {
         assert!(upload_item_name("a:b").is_err());
         assert!(upload_item_name("folder.").is_err());
         assert!(upload_item_name("CON").is_err());
-    }
-
-    #[test]
-    fn a_settings_save_failure_is_reported() {
-        let save = UiAction::Settings(SettingsAction::SaveFailed("disk full".to_string()));
-        assert_eq!(
-            action_notification(&save),
-            Some(("Could not save settings", "disk full".to_string()))
-        );
     }
 
     #[gpui_kit::test]

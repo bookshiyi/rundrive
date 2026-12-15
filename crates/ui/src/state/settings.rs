@@ -64,7 +64,6 @@ pub enum SettingsAction {
 pub struct SettingsState {
     theme: ThemeChoice,
     saved_theme: ThemeChoice,
-    dirty: bool,
     save_error: Option<String>,
     note: Option<String>,
 }
@@ -74,7 +73,6 @@ impl Default for SettingsState {
         Self {
             theme: ThemeChoice::System,
             saved_theme: ThemeChoice::System,
-            dirty: false,
             save_error: None,
             note: None,
         }
@@ -91,7 +89,7 @@ impl SettingsState {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.theme != self.saved_theme
     }
 
     pub fn save_error(&self) -> Option<&str> {
@@ -107,12 +105,10 @@ impl SettingsState {
             SettingsAction::Loaded { theme } => {
                 self.theme = theme;
                 self.saved_theme = theme;
-                self.dirty = false;
                 self.save_error = None;
             }
             SettingsAction::ThemeChanged(theme) => {
                 self.theme = theme;
-                self.dirty = theme != self.saved_theme;
                 self.note = None;
             }
             SettingsAction::SaveRequested => {
@@ -122,7 +118,6 @@ impl SettingsState {
                 // The user may have changed the theme while the save ran; only
                 // record what was actually written and re-derive the dirty flag.
                 self.saved_theme = theme;
-                self.dirty = self.theme != self.saved_theme;
                 self.save_error = None;
                 self.note = Some("Settings saved.".to_string());
             }

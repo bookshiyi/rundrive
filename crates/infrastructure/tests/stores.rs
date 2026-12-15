@@ -1,13 +1,11 @@
 use rundrive_application::{AccountStore, SecretStore};
-use rundrive_domain::{Account, AccountId, AccountType, AppError, RefreshToken};
+use rundrive_domain::{Account, AccountId, AppError, RefreshToken};
 use rundrive_infrastructure::stores::{JsonAccountStore, SecretServiceStore};
 
 fn account() -> Account {
     Account::new(
         AccountId::new("account-1").unwrap(),
         "Ada Lovelace".to_string(),
-        AccountType::Personal,
-        "consumers".to_string(),
     )
     .unwrap()
 }
@@ -22,6 +20,31 @@ async fn json_account_store_round_trips_metadata() {
     assert_eq!(store.load().await.unwrap(), Some(account()));
     store.clear().await.unwrap();
     assert!(store.load().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn legacy_account_json_with_extra_metadata_still_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("account.json");
+    std::fs::write(
+        &path,
+        r#"{
+            "id": "account-1",
+            "display_name": "Ada Lovelace",
+            "account_type": "personal",
+            "tenant_id": "consumers"
+        }"#,
+    )
+    .unwrap();
+
+    let store = JsonAccountStore::new(path.clone());
+    assert_eq!(store.load().await.unwrap(), Some(account()));
+
+    // A rewrite drops the retired fields without touching the identity.
+    store.save(&account()).await.unwrap();
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains("account_type"));
+    assert!(!raw.contains("tenant_id"));
 }
 
 #[tokio::test]
@@ -84,6 +107,6 @@ async fn secret_service_round_trip() {
             .expose_secret(),
         "refresh-test"
     );
-    store.delete_refresh_token(&account).await.unwrap();
+    store.clear_refresh_tokens().await.unwrap();
     assert!(store.load_refresh_token(&account).await.unwrap().is_none());
 }

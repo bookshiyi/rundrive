@@ -101,7 +101,6 @@ fn validate_tenant(tenant: &str) -> Result<(), ConfigError> {
 pub struct AppPaths {
     config_dir: PathBuf,
     data_dir: PathBuf,
-    cache_dir: PathBuf,
     logs_dir: PathBuf,
 }
 
@@ -110,7 +109,6 @@ impl AppPaths {
         let project = directories::ProjectDirs::from("io.github", "bookshiyi", "RunDrive")
             .ok_or(ConfigError::Paths)?;
         let data_dir = project.data_dir().to_path_buf();
-        let cache_dir = project.cache_dir().to_path_buf();
         let logs_dir = project
             .state_dir()
             .map(Path::to_path_buf)
@@ -119,19 +117,17 @@ impl AppPaths {
         Ok(Self {
             config_dir: project.config_dir().to_path_buf(),
             data_dir,
-            cache_dir,
             logs_dir,
         })
     }
 
     /// Wires roots for tests or portable installs. Logs live under `data_dir`
     /// because there is no XDG state root in this construction.
-    pub fn with_roots(config_dir: PathBuf, data_dir: PathBuf, cache_dir: PathBuf) -> Self {
+    pub fn with_roots(config_dir: PathBuf, data_dir: PathBuf) -> Self {
         let logs_dir = data_dir.join("logs");
         Self {
             config_dir,
             data_dir,
-            cache_dir,
             logs_dir,
         }
     }
@@ -142,10 +138,6 @@ impl AppPaths {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
-    }
-
-    pub fn cache_dir(&self) -> &Path {
-        &self.cache_dir
     }
 
     pub fn logs_dir(&self) -> &Path {
@@ -161,12 +153,7 @@ impl AppPaths {
     }
 
     pub fn ensure_directories(&self) -> Result<(), ConfigError> {
-        for dir in [
-            &self.config_dir,
-            &self.data_dir,
-            &self.cache_dir,
-            &self.logs_dir,
-        ] {
+        for dir in [&self.config_dir, &self.data_dir, &self.logs_dir] {
             std::fs::create_dir_all(dir).map_err(|error| ConfigError::Io(error.to_string()))?;
         }
         Ok(())

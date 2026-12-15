@@ -6,10 +6,10 @@
 use std::path::PathBuf;
 
 use chrono::{TimeZone, Utc};
-use rundrive_application::{TransferQueueStatus, TransferSnapshot};
+use rundrive_application::TransferQueueStatus;
 use rundrive_domain::{
-    Account, AccountId, AccountType, Drive, DriveId, DriveItem, DriveQuota, ItemId, ItemName,
-    LocalPath, PageToken, Transfer, TransferDirection, TransferId, TransferState,
+    Account, AccountId, Drive, DriveItem, DriveQuota, ItemId, ItemName, LocalPath, PageToken,
+    Transfer, TransferDirection, TransferId, TransferState,
 };
 use rundrive_ui::state::{
     BrowserAction, BrowserState, FolderStatus, PendingDownloads, QueueAction, QueueState, Screen,
@@ -24,18 +24,12 @@ fn account() -> Account {
     Account::new(
         AccountId::new("account-1").unwrap(),
         "Ada Lovelace".to_string(),
-        AccountType::Personal,
-        "consumers".to_string(),
     )
     .unwrap()
 }
 
 fn drive() -> Drive {
-    Drive::new(
-        DriveId::new("drive-1").unwrap(),
-        item_id("root-1"),
-        Some(DriveQuota::new(100, 10, 90)),
-    )
+    Drive::new(item_id("root-1"), Some(DriveQuota::new(100, 90)))
 }
 
 fn time() -> chrono::DateTime<Utc> {
@@ -103,10 +97,6 @@ fn transfer(state: TransferState, done: u64) -> Transfer {
     transfer
 }
 
-fn snapshot(transfer: &Transfer) -> TransferSnapshot {
-    TransferSnapshot::from(transfer)
-}
-
 fn queue_status() -> TransferQueueStatus {
     TransferQueueStatus {
         manually_paused: false,
@@ -126,7 +116,6 @@ fn breadcrumbs_start_at_the_root() {
     let crumbs = browser.breadcrumbs();
     assert_eq!(crumbs.len(), 1);
     assert_eq!(crumbs[0].name, "My files");
-    assert!(crumbs[0].is_current);
     assert_eq!(browser.current_folder_id(), None);
     assert!(!browser.can_go_up());
 }
@@ -142,9 +131,7 @@ fn navigating_into_a_folder_pushes_a_breadcrumb() {
     let crumbs = browser.breadcrumbs();
     assert_eq!(crumbs.len(), 2);
     assert_eq!(crumbs[0].name, "My files");
-    assert!(!crumbs[0].is_current);
     assert_eq!(crumbs[1].name, "Documents");
-    assert!(crumbs[1].is_current);
     assert_eq!(browser.current_folder_id(), Some(&item_id("f1")));
     assert!(browser.can_go_up());
 }
@@ -246,9 +233,9 @@ fn load_success_replaces_items_and_records_the_next_page() {
 }
 
 #[test]
-fn an_empty_folder_reports_the_empty_state() {
+fn an_empty_folder_is_loaded_with_no_items() {
     let browser = loaded(vec![]);
-    assert_eq!(browser.status(), &FolderStatus::Empty);
+    assert_eq!(browser.status(), &FolderStatus::Loaded);
     assert!(browser.items().is_empty());
 }
 
@@ -463,45 +450,10 @@ fn stale_failure_and_append_failure_are_ignored() {
 }
 
 #[test]
-fn one_in_flight_load_blocks_a_duplicate_for_the_same_folder() {
-    let mut browser = BrowserState::new();
-    browser.set_drive(&drive());
-    let drive_id = drive().id().clone();
-    assert!(!browser.is_load_in_flight_for(&drive_id, None));
-
-    let generation = begin_load(&mut browser);
-    assert!(
-        browser.is_load_in_flight_for(&drive_id, None),
-        "a root load must be recorded as in flight"
-    );
-    assert!(
-        !browser.is_load_in_flight_for(&drive_id, Some(&item_id("f1"))),
-        "another folder is not covered by the in-flight root load"
-    );
-
-    browser.apply(BrowserAction::LoadSucceeded {
-        generation,
-        items: vec![file("i1", "a.txt", 1)],
-        next_page: None,
-    });
-    assert!(!browser.is_load_in_flight_for(&drive_id, None));
-
-    // A failed load also clears the guard so retry can start a new request.
-    let generation = begin_load(&mut browser);
-    browser.apply(BrowserAction::LoadFailed {
-        generation,
-        message: "offline".to_string(),
-    });
-    assert!(!browser.is_load_in_flight_for(&drive_id, None));
-}
-
-#[test]
 fn navigation_invalidates_the_in_flight_generation() {
     let mut browser = BrowserState::new();
     browser.set_drive(&drive());
-    let drive_id = drive().id().clone();
     let generation = begin_load(&mut browser);
-    assert!(browser.is_load_in_flight_for(&drive_id, None));
 
     browser.apply(BrowserAction::NavigateInto {
         id: item_id("f1"),
@@ -509,25 +461,15 @@ fn navigation_invalidates_the_in_flight_generation() {
     });
 
     assert!(browser.generation() > generation);
-    assert!(!browser.is_load_in_flight_for(&drive_id, None));
-    assert!(!browser.is_load_in_flight_for(&drive_id, Some(&item_id("f1"))));
-}
-
-#[test]
-fn re_loading_the_same_drive_does_not_invalidate_the_root_request() {
-    let mut browser = BrowserState::new();
-    browser.set_drive(&drive());
-    let generation = begin_load(&mut browser);
-
-    // The restore path applies DriveLoaded twice (returned action + event).
-    browser.set_drive(&drive());
-
-    assert_eq!(
-        browser.generation(),
+    browser.apply(BrowserAction::LoadSucceeded {
         generation,
-        "the duplicate DriveLoaded must not invalidate the request in flight"
+        items: vec![file("stale", "stale.txt", 1)],
+        next_page: None,
+    });
+    assert!(
+        browser.items().is_empty(),
+        "a response for the folder the user left must be dropped"
     );
-    assert!(browser.is_load_in_flight_for(&drive().id().clone(), None));
 }
 
 #[test]
@@ -536,11 +478,7 @@ fn loading_a_new_drive_invalidates_any_previous_generation() {
     browser.set_drive(&drive());
     let generation = begin_load(&mut browser);
 
-    browser.set_drive(&Drive::new(
-        DriveId::new("drive-2").unwrap(),
-        item_id("root-2"),
-        None,
-    ));
+    browser.set_drive(&Drive::new(item_id("root-2"), None));
 
     assert!(browser.generation() > generation);
     browser.apply(BrowserAction::LoadSucceeded {
@@ -656,31 +594,28 @@ fn pending_destinations_are_reconciled_with_the_authoritative_queue() {
     pending.reserve(&destination("/tmp/a.bin"), running.clone());
     pending.reserve(&destination("/tmp/b.bin"), finished.clone());
 
-    let live = TransferSnapshot {
-        id: running.clone(),
-        direction: TransferDirection::Download,
-        item_id: None,
-        name: ItemName::new("a.bin").unwrap(),
-        state: TransferState::Running,
-        bytes_done: 5,
-        bytes_total: 10,
-        error: None,
-        progress_percent: 50,
-    };
-    let done = TransferSnapshot {
-        id: finished.clone(),
-        direction: TransferDirection::Download,
-        item_id: None,
-        name: ItemName::new("b.bin").unwrap(),
-        state: TransferState::Done,
-        bytes_done: 10,
-        bytes_total: 10,
-        error: None,
-        progress_percent: 100,
-    };
+    let mut live = Transfer::new(
+        running.clone(),
+        TransferDirection::Download,
+        None,
+        ItemName::new("a.bin").unwrap(),
+        10,
+    );
+    live.start().unwrap();
+    live.advance(5).unwrap();
+    let mut done = Transfer::new(
+        finished.clone(),
+        TransferDirection::Download,
+        None,
+        ItemName::new("b.bin").unwrap(),
+        10,
+    );
+    done.start().unwrap();
+    done.complete().unwrap();
     pending.retain_live(&[live, done]);
 
-    // `t1` is terminal in the authoritative queue, so its destination frees up.
+    // `download-2` is terminal in the authoritative queue, so its destination
+    // frees up.
     assert_eq!(pending.len(), 1);
     assert!(pending.contains(&destination("/tmp/a.bin")));
     assert!(!pending.contains(&destination("/tmp/b.bin")));
@@ -749,15 +684,15 @@ fn signing_out_keeps_the_sidebar_preference() {
 fn queue_progress_updates_replace_the_matching_transfer() {
     let mut queue = QueueState::new();
     queue.apply(QueueAction::Refreshed {
-        transfers: vec![snapshot(&transfer(TransferState::Running, 10))],
+        transfers: vec![transfer(TransferState::Running, 10)],
         status: queue_status(),
     });
     assert_eq!(queue.active_count(), 1);
 
     queue.apply(QueueAction::Updated(transfer(TransferState::Running, 40)));
     assert_eq!(queue.transfers().len(), 1);
-    assert_eq!(queue.transfers()[0].bytes_done, 40);
-    assert_eq!(queue.transfers()[0].progress_percent, 40);
+    assert_eq!(queue.transfers()[0].bytes_done(), 40);
+    assert_eq!(queue.transfers()[0].progress_percent(), 40);
 }
 
 #[test]
@@ -776,7 +711,7 @@ fn duplicate_completion_events_are_idempotent() {
     queue.apply(QueueAction::Updated(done));
 
     assert_eq!(queue.transfers().len(), 1);
-    assert_eq!(queue.transfers()[0].state, TransferState::Done);
+    assert_eq!(queue.transfers()[0].state(), TransferState::Done);
     assert_eq!(queue.active_count(), 0);
     assert!(queue.has_finished());
 }
@@ -786,10 +721,10 @@ fn cancel_and_retry_are_reflected_from_snapshots() {
     let mut queue = QueueState::new();
     queue.apply(QueueAction::Updated(transfer(TransferState::Running, 10)));
     queue.apply(QueueAction::Updated(transfer(TransferState::Cancelled, 10)));
-    assert_eq!(queue.transfers()[0].state, TransferState::Cancelled);
+    assert_eq!(queue.transfers()[0].state(), TransferState::Cancelled);
 
     queue.apply(QueueAction::Updated(transfer(TransferState::Queued, 10)));
-    assert_eq!(queue.transfers()[0].state, TransferState::Queued);
+    assert_eq!(queue.transfers()[0].state(), TransferState::Queued);
     assert_eq!(queue.active_count(), 1);
 }
 
@@ -798,19 +733,23 @@ fn clear_finished_keeps_failed_and_active_transfers() {
     let mut queue = QueueState::new();
     queue.apply(QueueAction::Refreshed {
         transfers: vec![
-            snapshot(&transfer(TransferState::Done, 100)),
-            snapshot(&transfer(TransferState::Cancelled, 10)),
-            snapshot(&transfer(TransferState::Failed, 10)),
-            snapshot(&transfer(TransferState::Running, 10)),
+            transfer(TransferState::Done, 100),
+            transfer(TransferState::Cancelled, 10),
+            transfer(TransferState::Failed, 10),
+            transfer(TransferState::Running, 10),
         ],
         status: queue_status(),
     });
     assert!(queue.has_finished());
-    assert_eq!(queue.active_count(), 2);
+    assert_eq!(
+        queue.active_count(),
+        1,
+        "only the running row is active; failed is retryable but idle"
+    );
 
     queue.apply(QueueAction::FinishedCleared);
 
-    let remaining: Vec<_> = queue.transfers().iter().map(|t| t.state).collect();
+    let remaining: Vec<_> = queue.transfers().iter().map(|t| t.state()).collect();
     assert_eq!(
         remaining,
         vec![TransferState::Failed, TransferState::Running]
@@ -838,7 +777,7 @@ fn pause_toggle_updates_the_queue_status_and_label() {
 fn a_rate_limited_queue_reports_the_reason() {
     let mut queue = QueueState::new();
     queue.apply(QueueAction::Refreshed {
-        transfers: vec![snapshot(&transfer(TransferState::Queued, 0))],
+        transfers: vec![transfer(TransferState::Queued, 0)],
         status: TransferQueueStatus {
             manually_paused: false,
             running: 0,
@@ -868,7 +807,7 @@ fn a_queue_error_is_cleared_by_the_next_refresh_and_can_be_dismissed() {
     let mut queue = QueueState::new();
     queue.apply(QueueAction::Failed("retry failed".to_string()));
     queue.apply(QueueAction::Refreshed {
-        transfers: vec![snapshot(&transfer(TransferState::Running, 10))],
+        transfers: vec![transfer(TransferState::Running, 10)],
         status: queue_status(),
     });
     assert_eq!(
@@ -983,7 +922,7 @@ fn signing_out_resets_the_browser_queue_and_screen() {
     assert!(!state.is_signed_in());
     assert_eq!(state.screen(), Screen::Files);
     assert!(state.browser().items().is_empty());
-    assert!(state.browser().drive_id().is_none());
+    assert!(!state.browser().has_drive());
     assert!(state.queue().transfers().is_empty());
     assert!(state.drive().is_none());
 }
@@ -994,7 +933,7 @@ fn loading_the_drive_seeds_the_browser_root() {
     state.apply(UiAction::RestoreFinished(Some(account())));
     state.apply(UiAction::DriveLoaded(drive()));
 
-    assert_eq!(state.browser().drive_id(), Some(&drive().id().clone()));
+    assert!(state.browser().has_drive());
     assert_eq!(state.browser().root_item_id(), Some(&item_id("root-1")));
     assert!(state.browser().items().is_empty());
 }
@@ -1043,7 +982,6 @@ fn changing_the_theme_marks_settings_dirty_and_savable() {
     settings.apply(SettingsAction::ThemeChanged(ThemeChoice::Light));
     assert_eq!(settings.theme(), ThemeChoice::Light);
     assert!(settings.is_dirty());
-    assert!(settings.is_dirty());
     assert!(settings.note().is_none());
 
     settings.apply(SettingsAction::SaveRequested);
@@ -1052,7 +990,6 @@ fn changing_the_theme_marks_settings_dirty_and_savable() {
         theme: ThemeChoice::Light,
     });
 
-    assert!(!settings.is_dirty());
     assert!(!settings.is_dirty());
     assert_eq!(settings.note(), Some("Settings saved."));
 }
@@ -1068,7 +1005,6 @@ fn reverting_a_theme_change_clears_the_dirty_flag() {
     assert!(settings.is_dirty());
 
     settings.apply(SettingsAction::ThemeChanged(ThemeChoice::Dark));
-    assert!(!settings.is_dirty());
     assert!(!settings.is_dirty());
 }
 
@@ -1147,7 +1083,6 @@ fn a_save_that_finishes_after_another_theme_change_keeps_the_newer_choice_dirty(
         settings.is_dirty(),
         "the saved theme is Dark, so Light is still pending"
     );
-    assert!(settings.is_dirty());
 }
 
 #[test]
@@ -1169,18 +1104,6 @@ fn a_late_save_does_not_revert_the_choice_in_the_other_order() {
 }
 
 #[test]
-fn application_events_reduce_into_the_queue_state() {
-    let mut state = UiState::new();
-    state.apply(UiAction::RestoreFinished(Some(account())));
-    state.apply_event(&rundrive_application::AppEvent::TransferUpdated {
-        transfer: transfer(TransferState::Running, 25),
-    });
-
-    assert_eq!(state.queue().transfers().len(), 1);
-    assert_eq!(state.queue().transfers()[0].bytes_done, 25);
-}
-
-#[test]
 fn a_signed_out_ui_ignores_late_transfer_events_and_queue_refreshes() {
     let mut state = UiState::new();
     state.apply(UiAction::RestoreFinished(Some(account())));
@@ -1199,32 +1122,10 @@ fn a_signed_out_ui_ignores_late_transfer_events_and_queue_refreshes() {
         10,
     )));
     state.apply(UiAction::Queue(QueueAction::Refreshed {
-        transfers: vec![snapshot(&transfer(TransferState::Cancelled, 10))],
+        transfers: vec![transfer(TransferState::Cancelled, 10)],
         status: queue_status(),
     }));
 
     assert!(state.queue().transfers().is_empty());
     assert!(!state.is_signed_in());
-}
-
-#[test]
-fn queue_status_reports_manual_and_rate_limit_pauses() {
-    let manual = TransferQueueStatus {
-        manually_paused: true,
-        rate_limited_until: None,
-        running: 1,
-        max_concurrent: 3,
-    };
-    assert!(manual.is_paused());
-    assert!(manual.manually_paused);
-    assert_eq!(manual.running, 1);
-
-    let rate_limited = TransferQueueStatus {
-        manually_paused: false,
-        rate_limited_until: Some(Utc.with_ymd_and_hms(2026, 12, 14, 10, 31, 0).unwrap()),
-        running: 0,
-        max_concurrent: 3,
-    };
-    assert!(rate_limited.is_paused());
-    assert!(!rate_limited.manually_paused);
 }

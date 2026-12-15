@@ -25,7 +25,7 @@ impl RunDriveApp {
     where
         F: Future<Output = Vec<UiAction>> + Send + 'static,
     {
-        let Some(spawner) = self.spawner.clone() else {
+        let Some(spawner) = self.spawner() else {
             return;
         };
         let Some(handle) = self.window_handle else {
@@ -51,8 +51,8 @@ impl RunDriveApp {
     ) {
         cx.spawn(async move |this, cx| {
             while let Some(action) = receiver.recv().await {
-                let updated = cx.update_window(handle, |_, window, cx| {
-                    this.update(cx, |this, cx| this.apply_ui_action(action, window, cx))
+                let updated = cx.update_window(handle, |_, _window, cx| {
+                    this.update(cx, |this, cx| this.apply_ui_action(action, cx))
                         .is_ok()
                 });
                 if !matches!(updated, Ok(true)) {
@@ -63,20 +63,9 @@ impl RunDriveApp {
         .detach();
     }
 
-    pub(super) fn apply_ui_action(
-        &mut self,
-        action: UiAction,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let notification = action_notification(&action);
-
+    pub(super) fn apply_ui_action(&mut self, action: UiAction, cx: &mut Context<Self>) {
         let load_first_page = matches!(action, UiAction::DriveLoaded(_));
         let update_installed = matches!(&action, UiAction::Update(UpdateAction::Installed));
-
-        if let UiAction::Settings(SettingsAction::Loaded { theme }) = &action {
-            crate::theme::apply(*theme, Some(window), cx);
-        }
 
         let browser_changed = matches!(
             action,
@@ -99,17 +88,13 @@ impl RunDriveApp {
         if load_first_page && self.state.is_signed_in() {
             self.load_folder(cx);
         }
-        if finished_upload && self.state.is_signed_in() && self.state.browser().drive_id().is_some()
-        {
+        if finished_upload && self.state.is_signed_in() && self.state.browser().has_drive() {
             self.refresh(cx);
         }
         if update_installed {
             self.schedule_restart(cx);
         }
 
-        if let Some((title, message)) = notification {
-            window.push_notification(Notification::error(message).title(title), cx);
-        }
         cx.notify();
     }
 
@@ -125,26 +110,15 @@ impl RunDriveApp {
             .cloned()
             .collect();
         let loading = self.state.browser().is_loading();
-        let hint = if self.state.browser().is_searching() {
-            Some("No items match your search.".to_string())
-        } else {
-            None
-        };
         table.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
             delegate.set_items(rows);
             delegate.set_loading(loading);
-            delegate.set_empty_hint(hint);
             table.refresh(cx);
         });
     }
 
-    pub(super) fn report_failure(
-        &mut self,
-        message: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.apply_ui_action(UiAction::Failed(message), window, cx);
+    pub(super) fn report_failure(&mut self, message: String, cx: &mut Context<Self>) {
+        self.apply_ui_action(UiAction::Failed(message), cx);
     }
 }

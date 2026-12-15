@@ -3,7 +3,7 @@ use rundrive_domain::{ItemId, ItemName};
 /// Fields requested for every `DriveItem` response.
 pub const ITEM_SELECT: &str = "id,name,size,lastModifiedDateTime,folder";
 pub const ME_SELECT: &str = "id,displayName";
-pub const DRIVE_SELECT: &str = "id,quota,owner";
+pub const DRIVE_SELECT: &str = "quota";
 pub const ROOT_SELECT: &str = "id";
 pub const CHILDREN_TOP: &str = "200";
 

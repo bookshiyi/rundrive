@@ -1,8 +1,8 @@
 use chrono::{DateTime, Utc};
 use rundrive_application::AppResult;
 use rundrive_domain::{
-    AccountId, Drive, DriveId, DriveItem, DriveQuota, FolderPage, ItemId, ItemKind, ItemName,
-    PageToken, UserProfile,
+    AccountId, Drive, DriveItem, DriveQuota, FolderPage, ItemId, ItemKind, ItemName, PageToken,
+    UserProfile,
 };
 use serde::Deserialize;
 
@@ -25,7 +25,6 @@ impl UserDto {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DriveDto {
-    pub id: String,
     pub quota: Option<QuotaDto>,
 }
 
@@ -35,18 +34,15 @@ pub struct QuotaDto {
     #[serde(default)]
     pub total: u64,
     #[serde(default)]
-    pub used: u64,
-    #[serde(default)]
     pub remaining: u64,
 }
 
 impl DriveDto {
     pub fn into_domain(self, root_item_id: ItemId) -> AppResult<Drive> {
         Ok(Drive::new(
-            DriveId::new(self.id)?,
             root_item_id,
             self.quota
-                .map(|quota| DriveQuota::new(quota.total, quota.used, quota.remaining)),
+                .map(|quota| DriveQuota::new(quota.total, quota.remaining)),
         ))
     }
 }

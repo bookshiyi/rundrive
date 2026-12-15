@@ -58,18 +58,12 @@ async fn two_transfers_to_one_destination_have_isolated_partials() {
 
     let mut first_sink = PartialFile::create(&destination, &first).await.unwrap();
     let mut second_sink = PartialFile::create(&destination, &second).await.unwrap();
-    let first_partial = first_sink.partial_path().to_path_buf();
-    let second_partial = second_sink.partial_path().to_path_buf();
+    let first_partial = destination.with_file_name("report.pdf.t1.partial");
+    let second_partial = destination.with_file_name("report.pdf.t2.partial");
 
     assert_ne!(first_partial, second_partial);
-    assert_eq!(
-        first_partial,
-        destination.with_file_name("report.pdf.t1.partial")
-    );
-    assert_eq!(
-        second_partial,
-        destination.with_file_name("report.pdf.t2.partial")
-    );
+    assert!(first_partial.exists());
+    assert!(second_partial.exists());
 
     first_sink.write_chunk(b"first").await.unwrap();
     second_sink.write_chunk(b"second").await.unwrap();
@@ -157,6 +151,61 @@ async fn local_files_create_sink_produces_a_committable_file() {
         .read_to_end(&mut content)
         .unwrap();
     assert_eq!(content, b"hello");
+}
+
+#[tokio::test]
+async fn committing_twice_is_an_error_and_never_reports_a_phantom_success() {
+    let dir = tempdir().unwrap();
+    let destination = dir.path().join("report.pdf");
+
+    let mut file = PartialFile::create(&destination, &transfer_id("t1"))
+        .await
+        .unwrap();
+    file.write_chunk(b"first").await.unwrap();
+    file.finish().await.unwrap();
+
+    assert!(matches!(file.finish().await, Err(AppError::Io(_))));
+    assert_eq!(std::fs::read(&destination).unwrap(), b"first");
+}
+
+#[tokio::test]
+async fn aborting_a_committed_sink_does_not_delete_the_destination() {
+    let dir = tempdir().unwrap();
+    let destination = dir.path().join("report.pdf");
+
+    let mut file = PartialFile::create(&destination, &transfer_id("t1"))
+        .await
+        .unwrap();
+    file.write_chunk(b"first").await.unwrap();
+    file.finish().await.unwrap();
+    file.abort().await;
+
+    assert_eq!(std::fs::read(&destination).unwrap(), b"first");
+}
+
+#[tokio::test]
+async fn a_closed_sink_rejects_more_writes() {
+    let dir = tempdir().unwrap();
+    let destination = dir.path().join("report.pdf");
+
+    let mut committed = PartialFile::create(&destination, &transfer_id("t1"))
+        .await
+        .unwrap();
+    committed.finish().await.unwrap();
+    assert!(matches!(
+        committed.write_chunk(b"late").await,
+        Err(AppError::Io(_))
+    ));
+
+    let mut aborted = PartialFile::create(&destination, &transfer_id("t2"))
+        .await
+        .unwrap();
+    aborted.abort().await;
+    assert!(matches!(
+        aborted.write_chunk(b"late").await,
+        Err(AppError::Io(_))
+    ));
+    assert!(matches!(aborted.finish().await, Err(AppError::Io(_))));
 }
 
 #[tokio::test]

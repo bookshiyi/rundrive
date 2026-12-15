@@ -62,7 +62,7 @@ pub enum AppError {
     Cancelled,
 
     #[error("configuration error: {0}")]
-    Configuration(&'static str),
+    Configuration(String),
 
     #[error("unexpected server response: {0}")]
     Protocol(String),

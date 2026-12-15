@@ -48,14 +48,18 @@ struct MissingClientIdAuth;
 
 #[async_trait]
 impl AuthGateway for MissingClientIdAuth {
-    async fn sign_in(&self) -> AppResult<rundrive_application::AuthSession> {
+    async fn sign_in(&self) -> AppResult<()> {
         Err(unconfigured_error())
     }
 
-    async fn restore(
+    async fn restore(&self, _refresh_token: &RefreshToken) -> AppResult<()> {
+        Err(unconfigured_error())
+    }
+
+    async fn persist_refresh_token(
         &self,
-        _refresh_token: &RefreshToken,
-    ) -> AppResult<rundrive_application::AuthSession> {
+        _account_id: &rundrive_domain::AccountId,
+    ) -> AppResult<()> {
         Err(unconfigured_error())
     }
 
@@ -147,6 +151,7 @@ fn main() {
         download_dir: download_directory(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         theme,
+        updates_enabled: updates_enabled(),
     };
 
     let (tray_handle, tray_actions) = match tray::spawn_tray() {
@@ -240,12 +245,23 @@ fn main() {
         });
 }
 
+/// Release builds may update themselves; a debug build only does so when the
+/// developer explicitly opts in.
+fn updates_enabled() -> bool {
+    !cfg!(debug_assertions)
+        || matches!(
+            std::env::var("RUNDRIVE_UPDATE_DEV").as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes") | Ok("on")
+        )
+}
+
 fn download_directory() -> PathBuf {
     directories::UserDirs::new()
-        .and_then(|dirs| {
-            dirs.download_dir()
-                .map(std::path::Path::to_path_buf)
-                .or_else(|| Some(dirs.home_dir().to_path_buf()))
+        .map(|dirs| {
+            dirs.download_dir().map_or_else(
+                || dirs.home_dir().to_path_buf(),
+                std::path::Path::to_path_buf,
+            )
         })
         .unwrap_or_else(std::env::temp_dir)
 }
@@ -399,11 +415,7 @@ mod tests {
     #[test]
     fn services_wire_without_a_client_id() {
         let dir = tempfile::tempdir().unwrap();
-        let paths = AppPaths::with_roots(
-            dir.path().join("config"),
-            dir.path().join("data"),
-            dir.path().join("cache"),
-        );
+        let paths = AppPaths::with_roots(dir.path().join("config"), dir.path().join("data"));
         let config = Config::from_toml_str("").unwrap();
         assert!(test_services(&config, &paths).is_ok());
     }
@@ -411,11 +423,7 @@ mod tests {
     #[test]
     fn services_require_a_valid_account_store_path() {
         let dir = tempfile::tempdir().unwrap();
-        let paths = AppPaths::with_roots(
-            dir.path().join("config"),
-            dir.path().join("data"),
-            dir.path().join("cache"),
-        );
+        let paths = AppPaths::with_roots(dir.path().join("config"), dir.path().join("data"));
         assert!(
             JsonAccountStore::new(paths.account_file())
                 .path()

@@ -52,20 +52,25 @@ crates/app             composition root and main()
 
 ```bash
 cargo fmt --all
-cargo check --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo check --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked
+cargo test --workspace --all-targets --locked
 cargo run -p rundrive
 ```
 
-Wayland check:
+Wayland check (the same assertion CI runs):
 
 ```bash
 echo "$XDG_SESSION_TYPE"   # expected: wayland
-cargo tree -e features | grep -E 'gpui-pre-linux|x11|wayland'
+tree="$(cargo tree -e features -i gpui-pre-linux --locked)"
+grep -q 'gpui-pre-linux feature "wayland"' <<<"$tree"
+! grep -q 'gpui-pre-linux feature "x11"' <<<"$tree"
 ```
 
-The app should build without `libxkbcommon-x11`.
+The app should build without `libxkbcommon-x11`. Note that `gpui-pre` itself may
+carry a placeholder `x11` *config* feature through dev-dependency unification;
+the backend decision lives on `gpui-pre-linux`.
 
 ## Code style
 

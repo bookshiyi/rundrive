@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -8,8 +9,8 @@ use oauth2::{
     PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RequestTokenError, Scope, TokenResponse,
     TokenUrl,
 };
-use rundrive_application::{AccountStore, AppResult, AuthGateway, AuthSession, SecretStore};
-use rundrive_domain::{AppError, RefreshToken};
+use rundrive_application::{AccountStore, AppResult, AuthGateway, SecretStore};
+use rundrive_domain::{AccountId, AppError, RefreshToken};
 use tokio::sync::Mutex;
 use url::Url;
 
@@ -31,7 +32,8 @@ impl OAuthConfig {
     pub fn from_config(config: &Config) -> AppResult<Self> {
         let Some(client_id) = config.client_id() else {
             return Err(AppError::Configuration(
-                "client id is not configured; set client_id in config.toml or RUNDRIVE_CLIENT_ID",
+                "client id is not configured; set client_id in config.toml or RUNDRIVE_CLIENT_ID"
+                    .to_string(),
             ));
         };
         Ok(Self::from_parts(client_id, config.tenant()))
@@ -105,6 +107,9 @@ pub struct OAuthClient {
     /// invalidate each other). Waiting tasks re-check the token afterwards and
     /// skip the network call entirely.
     refresh_lock: Mutex<()>,
+    /// Set by sign-out while holding `refresh_lock`. A refresh that was already
+    /// waiting must not resurrect credentials after the session ended.
+    signed_out: AtomicBool,
 }
 
 impl OAuthClient {
@@ -122,6 +127,7 @@ impl OAuthClient {
             secrets,
             accounts,
             refresh_lock: Mutex::new(()),
+            signed_out: AtomicBool::new(false),
         }
     }
 
@@ -149,8 +155,9 @@ impl OAuthClient {
     }
 
     /// Authorization Code + PKCE via the system browser and a loopback
-    /// listener. Returns the refresh token that the caller persists.
-    pub async fn sign_in(&self) -> AppResult<AuthSession> {
+    /// listener. The gateway holds the tokens; the caller persists the current
+    /// refresh token for the account it discovers next.
+    pub async fn sign_in(&self) -> AppResult<()> {
         let loopback = LoopbackServer::start()?;
         let redirect_uri = loopback.redirect_uri().to_string();
         let start = self.begin_authorization(&redirect_uri)?;
@@ -183,7 +190,9 @@ impl OAuthClient {
             .request_async(&self.http)
             .await
             .map_err(map_oauth_error)?;
-        self.store_token_response(response).await
+        self.store_token_response(response).await?;
+        self.signed_out.store(false, Ordering::Release);
+        Ok(())
     }
 
     /// Refreshes an access token from a stored refresh token.
@@ -191,8 +200,9 @@ impl OAuthClient {
     /// Single-flight: concurrent callers serialize on `refresh_lock`, and a
     /// caller that finds an access token already installed by a peer skips the
     /// token endpoint. This is what keeps two 401-triggered refreshes down to
-    /// one network exchange.
-    pub async fn restore(&self, refresh_token: &RefreshToken) -> AppResult<AuthSession> {
+    /// one network exchange. A rotated refresh token is persisted here, so the
+    /// caller only needs the account metadata.
+    pub async fn restore(&self, refresh_token: &RefreshToken) -> AppResult<()> {
         self.refresh(refresh_token, RefreshIntent::Restore).await
     }
 
@@ -200,8 +210,12 @@ impl OAuthClient {
         &self,
         refresh_token: &RefreshToken,
         intent: RefreshIntent<'_>,
-    ) -> AppResult<AuthSession> {
+    ) -> AppResult<()> {
         let _guard = self.refresh_lock.lock().await;
+        if self.signed_out.load(Ordering::Acquire) {
+            // sign-out won the race; never exchange or persist after it.
+            return Err(AppError::AuthRequired);
+        }
         let current = self.tokens.access_token().await;
         let refreshed_by_peer = match intent {
             RefreshIntent::Restore => current.is_some(),
@@ -214,20 +228,13 @@ impl OAuthClient {
             }
         };
         if refreshed_by_peer {
-            let current_refresh = self
-                .tokens
-                .refresh_token()
-                .await
-                .unwrap_or_else(|| refresh_token.clone());
-            return Ok(AuthSession {
-                refresh_token: current_refresh,
-            });
+            return Ok(());
         }
 
         self.exchange(refresh_token).await
     }
 
-    async fn exchange(&self, refresh_token: &RefreshToken) -> AppResult<AuthSession> {
+    async fn exchange(&self, refresh_token: &RefreshToken) -> AppResult<()> {
         let client = self.basic_client(None)?;
         let oauth_refresh = oauth2::RefreshToken::new(refresh_token.expose_secret().to_string());
         let response = client
@@ -241,8 +248,7 @@ impl OAuthClient {
             .map(|token| RefreshToken::new(token.secret().clone()))
             .transpose()?;
         let persisted = rotated.clone();
-        let session = self
-            .install_response(response, rotated.unwrap_or_else(|| refresh_token.clone()))
+        self.install_response(response, rotated.unwrap_or_else(|| refresh_token.clone()))
             .await?;
 
         if let Some(rotated) = persisted
@@ -250,7 +256,7 @@ impl OAuthClient {
         {
             self.persist_rotated_token(&rotated).await;
         }
-        Ok(session)
+        Ok(())
     }
 
     /// Stores a rotated refresh token for the signed-in account. Failure to
@@ -281,28 +287,49 @@ impl OAuthClient {
         }
     }
 
+    /// Persists the refresh token currently held for `account_id`.
+    ///
+    /// Called after the sign-in flow discovers the account, so it writes the
+    /// token that survived any rotation during `/me`.
+    async fn persist_current_refresh_token(&self, account_id: &AccountId) -> AppResult<()> {
+        let _guard = self.refresh_lock.lock().await;
+        if self.signed_out.load(Ordering::Acquire) {
+            return Err(AppError::AuthRequired);
+        }
+        let refresh_token = self
+            .tokens
+            .refresh_token()
+            .await
+            .ok_or(AppError::AuthRequired)?;
+        self.secrets
+            .save_refresh_token(account_id, &refresh_token)
+            .await
+    }
+
     pub async fn sign_out(&self) -> AppResult<()> {
+        let _guard = self.refresh_lock.lock().await;
+        self.signed_out.store(true, Ordering::Release);
         self.tokens.clear().await;
         Ok(())
     }
 
     fn basic_client(&self, redirect_uri: Option<&str>) -> AppResult<ConfiguredClient> {
         let auth_url = AuthUrl::new(self.config.authorize_url())
-            .map_err(|_| AppError::Configuration("invalid OAuth authorize URL"))?;
+            .map_err(|_| AppError::Configuration("invalid OAuth authorize URL".to_string()))?;
         let token_url = TokenUrl::new(self.config.token_url())
-            .map_err(|_| AppError::Configuration("invalid OAuth token URL"))?;
+            .map_err(|_| AppError::Configuration("invalid OAuth token URL".to_string()))?;
         let mut client = BasicClient::new(ClientId::new(self.config.client_id.clone()))
             .set_auth_uri(auth_url)
             .set_token_uri(token_url);
         if let Some(redirect_uri) = redirect_uri {
             let redirect = RedirectUrl::new(redirect_uri.to_string())
-                .map_err(|_| AppError::Configuration("invalid OAuth redirect URL"))?;
+                .map_err(|_| AppError::Configuration("invalid OAuth redirect URL".to_string()))?;
             client = client.set_redirect_uri(redirect);
         }
         Ok(client)
     }
 
-    async fn store_token_response(&self, response: BasicTokenResponse) -> AppResult<AuthSession> {
+    async fn store_token_response(&self, response: BasicTokenResponse) -> AppResult<()> {
         let refresh_token = response
             .refresh_token()
             .map(|token| RefreshToken::new(token.secret().clone()))
@@ -320,7 +347,7 @@ impl OAuthClient {
         &self,
         response: BasicTokenResponse,
         refresh_token: RefreshToken,
-    ) -> AppResult<AuthSession> {
+    ) -> AppResult<()> {
         let expires_in = response
             .expires_in()
             .unwrap_or_else(|| Duration::from_secs(3600));
@@ -328,21 +355,25 @@ impl OAuthClient {
             .set_token_response(
                 response.access_token().secret(),
                 expires_in,
-                Some(refresh_token.clone()),
+                Some(refresh_token),
             )
             .await;
-        Ok(AuthSession { refresh_token })
+        Ok(())
     }
 }
 
 #[async_trait]
 impl AuthGateway for OAuthClient {
-    async fn sign_in(&self) -> AppResult<AuthSession> {
+    async fn sign_in(&self) -> AppResult<()> {
         OAuthClient::sign_in(self).await
     }
 
-    async fn restore(&self, refresh_token: &RefreshToken) -> AppResult<AuthSession> {
+    async fn restore(&self, refresh_token: &RefreshToken) -> AppResult<()> {
         OAuthClient::restore(self, refresh_token).await
+    }
+
+    async fn persist_refresh_token(&self, account_id: &AccountId) -> AppResult<()> {
+        self.persist_current_refresh_token(account_id).await
     }
 
     async fn sign_out(&self) -> AppResult<()> {
@@ -371,16 +402,22 @@ impl TokenRefresher for OAuthClient {
 
 /// OAuth error codes that mean the stored grant is unusable and the user has
 /// to sign in again.
-const AUTH_ERROR_CODES: [&str; 9] = [
-    "invalid_request",
-    "invalid_client",
+const AUTH_ERROR_CODES: [&str; 5] = [
     "invalid_grant",
-    "invalid_scope",
     "unauthorized_client",
-    "unsupported_grant_type",
     "consent_required",
     "interaction_required",
     "login_required",
+];
+
+/// OAuth error codes caused by how this build is registered or configured.
+/// Retrying sign-in cannot fix them, so they must not surface as "sign in
+/// required".
+const CONFIGURATION_ERROR_CODES: [&str; 4] = [
+    "invalid_request",
+    "invalid_client",
+    "invalid_scope",
+    "unsupported_grant_type",
 ];
 
 /// OAuth error codes that describe a temporarily unavailable authorization
@@ -402,6 +439,10 @@ where
             tracing::warn!(error_code = %code, "OAuth token endpoint rejected the request");
             if AUTH_ERROR_CODES.contains(&code) {
                 AppError::AuthRequired
+            } else if CONFIGURATION_ERROR_CODES.contains(&code) {
+                AppError::Configuration(format!(
+                    "Microsoft rejected the app registration or request ({code})"
+                ))
             } else if TRANSIENT_ERROR_CODES.contains(&code) {
                 AppError::Busy {
                     retry_after_secs: None,

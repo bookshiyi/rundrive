@@ -25,22 +25,13 @@ impl RunDriveApp {
     }
 
     pub(super) fn load_first_page(&mut self, cx: &mut Context<Self>, refresh: bool) {
-        let Some(services) = self.services.clone() else {
+        let Some(services) = self.services() else {
             return;
         };
-        let Some(drive_id) = self.state.browser().drive_id().cloned() else {
-            return;
-        };
-        let folder_id = self.state.browser().current_folder_id().cloned();
-        // Restore/sign-in can trigger the root load twice (returned action plus
-        // the DriveLoaded event); the second request must not be sent.
-        if self
-            .state
-            .browser()
-            .is_load_in_flight_for(&drive_id, folder_id.as_ref())
-        {
+        if !self.state.browser().has_drive() {
             return;
         }
+        let folder_id = self.state.browser().current_folder_id().cloned();
         let generation = self.state.browser().next_generation();
         self.state.apply(UiAction::Browser(if refresh {
             BrowserAction::RefreshStarted { generation }
@@ -51,11 +42,10 @@ impl RunDriveApp {
         cx.notify();
         self.spawn_actions(cx, async move {
             let result = if refresh {
-                services.refresh_folder(drive_id, folder_id).await
+                services.refresh_folder(folder_id).await
             } else {
                 services
                     .list_folder(ListChildrenRequest {
-                        drive_id,
                         folder_id,
                         page: None,
                     })
@@ -87,7 +77,7 @@ impl RunDriveApp {
     }
 
     pub(crate) fn retry_load(&mut self, cx: &mut Context<Self>) {
-        if self.state.browser().drive_id().is_none() {
+        if !self.state.browser().has_drive() {
             self.reload_drive(cx);
         } else if self.state.browser().items().is_empty() {
             self.load_first_page(cx, false);
@@ -96,8 +86,14 @@ impl RunDriveApp {
         }
     }
 
+    /// Retries only the failed next-page request, keeping the pages already
+    /// appended to the current folder.
+    pub(crate) fn retry_load_more(&mut self, cx: &mut Context<Self>) {
+        self.load_more(cx);
+    }
+
     pub(super) fn reload_drive(&mut self, cx: &mut Context<Self>) {
-        let Some(services) = self.services.clone() else {
+        let Some(services) = self.services() else {
             return;
         };
         self.spawn_actions(cx, async move {
@@ -109,12 +105,12 @@ impl RunDriveApp {
     }
 
     pub(crate) fn load_more(&mut self, cx: &mut Context<Self>) {
-        let Some(services) = self.services.clone() else {
+        let Some(services) = self.services() else {
             return;
         };
-        let Some(drive_id) = self.state.browser().drive_id().cloned() else {
+        if !self.state.browser().has_drive() {
             return;
-        };
+        }
         let folder_id = self.state.browser().current_folder_id().cloned();
         let Some(page) = self.state.browser().next_page().cloned() else {
             return;
@@ -130,7 +126,6 @@ impl RunDriveApp {
         self.spawn_actions(cx, async move {
             match services
                 .list_folder(ListChildrenRequest {
-                    drive_id,
                     folder_id,
                     page: Some(page),
                 })

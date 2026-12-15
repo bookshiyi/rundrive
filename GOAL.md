@@ -1,6 +1,7 @@
 # GOAL: RunDrive MVP
 
-Status: complete — implementation, automated verification, and user acceptance passed
+Status: implementation, automated verification, and user acceptance passed;
+no tagged release has been published yet
 Owner: bookshiyi
 Last updated: 2026-12-15
 
@@ -56,7 +57,7 @@ Ship a Wayland-only Linux desktop client for a **single personal Microsoft OneDr
   and confirmed the remote file listing (root browsing).
 - 2026-12-14: tray StatusNotifierItem registered; `Activate` kept the process
   alive; DBusMenu `Quit` exited cleanly on Plasma 6 Wayland.
-- 2026-12-14: automated suite 260 passed, 0 failed, 1 ignored; build succeeds;
+- 2026-12-14 (historical): automated suite 260 passed, 0 failed, 1 ignored; build succeeds;
   binary has no X11 library dependency.
 - 2026-12-14: user exercised download, small upload, large upload, create folder,
   restart/session restore, and sign-out; reported no major issues.
@@ -68,7 +69,11 @@ Ship a Wayland-only Linux desktop client for a **single personal Microsoft OneDr
   packaging, and release workflows.
 - 2026-12-15: architecture review refactor: `app`/`state` module split, unified
   queue status, `AppDependencies`, dead domain metadata removal, async download
-  sink, and docs consolidation; 260 tests pass, 1 ignored.
+  sink, and docs consolidation.
+- 2026-12-15: governance pass: single event path, single-drive contract, queue
+  active-count and load-more fixes, in-place chunk retry, explicit partial-file
+  state, one error surface, release-pipeline fixes, and architecture fitness
+  tests.
 
 ## Explicit non-goals for this MVP
 

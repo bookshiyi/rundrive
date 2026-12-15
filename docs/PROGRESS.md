@@ -1,6 +1,7 @@
 # RunDrive — progress
 
-Status: MVP complete and shipped; architecture review applied 2026-12-15.
+Status: MVP implemented; architecture governance pass applied 2026-12-15.
+No tagged release has been published yet.
 Last updated: 2026-12-15
 
 This is the current status. The phase-by-phase TDD/change log is archived in
@@ -16,10 +17,11 @@ This is the current status. The phase-by-phase TDD/change log is archived in
 - [x] Phase 4: remote browser UI (shell, breadcrumb, file table, refresh, pagination, search)
 - [x] Phase 5: download UI with save dialog, progress, cancel/retry
 - [x] Phase 6: upload UI (simple + upload session), file picker, progress, create folder
-- [x] Phase 7: tray, settings, error notifications, transfer panel, collapsible sidebar
+- [x] Phase 7: tray, settings, inline error surfaces, transfers screen, collapsible sidebar
 - [x] Phase 8: manual Wayland verification with a real personal account
 - [x] Post-MVP: in-app updates from the static GitHub release manifest
 - [x] Architecture review: dead code/状态清理、模块拆分、门面收敛、文档去漂移
+- [x] Governance 2026-12-15: single event path, single-drive contract, error-surface convergence, architecture fitness tests, release-pipeline fixes
 
 ## What ships
 
@@ -34,7 +36,8 @@ This is the current status. The phase-by-phase TDD/change log is archived in
 - On-demand upload: simple PUT for files up to 10 MiB, resumable upload session
   above that; progress, cancel, retry, create folder.
 - Transfer queue: 3 concurrent jobs, manual pause, `Retry-After` pause,
-  bounded busy auto-retry, cancel/retry/clear-finished.
+  bounded busy auto-retry, cancel/retry/clear-finished. A rate-limited upload
+  chunk is retried in place, so the session and its committed bytes survive.
 - Settings: theme only. `client_id`/`tenant` are hand-configured in
   `config.toml` or via `RUNDRIVE_CLIENT_ID`; the GUI never shows them and no
   client id is baked into the build.
@@ -70,16 +73,17 @@ crates/ui/src/components/{files_table,format,state_views}.rs
 
 ```bash
 cargo fmt --all -- --check                              # exit 0
-cargo check --workspace --all-targets                   # Finished
-cargo clippy --workspace --all-targets -- -D warnings    # Finished
-cargo test --workspace                                  # 260 passed, 0 failed, 1 ignored
-cargo build -p rundrive                                 # Finished
+cargo check --workspace --all-targets --locked          # Finished
+cargo clippy --workspace --all-targets --locked -D warnings  # Finished
+RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked  # Finished
+cargo test --workspace --all-targets --locked           # 275 passed, 0 failed, 1 ignored
+cargo build -p rundrive --locked                        # Finished
 ldd target/debug/rundrive | grep -i x11                  # no output
 ```
 
-Test breakdown: app 4, application 51 (3 unit + 19 queue + 29 use-case),
-domain 23 (9 unit + 14 integration), infrastructure 90 passed + 1 ignored,
-ui 92 (38 unit + 54 reducer).
+Test breakdown: app 11 (4 unit + 7 architecture), application 55 (3 unit +
+18 queue + 34 use-case), domain 23 (9 unit + 14 integration), infrastructure
+98 passed + 1 ignored, ui 88 (38 unit + 50 reducer).
 
 Wayland:
 
@@ -119,7 +123,12 @@ keyring daemon via
 - The `cx.on_window_closed` subscription is deliberately leaked so it outlives
   the startup closure; it is one small subscription.
 - The update install path replaces the running binary, so a real packaged-archive
-  install remains a manual check.
+  install remains a manual check. No tag has been pushed, so the release
+  workflow (checkout, packaging, manifest, digest verification) has not run
+  end-to-end yet.
+- `cargo-deny` (advisories, licenses, duplicate versions) and `cargo-machete`
+  (unused dependencies) are not wired into CI. Dependency hygiene is currently
+  enforced by review plus the architecture test's explicit allowlists.
 
 ## AppServices API
 
@@ -130,8 +139,8 @@ async fn restore_session(&self) -> AppResult<Option<Account>>;
 async fn sign_out(&self) -> AppResult<()>;
 async fn load_drive(&self) -> AppResult<Drive>;
 async fn list_folder(&self, request: ListChildrenRequest) -> AppResult<FolderPage>;
-async fn refresh_folder(&self, drive_id: DriveId, folder_id: Option<ItemId>) -> AppResult<FolderPage>;
-async fn create_folder(&self, drive_id: DriveId, parent_id: ItemId, name: ItemName) -> AppResult<DriveItem>;
+async fn refresh_folder(&self, folder_id: Option<ItemId>) -> AppResult<FolderPage>;
+async fn create_folder(&self, parent_id: ItemId, name: ItemName) -> AppResult<DriveItem>;
 
 // transfer queue
 fn enqueue_download(&self, request: DownloadRequest) -> TransferId;
@@ -139,7 +148,7 @@ fn enqueue_upload(&self, request: UploadRequest) -> TransferId;
 fn cancel_transfer(&self, id: &TransferId) -> bool;
 fn retry_transfer(&self, id: &TransferId) -> bool;
 fn clear_finished(&self) -> usize;
-fn transfers(&self) -> Vec<TransferSnapshot>;
+fn transfers(&self) -> Vec<Transfer>;
 fn set_paused(&self, paused: bool);
 fn queue_status(&self) -> TransferQueueStatus;
 fn next_transfer_id(&self, prefix: &str) -> TransferId;
@@ -157,8 +166,10 @@ fn save_settings(&self, settings: &AppSettings) -> AppResult<()>;
 (cancelling queued/running work) before clearing credentials.
 
 Events: `AppEvent::TransferUpdated { transfer }` upserts one row;
-`AppEvent::TransferQueueChanged` triggers an authoritative snapshot refresh.
-Signing out through `AppServices::sign_out()` is the only supported teardown.
+`AppEvent::TransferQueueChanged` triggers an authoritative `transfers()` refresh.
+Session and drive transitions are returned directly by their use cases; there is
+no second event copy. Signing out through `AppServices::sign_out()` is the only
+supported teardown.
 
 ## Architecture review (2026-12-14 → 15)
 
@@ -199,10 +210,62 @@ failure at startup.
 - `docs/UI_TASKS.md` and `docs/UI_PROGRESS.md` were removed as stale
   duplicates; current status is here, history is in `docs/HISTORY.md`.
 
+## Governance pass (2026-12-15)
+
+The second pass removed duplicate facts and latent failure modes rather than
+adding layers. Behavior changes are limited to the queue active count, the
+load-more retry, chunk retry, error surfaces, and stricter error classification.
+
+- **One event path.** `AppEvent` now carries only transfer progress. `SignIn`,
+  `RestoreSession`, `LoadDrive`, and `SignOut` no longer take an `EventSink`;
+  the UI applies their return values. This deleted the duplicate `DriveLoaded`
+  reduction, `BrowserState::load_in_flight`, and `is_load_in_flight_for`.
+- **One drive, no phantom id.** `DriveId` and every request `drive_id` were
+  removed. Graph always addresses `/me/drive`; `Drive` is root item id + quota.
+  `create_upload_session` also lost its unused total-bytes parameter.
+- **Minimal account state.** `Account` is id + display name. The constant
+  account type/tenant and `DriveQuota.used` were removed; old `account.json`
+  files still parse (serde ignores unknown fields).
+- **One token owner.** Sign-in persists the current token *after* `/me`, so a
+  rotation during the profile call cannot be overwritten by the stale token.
+  `restore` returns `()` and the gateway persists rotation; sign-out serializes
+  with refresh so a late exchange cannot resurrect the session.
+- **One queue model.** `TransferSnapshot` was deleted; the queue returns the
+  domain `Transfer` it already owns. `TransferState::is_active` now backs both
+  `active_count` and `has_active_transfers`, so a failed row no longer counts as
+  active forever in the sidebar.
+- **One error surface.** Generic error toasts were removed. Session, folder,
+  queue, settings, and update failures each have one in-place surface. A failed
+  page append retries that page instead of refreshing the whole folder.
+- **Reliability.** `PartialFile` has an explicit open/committed/aborted state;
+  a second commit or a write after close is an error, not a silent success, and
+  a rejected second commit preserves the committed state. A rate-limited upload
+  chunk is retried in place (bounded, cancellation-aware) so the session and
+  committed bytes survive. Sign-out stops auth and clears the service's secrets
+  even when `account.json` is unreadable, drops late events for reset jobs, and
+  keeps old tasks holding their concurrency slots until they finish. Requests
+  are HTTPS-only.
+  `invalid_client` and sibling registration errors are configuration errors,
+  not sign-in loops.
+- **Release pipeline.** The publish job now checks out the repo before running
+  its own scripts; `verify_manifest.py` downloads each asset and checks its
+  SHA-256 against the manifest; `package.sh` normalizes mtimes and gzip headers.
+- **Fitness functions.** `crates/app/tests/architecture.rs` asserts crate
+  dependency direction across normal and target tables, forbids test-only leaks
+  of UI/infrastructure crates, scans every `gpui-kit` declaration for x11 or
+  default features, and has a parser test for table/target manifest forms.
+- **Dead code.** Removed `TransferQueue::cancel_all`, `Transfer::retry`,
+  `TokenManager::expires_at`, `PartialFile::partial_path`,
+  `FolderPage::has_more`, `AppPaths::cache_dir`, `BrowserState::select`,
+  the duplicate `UpdateState::has_known_update`, cached `dirty`/`is_current`
+  flags, the unreachable table empty-hint, and the dead theme-apply branch.
+- Docs: PLAN now matches the code; HISTORY is chronological only; README no
+  longer claims a published release; build dependencies match CI.
+
 ## Next step
 
-`main` is the shipping baseline (`bf44407`, then `25f89b0`, `6765f90`), with the
-architecture review on top. Optional post-MVP polish: per-row ETA/speed, a
-transfer sheet, drag-and-drop upload, a custom tray icon, packaging/desktop
-integration, and a look at the deliberately leaked `on_window_closed`
-subscription.
+Push a real `v*` tag and exercise the release/update workflow end-to-end, then
+add `cargo-deny`/`cargo-machete` once the license/duplicate policy is agreed.
+Optional post-MVP polish: per-row ETA/speed, drag-and-drop upload, a custom tray
+icon, desktop packaging polish, and a look at the deliberately leaked
+`on_window_closed` subscription.

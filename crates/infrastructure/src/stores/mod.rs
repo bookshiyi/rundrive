@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use rundrive_application::{AccountStore, AppResult, SecretStore};
-use rundrive_domain::{Account, AccountId, AccountType, AppError, RefreshToken};
+use rundrive_domain::{Account, AccountId, AppError, RefreshToken};
 use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
 
@@ -20,8 +20,6 @@ pub struct JsonAccountStore {
 struct AccountRecord {
     id: String,
     display_name: String,
-    account_type: String,
-    tenant_id: String,
 }
 
 impl JsonAccountStore {
@@ -44,19 +42,9 @@ impl AccountStore for JsonAccountStore {
         };
         let record: AccountRecord = serde_json::from_str(&raw)
             .map_err(|error| AppError::Protocol(format!("invalid account.json: {error}")))?;
-        let account_type = match record.account_type.as_str() {
-            "personal" => AccountType::Personal,
-            other => {
-                return Err(AppError::Protocol(format!(
-                    "unsupported account type in account.json: {other}"
-                )));
-            }
-        };
         Ok(Some(Account::new(
             AccountId::new(record.id)?,
             record.display_name,
-            account_type,
-            record.tenant_id,
         )?))
     }
 
@@ -64,8 +52,6 @@ impl AccountStore for JsonAccountStore {
         let record = AccountRecord {
             id: account.id().as_str().to_string(),
             display_name: account.display_name().to_string(),
-            account_type: account.account_type().to_string(),
-            tenant_id: account.tenant_id().to_string(),
         };
         let raw = serde_json::to_vec_pretty(&record)
             .map_err(|error| AppError::Protocol(error.to_string()))?;
@@ -173,12 +159,11 @@ impl SecretStore for SecretServiceStore {
         Ok(Some(RefreshToken::new(raw)?))
     }
 
-    async fn delete_refresh_token(&self, account_id: &AccountId) -> AppResult<()> {
+    async fn clear_refresh_tokens(&self) -> AppResult<()> {
         let keyring = self.keyring().await?;
-        let attributes = Self::attributes(account_id);
         keyring
-            .delete(&attributes)
+            .delete(&[("service".to_string(), SERVICE_NAME.to_string())])
             .await
-            .map_err(|error| AppError::Io(format!("could not delete refresh token: {error}")))
+            .map_err(|error| AppError::Io(format!("could not clear refresh tokens: {error}")))
     }
 }

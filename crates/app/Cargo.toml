@@ -7,6 +7,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 description.workspace = true
+publish = false
 
 [[bin]]
 name = "rundrive"
@@ -20,10 +21,10 @@ rundrive-ui.workspace = true
 async-trait.workspace = true
 directories.workspace = true
 ksni.workspace = true
-reqwest.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 gpui-kit.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+toml.workspace = true

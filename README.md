@@ -14,9 +14,12 @@ endorsed by Microsoft.
 The MVP is implemented: OAuth + Secret Service session persistence, Microsoft
 Graph v1.0 browsing with pagination, on-demand download/upload (including
 resumable upload sessions), transfer queue, onboarding, remote browser, transfer
-panel, settings, and a StatusNotifierItem tray. Automated verification is green
-(260 tests). The user confirmed sign-in, browse, download/upload, large upload,
-create folder, restart restore, and sign-out on Wayland.
+panel, settings, and a StatusNotifierItem tray. The automated suite is green.
+The user confirmed sign-in, browse, download/upload, large upload, create
+folder, restart restore, and sign-out on Wayland.
+
+No tagged release has been published yet; the release workflow and update
+manifest are in place but have not been exercised against a real tag.
 
 Project docs:
 
@@ -36,15 +39,16 @@ gets failing tests first, then the smallest implementation that passes.
 Linux packages (Arch):
 
 ```bash
-sudo pacman -S --needed base-devel pkgconf fontconfig wayland libxkbcommon \
-  vulkan-icd-loader
+sudo pacman -S --needed base-devel pkgconf clang cmake lld fontconfig \
+  wayland libxkbcommon vulkan-icd-loader
 ```
 
-Ubuntu/Debian:
+Ubuntu/Debian (the same set CI installs):
 
 ```bash
-sudo apt install -y build-essential pkg-config libfontconfig-dev \
-  libwayland-dev libxkbcommon-dev libvulkan1
+sudo apt install -y build-essential pkg-config clang libclang-dev cmake lld \
+  libwayland-dev libxkbcommon-dev libfontconfig1-dev libfreetype-dev \
+  libvulkan-dev
 ```
 
 ```bash
@@ -73,7 +77,7 @@ platform:
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| `integrity.yml` | called by CI/release | `fmt --check`, Wayland-only feature check, `clippy -D warnings`, `test --workspace --all-targets` |
+| `integrity.yml` | called by CI/release | `fmt --check`, Wayland-only feature check, `clippy -D warnings`, `doc` with denied warnings, `test --workspace --all-targets` |
 | `build.yml` | called by CI/release | multi-platform matrix: Linux x86_64/aarch64 gating, Windows/macOS experimental; release builds produce `rundrive-<target>.tar.gz` |
 | `ci.yml` | every branch/PR | integrity + multi-platform debug build |
 | `release.yml` | `v*` tags | integrity + tag/version check + release build/packaging + checksums + `latest.json` + GitHub Release |
@@ -104,7 +108,8 @@ The local equivalent of the gating checks:
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --all-targets --locked
+RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked
+cargo test --workspace --all-targets --locked   # includes the crate-boundary tests
 ```
 
 ## Microsoft app registration

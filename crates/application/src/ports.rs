@@ -7,12 +7,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rundrive_domain::{
-    Account, AccountId, Drive, DriveId, DriveItem, FolderPage, ItemId, ItemName, RefreshToken,
-    TransferId, UserProfile,
+    Account, AccountId, Drive, DriveItem, FolderPage, ItemId, ItemName, RefreshToken, TransferId,
+    UserProfile,
 };
 
 use crate::AppResult;
-use crate::models::{AuthSession, CancelToken, ChunkOutcome, ListChildrenRequest, UploadSession};
+use crate::models::{CancelToken, ChunkOutcome, ListChildrenRequest, UploadSession};
 
 /// An executor-agnostic background task.
 pub type TaskFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -31,12 +31,16 @@ pub trait Timer: Send + Sync {
 
 /// Interactive Authorization Code + PKCE flow and token refresh.
 ///
-/// `sign_in` and `restore` install the access token in the infrastructure token
-/// manager; callers only receive the refresh token they need to persist.
+/// The gateway owns the token lifecycle: it installs access tokens, persists
+/// the refresh token it actually holds for a newly signed-in account, and
+/// persists any rotation performed by the token endpoint. Tokens never cross
+/// this boundary.
 #[async_trait]
 pub trait AuthGateway: Send + Sync {
-    async fn sign_in(&self) -> AppResult<AuthSession>;
-    async fn restore(&self, refresh_token: &RefreshToken) -> AppResult<AuthSession>;
+    async fn sign_in(&self) -> AppResult<()>;
+    async fn restore(&self, refresh_token: &RefreshToken) -> AppResult<()>;
+    /// Persists the current refresh token for `account_id`.
+    async fn persist_refresh_token(&self, account_id: &AccountId) -> AppResult<()>;
     async fn sign_out(&self) -> AppResult<()>;
 }
 
@@ -45,9 +49,9 @@ pub trait GraphGateway: Send + Sync {
     async fn get_me(&self) -> AppResult<UserProfile>;
     async fn get_default_drive(&self) -> AppResult<Drive>;
     async fn list_children(&self, request: ListChildrenRequest) -> AppResult<FolderPage>;
+    /// Streams the item content into `sink` and returns the byte count written.
     async fn download(
         &self,
-        drive_id: &DriveId,
         item_id: &ItemId,
         sink: &mut dyn DownloadSink,
         cancel: &CancelToken,
@@ -56,17 +60,14 @@ pub trait GraphGateway: Send + Sync {
     /// 10 MiB upload chunk.
     async fn upload_small(
         &self,
-        drive_id: &DriveId,
         parent_id: &ItemId,
         name: &ItemName,
         data: bytes::Bytes,
     ) -> AppResult<DriveItem>;
     async fn create_upload_session(
         &self,
-        drive_id: &DriveId,
         parent_id: &ItemId,
         name: &ItemName,
-        total_bytes: u64,
     ) -> AppResult<UploadSession>;
     async fn upload_chunk(
         &self,
@@ -76,12 +77,7 @@ pub trait GraphGateway: Send + Sync {
         data: bytes::Bytes,
     ) -> AppResult<ChunkOutcome>;
     async fn cancel_upload_session(&self, session: &UploadSession) -> AppResult<()>;
-    async fn create_folder(
-        &self,
-        drive_id: &DriveId,
-        parent_id: &ItemId,
-        name: &ItemName,
-    ) -> AppResult<DriveItem>;
+    async fn create_folder(&self, parent_id: &ItemId, name: &ItemName) -> AppResult<DriveItem>;
 }
 
 #[async_trait]
@@ -92,7 +88,9 @@ pub trait SecretStore: Send + Sync {
         token: &RefreshToken,
     ) -> AppResult<()>;
     async fn load_refresh_token(&self, account_id: &AccountId) -> AppResult<Option<RefreshToken>>;
-    async fn delete_refresh_token(&self, account_id: &AccountId) -> AppResult<()>;
+    /// Removes every RunDrive secret. The app supports one account, so sign-out
+    /// must be able to clear credentials even if `account.json` is unreadable.
+    async fn clear_refresh_tokens(&self) -> AppResult<()>;
 }
 
 #[async_trait]

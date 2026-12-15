@@ -21,14 +21,15 @@ const DEFAULT_MANIFEST_URL: &str =
 /// Keep manifest checks from hanging on a stalled connection; the user can retry.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The release archive is roughly 20 MB, so allow a slow connection to finish.
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+/// Bounded total time for one archive download. It is not an idle timeout, so
+/// it must be generous enough for a slow link (~20 MB at 200 kbit/s).
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// Resolves the manifest URL.
 ///
-/// `RUNDRIVE_UPDATE_MANIFEST` can point local development at a test manifest,
-/// but only in debug builds or when `RUNDRIVE_UPDATE_DEV` is explicitly set, so
-/// a release install cannot be redirected by a stray environment variable.
+/// `RUNDRIVE_UPDATE_MANIFEST` can point a debug build at a test manifest; a
+/// release build ignores it, so a shipped install cannot be redirected by a
+/// stray environment variable.
 pub fn manifest_url() -> String {
     // A shipped release must not be redirectable through the environment; the
     // runtime override exists only so debug builds can point at a test server.

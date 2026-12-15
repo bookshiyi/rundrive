@@ -1,36 +1,23 @@
-use std::fmt;
-
 use chrono::{DateTime, Utc};
 
 use crate::error::DomainError;
-use crate::ids::{AccountId, DriveId, ItemId, PageToken};
+use crate::ids::{AccountId, ItemId, PageToken};
 
-/// OneDrive account type. The MVP only supports personal accounts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AccountType {
-    Personal,
-}
-
+/// The signed-in personal account.
+///
+/// RunDrive supports exactly one personal account, so the account type and
+/// tenant are fixed protocol constants rather than per-account state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
     id: AccountId,
     display_name: String,
-    account_type: AccountType,
-    tenant_id: String,
 }
 
 impl Account {
-    pub fn new(
-        id: AccountId,
-        display_name: String,
-        account_type: AccountType,
-        tenant_id: String,
-    ) -> Result<Self, DomainError> {
+    pub fn new(id: AccountId, display_name: String) -> Result<Self, DomainError> {
         Ok(Self {
             id,
             display_name: required_trimmed(display_name, "display name")?,
-            account_type,
-            tenant_id: required_trimmed(tenant_id, "tenant id")?,
         })
     }
 
@@ -40,14 +27,6 @@ impl Account {
 
     pub fn display_name(&self) -> &str {
         &self.display_name
-    }
-
-    pub fn account_type(&self) -> AccountType {
-        self.account_type
-    }
-
-    pub fn tenant_id(&self) -> &str {
-        &self.tenant_id
     }
 }
 
@@ -77,38 +56,32 @@ impl UserProfile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DriveQuota {
     pub total: u64,
-    pub used: u64,
     pub remaining: u64,
 }
 
 impl DriveQuota {
-    pub fn new(total: u64, used: u64, remaining: u64) -> Self {
-        Self {
-            total,
-            used,
-            remaining,
-        }
+    pub fn new(total: u64, remaining: u64) -> Self {
+        Self { total, remaining }
     }
 }
 
+/// The signed-in user's default drive.
+///
+/// RunDrive addresses exactly one default personal drive (`/me/drive`), so the
+/// remote drive id is not part of the model; the root item id is what uploads
+/// and folder requests need.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Drive {
-    id: DriveId,
     root_item_id: ItemId,
     quota: Option<DriveQuota>,
 }
 
 impl Drive {
-    pub fn new(id: DriveId, root_item_id: ItemId, quota: Option<DriveQuota>) -> Self {
+    pub fn new(root_item_id: ItemId, quota: Option<DriveQuota>) -> Self {
         Self {
-            id,
             root_item_id,
             quota,
         }
-    }
-
-    pub fn id(&self) -> &DriveId {
-        &self.id
     }
 
     /// Item id of the drive root, usable as a parent for uploads and folders.
@@ -204,18 +177,6 @@ impl FolderPage {
 
     pub fn next_page_token(&self) -> Option<&PageToken> {
         self.next_page_token.as_ref()
-    }
-
-    pub fn has_more(&self) -> bool {
-        self.next_page_token.is_some()
-    }
-}
-
-impl fmt::Display for AccountType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Personal => f.write_str("personal"),
-        }
     }
 }
 

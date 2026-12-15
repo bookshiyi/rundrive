@@ -6,7 +6,7 @@ impl RunDriveApp {
     // -----------------------------------------------------------------------
 
     pub(crate) fn refresh_queue(&mut self, cx: &mut Context<Self>) {
-        let Some(services) = self.services.clone() else {
+        let Some(services) = self.services() else {
             return;
         };
         self.state.apply(UiAction::Queue(QueueAction::Refreshed {
@@ -17,7 +17,7 @@ impl RunDriveApp {
     }
 
     pub(crate) fn cancel_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
-        let Some(services) = self.services.clone() else {
+        let Some(services) = self.services() else {
             return;
         };
         if !services.cancel_transfer(&id) {
@@ -29,7 +29,7 @@ impl RunDriveApp {
     }
 
     pub(crate) fn retry_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
-        let Some(services) = self.services.clone() else {
+        let Some(services) = self.services() else {
             return;
         };
         if !services.retry_transfer(&id) {
@@ -41,7 +41,7 @@ impl RunDriveApp {
     }
 
     pub(crate) fn clear_finished(&mut self, cx: &mut Context<Self>) {
-        let Some(services) = self.services.clone() else {
+        let Some(services) = self.services() else {
             return;
         };
         services.clear_finished();
@@ -51,7 +51,7 @@ impl RunDriveApp {
     }
 
     pub(crate) fn toggle_pause(&mut self, cx: &mut Context<Self>) {
-        let Some(services) = self.services.clone() else {
+        let Some(services) = self.services() else {
             return;
         };
         // Drive the button from the manual pause only. `is_paused()` also covers

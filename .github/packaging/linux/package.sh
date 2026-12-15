@@ -41,10 +41,14 @@ fi
 
 mkdir -p "$out"
 # 只打包这五个文件，避免把 staging 目录本身（带 mktemp 的 0700 权限）
-# 写进归档；--owner/--group 保证归档内容可复现。
+# 写进归档。固定 mtime、排序和 gzip 头里的时间戳，使同样的二进制得到
+# 字节一致的归档（SOURCE_DATE_EPOCH 可由发布流程覆盖）。
+epoch="${SOURCE_DATE_EPOCH:-0}"
+find "$stage" -exec touch -h -d "@${epoch}" {} +
 tar -C "$stage" \
     --owner=0 --group=0 --numeric-owner \
-    -czf "${out}/${name}.tar.gz" \
-    rundrive rundrive.desktop INSTALL.txt README.md LICENSE
+    --mtime="@${epoch}" --sort=name \
+    -cf - rundrive rundrive.desktop INSTALL.txt README.md LICENSE \
+    | gzip -n -9 >"${out}/${name}.tar.gz"
 
 echo "packaged ${out}/${name}.tar.gz"

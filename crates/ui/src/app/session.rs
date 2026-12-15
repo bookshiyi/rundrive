@@ -6,10 +6,14 @@ impl RunDriveApp {
     // -----------------------------------------------------------------------
 
     pub(super) fn pump_events(&mut self, cx: &mut Context<Self>) {
-        let Some(mut events) = self.events.take() else {
+        let Some(mut events) = self
+            .backend
+            .as_mut()
+            .and_then(|backend| backend.events.take())
+        else {
             return;
         };
-        let services = self.services.clone();
+        let services = self.services();
         let Some(handle) = self.window_handle else {
             return;
         };
@@ -33,10 +37,10 @@ impl RunDriveApp {
                         status: services.queue_status(),
                     }));
                 }
-                let updated = cx.update_window(handle, |_, window, cx| {
+                let updated = cx.update_window(handle, |_, _window, cx| {
                     this.update(cx, |this, cx| {
                         for action in actions {
-                            this.apply_ui_action(action, window, cx);
+                            this.apply_ui_action(action, cx);
                         }
                     })
                     .is_ok()
@@ -50,7 +54,7 @@ impl RunDriveApp {
     }
 
     pub(super) fn restore(&mut self, cx: &mut Context<Self>) {
-        let Some(services) = self.services.clone() else {
+        let Some(services) = self.services() else {
             return;
         };
         self.state.apply(UiAction::RestoreStarted);
@@ -72,7 +76,7 @@ impl RunDriveApp {
     }
 
     pub(crate) fn sign_in(&mut self, cx: &mut Context<Self>) {
-        let Some(services) = self.services.clone() else {
+        let Some(services) = self.services() else {
             return;
         };
         self.state.apply(UiAction::SignInStarted);
@@ -93,7 +97,7 @@ impl RunDriveApp {
     }
 
     pub(crate) fn sign_out(&mut self, cx: &mut Context<Self>) {
-        let Some(services) = self.services.clone() else {
+        let Some(services) = self.services() else {
             return;
         };
         self.state.apply(UiAction::SignOutStarted);

@@ -10,7 +10,13 @@ use crate::models::{
     ChunkOutcome, DownloadRequest, SIMPLE_UPLOAD_LIMIT, UPLOAD_CHUNK_SIZE, UploadRequest,
     UploadResult, UploadSession,
 };
-use crate::ports::{Clock, DownloadSink, EventSink, GraphGateway, LocalFileStore, UploadSource};
+use crate::ports::{
+    Clock, DownloadSink, EventSink, GraphGateway, LocalFileStore, Timer, UploadSource,
+};
+
+/// A rate-limited upload chunk is retried in place, so a single Graph throttle
+/// does not throw away every byte already committed to the session.
+const MAX_CHUNK_BUSY_RETRIES: u8 = 3;
 
 /// Downloads one remote file into a local target.
 pub struct DownloadFile {
@@ -72,12 +78,7 @@ impl DownloadFile {
                 last_emitted_at: Instant::now(),
             };
             self.graph
-                .download(
-                    &request.drive_id,
-                    &request.item_id,
-                    &mut progress,
-                    &request.cancel,
-                )
+                .download(&request.item_id, &mut progress, &request.cancel)
                 .await
         };
 
@@ -184,6 +185,7 @@ pub struct UploadFile {
     graph: Arc<dyn GraphGateway>,
     local_files: Arc<dyn LocalFileStore>,
     events: Arc<dyn EventSink>,
+    timer: Arc<dyn Timer>,
 }
 
 impl UploadFile {
@@ -191,11 +193,13 @@ impl UploadFile {
         graph: Arc<dyn GraphGateway>,
         local_files: Arc<dyn LocalFileStore>,
         events: Arc<dyn EventSink>,
+        timer: Arc<dyn Timer>,
     ) -> Self {
         Self {
             graph,
             local_files,
             events,
+            timer,
         }
     }
 
@@ -278,12 +282,7 @@ impl UploadFile {
 
         match self
             .graph
-            .upload_small(
-                &request.drive_id,
-                &request.parent_id,
-                &request.name,
-                data.into(),
-            )
+            .upload_small(&request.parent_id, &request.name, data.into())
             .await
         {
             Ok(item) => {
@@ -310,7 +309,7 @@ impl UploadFile {
         let total = transfer.bytes_total();
         let mut session = match self
             .graph
-            .create_upload_session(&request.drive_id, &request.parent_id, &request.name, total)
+            .create_upload_session(&request.parent_id, &request.name)
             .await
         {
             Ok(session) => session,
@@ -381,8 +380,7 @@ impl UploadFile {
 
             let chunk_len = chunk.len() as u64;
             let outcome = self
-                .graph
-                .upload_chunk(&session, offset, total, chunk.into())
+                .upload_chunk_with_retry(&session, offset, total, chunk.into(), &request.cancel)
                 .await;
             let outcome = match outcome {
                 Ok(outcome) => outcome,
@@ -391,12 +389,7 @@ impl UploadFile {
                     self.cancel_session(&session).await;
                     match self
                         .graph
-                        .create_upload_session(
-                            &request.drive_id,
-                            &request.parent_id,
-                            &request.name,
-                            total,
-                        )
+                        .create_upload_session(&request.parent_id, &request.name)
                         .await
                     {
                         Ok(new_session) => session = new_session,
@@ -424,7 +417,14 @@ impl UploadFile {
                 }
                 Err(error) => {
                     self.cancel_session(&session).await;
-                    self.mark_failed(transfer, &error);
+                    if error.is_cancelled() {
+                        if transfer.state() == TransferState::Running {
+                            transfer.cancel()?;
+                            self.emit(transfer);
+                        }
+                    } else {
+                        self.mark_failed(transfer, &error);
+                    }
                     return Err(error);
                 }
             };
@@ -471,6 +471,64 @@ impl UploadFile {
                     }
                     self.emit(transfer);
                 }
+            }
+        }
+    }
+
+    /// Sends one chunk, retrying the same range while Graph reports `Busy`.
+    ///
+    /// The session is preserved, so a throttle after several committed chunks
+    /// cannot cause the whole file to be uploaded again. Once the bounded
+    /// retries are exhausted the error is surfaced to the queue, which pauses
+    /// all transfers and applies the normal rate-limit policy.
+    async fn upload_chunk_with_retry(
+        &self,
+        session: &UploadSession,
+        offset: u64,
+        total: u64,
+        data: bytes::Bytes,
+        cancel: &crate::models::CancelToken,
+    ) -> AppResult<ChunkOutcome> {
+        let mut retries = 0u8;
+        loop {
+            // A retry pause is a cancellation point: never send the chunk again
+            // after the user has cancelled the transfer.
+            if cancel.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
+            match self
+                .graph
+                .upload_chunk(session, offset, total, data.clone())
+                .await
+            {
+                Err(AppError::Busy { retry_after_secs }) if retries < MAX_CHUNK_BUSY_RETRIES => {
+                    let pause_secs = retry_after_secs
+                        .unwrap_or(crate::transfer_queue::DEFAULT_RATE_LIMIT_PAUSE_SECS);
+                    if pause_secs > crate::transfer_queue::MAX_RATE_LIMIT_PAUSE_SECS {
+                        // A pause beyond the queue's own cap: let the queue
+                        // apply its policy instead of retrying before the
+                        // server's window.
+                        return Err(AppError::Busy { retry_after_secs });
+                    }
+                    retries += 1;
+                    tracing::info!(
+                        retry = retries,
+                        pause_secs,
+                        "rate limited while uploading a chunk; retrying in place"
+                    );
+                    // Sleep in short steps so cancellation is observed within
+                    // a second instead of after a long Retry-After pause.
+                    let mut remaining = pause_secs;
+                    while remaining > 0 {
+                        if cancel.is_cancelled() {
+                            return Err(AppError::Cancelled);
+                        }
+                        let step = remaining.min(1);
+                        self.timer.sleep(Duration::from_secs(step)).await;
+                        remaining -= step;
+                    }
+                }
+                other => return other,
             }
         }
     }

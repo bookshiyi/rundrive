@@ -1,4 +1,4 @@
-use rundrive_domain::{Drive, DriveId, DriveItem, ItemId, PageToken};
+use rundrive_domain::{Drive, DriveItem, ItemId, PageToken};
 
 // ---------------------------------------------------------------------------
 // Remote browser
@@ -11,7 +11,6 @@ pub const ROOT_FOLDER_NAME: &str = "My files";
 pub struct BreadcrumbSegment {
     pub id: Option<ItemId>,
     pub name: String,
-    pub is_current: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -21,7 +20,6 @@ pub enum FolderStatus {
     Idle,
     Loading,
     Loaded,
-    Empty,
     Error(String),
 }
 
@@ -79,16 +77,8 @@ pub enum BrowserAction {
 /// It owns the navigation stack, the loaded page, selection, the client-side
 /// search filter, and the loading/error states. The view translates actions into
 /// `AppServices` calls; this type never performs IO.
-/// The folder request the browser is currently waiting for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct InFlightLoad {
-    drive_id: Option<DriveId>,
-    folder_id: Option<ItemId>,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BrowserState {
-    drive_id: Option<DriveId>,
     root_item_id: Option<ItemId>,
     stack: Vec<BreadcrumbSegment>,
     items: Vec<DriveItem>,
@@ -101,7 +91,6 @@ pub struct BrowserState {
     /// Monotonic id of the current folder view. Navigation and drive changes
     /// bump it; responses tagged with an older id are stale.
     load_generation: u64,
-    load_in_flight: Option<InFlightLoad>,
 }
 
 impl BrowserState {
@@ -110,26 +99,19 @@ impl BrowserState {
             stack: vec![BreadcrumbSegment {
                 id: None,
                 name: ROOT_FOLDER_NAME.to_string(),
-                is_current: true,
             }],
             ..Self::default()
         }
     }
 
-    /// Seeds the drive identity used to build folder requests.
+    /// Seeds the default drive's root item, used as the upload/folder parent.
     ///
-    /// A drive change invalidates any folder request still in flight.
+    /// A drive load invalidates any folder response still in flight.
     pub fn set_drive(&mut self, drive: &Drive) {
-        // Re-applying the same drive (the restore action and the DriveLoaded
-        // event both do) must not invalidate the load it just started.
-        let changed = self.drive_id.as_ref() != Some(drive.id());
-        self.drive_id = Some(drive.id().clone());
         self.root_item_id = Some(drive.root_item_id().clone());
-        if changed {
-            self.loading_more = false;
-            self.append_error = None;
-            self.invalidate_load();
-        }
+        self.loading_more = false;
+        self.append_error = None;
+        self.invalidate_load();
     }
 
     pub fn clear(&mut self) {
@@ -141,8 +123,9 @@ impl BrowserState {
         self.invalidate_load();
     }
 
-    pub fn drive_id(&self) -> Option<&DriveId> {
-        self.drive_id.as_ref()
+    /// True once the signed-in user's default drive has been loaded.
+    pub fn has_drive(&self) -> bool {
+        self.root_item_id.is_some()
     }
 
     /// Id that the next load response must carry.
@@ -154,16 +137,6 @@ impl BrowserState {
     /// [`BrowserAction::LoadStarted`].
     pub fn next_generation(&self) -> u64 {
         self.load_generation.saturating_add(1)
-    }
-
-    /// True while the given folder request is being awaited.
-    ///
-    /// The app uses this to collapse duplicate requests (for example the restore
-    /// path and the `DriveLoaded` event both asking for the root page).
-    pub fn is_load_in_flight_for(&self, drive_id: &DriveId, folder_id: Option<&ItemId>) -> bool {
-        self.load_in_flight.as_ref().is_some_and(|load| {
-            load.drive_id.as_ref() == Some(drive_id) && load.folder_id.as_ref() == folder_id
-        })
     }
 
     pub fn root_item_id(&self) -> Option<&ItemId> {
@@ -241,10 +214,6 @@ impl BrowserState {
         self.items.iter().find(|item| item.id() == selected)
     }
 
-    pub fn select(&mut self, id: Option<ItemId>) {
-        self.selected = id;
-    }
-
     pub fn search(&self) -> &str {
         &self.search
     }
@@ -270,7 +239,6 @@ impl BrowserState {
                 self.load_generation = generation;
                 self.status = FolderStatus::Loading;
                 self.append_error = None;
-                self.mark_load_in_flight();
             }
             BrowserAction::LoadSucceeded {
                 generation,
@@ -284,12 +252,7 @@ impl BrowserState {
                 self.next_page = next_page;
                 self.loading_more = false;
                 self.append_error = None;
-                self.load_in_flight = None;
-                self.status = if self.items.is_empty() {
-                    FolderStatus::Empty
-                } else {
-                    FolderStatus::Loaded
-                };
+                self.status = FolderStatus::Loaded;
                 self.reconcile_selection();
             }
             BrowserAction::LoadFailed {
@@ -301,7 +264,6 @@ impl BrowserState {
                 }
                 self.status = FolderStatus::Error(message);
                 self.loading_more = false;
-                self.load_in_flight = None;
             }
             BrowserAction::MoreStarted { generation } => {
                 if !self.is_current_load(generation) {
@@ -338,18 +300,12 @@ impl BrowserState {
             }
             BrowserAction::NavigateRoot => self.navigate_to(0),
             BrowserAction::NavigateInto { id, name } => {
-                self.stack.push(BreadcrumbSegment {
-                    id: Some(id),
-                    name,
-                    is_current: true,
-                });
-                self.mark_current();
+                self.stack.push(BreadcrumbSegment { id: Some(id), name });
                 self.begin_navigation();
             }
             BrowserAction::NavigateUp => {
                 if self.can_go_up() {
                     self.stack.pop();
-                    self.mark_current();
                     self.begin_navigation();
                 }
             }
@@ -366,15 +322,7 @@ impl BrowserState {
             return;
         }
         self.stack.truncate(index + 1);
-        self.mark_current();
         self.begin_navigation();
-    }
-
-    fn mark_current(&mut self) {
-        let last = self.stack.len().saturating_sub(1);
-        for (index, crumb) in self.stack.iter_mut().enumerate() {
-            crumb.is_current = index == last;
-        }
     }
 
     fn begin_navigation(&mut self) {
@@ -391,14 +339,6 @@ impl BrowserState {
     /// Invalidates in-flight responses and records the new generation.
     fn invalidate_load(&mut self) {
         self.load_generation = self.load_generation.saturating_add(1);
-        self.load_in_flight = None;
-    }
-
-    fn mark_load_in_flight(&mut self) {
-        self.load_in_flight = Some(InFlightLoad {
-            drive_id: self.drive_id.clone(),
-            folder_id: self.current_folder_id().cloned(),
-        });
     }
 
     fn is_current_load(&self, generation: u64) -> bool {

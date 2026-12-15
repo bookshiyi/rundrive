@@ -13,8 +13,7 @@ use gpui_kit::{
     AnyElement, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement, Styled,
     div,
 };
-use rundrive_application::TransferSnapshot;
-use rundrive_domain::TransferState;
+use rundrive_domain::{Transfer, TransferState};
 
 use crate::app::RunDriveApp;
 use crate::components::format::direction_label;
@@ -103,27 +102,23 @@ pub fn render(app: &mut RunDriveApp, cx: &mut Context<RunDriveApp>) -> AnyElemen
         .into_any_element()
 }
 
-fn transfer_row(
-    index: usize,
-    transfer: &TransferSnapshot,
-    cx: &mut Context<RunDriveApp>,
-) -> AnyElement {
+fn transfer_row(index: usize, transfer: &Transfer, cx: &mut Context<RunDriveApp>) -> AnyElement {
     let muted = cx.theme().muted_foreground;
     let border = cx.theme().border;
     let danger = cx.theme().danger;
     let success = cx.theme().success;
-    let id = transfer.id.clone();
+    let id = transfer.id().clone();
 
-    let state_label = transfer.state.to_string();
-    let state_color = match transfer.state {
+    let state_label = transfer.state().to_string();
+    let state_color = match transfer.state() {
         TransferState::Done => success,
         TransferState::Failed | TransferState::Cancelled => danger,
         _ => muted,
     };
 
-    let can_cancel = !transfer.state.is_terminal() && transfer.state != TransferState::Failed;
+    let can_cancel = !transfer.state().is_terminal() && transfer.state() != TransferState::Failed;
     let can_retry = matches!(
-        transfer.state,
+        transfer.state(),
         TransferState::Failed | TransferState::Cancelled
     );
 
@@ -165,21 +160,21 @@ fn transfer_row(
                 .gap_2()
                 .items_center()
                 .child(
-                    Icon::new(match transfer.direction {
+                    Icon::new(match transfer.direction() {
                         rundrive_domain::TransferDirection::Upload => IconName::ArrowUp,
                         rundrive_domain::TransferDirection::Download => IconName::ArrowDown,
                     })
                     .small(),
                 )
-                .child(Label::new(transfer.name.as_str().to_string()))
+                .child(Label::new(transfer.name().as_str().to_string()))
                 .child(div().flex_1())
                 .child(Label::new(state_label).text_xs().text_color(state_color)),
         )
         .child(
             Progress::new(ElementId::Name(
-                format!("transfer-progress-{}", transfer.id.as_str()).into(),
+                format!("transfer-progress-{}", transfer.id().as_str()).into(),
             ))
-            .value(transfer.progress_percent as f32 / 100.0)
+            .value(transfer.progress_percent() as f32 / 100.0)
             .small(),
         )
         .child(
@@ -189,11 +184,8 @@ fn transfer_row(
                 .child(
                     Label::new(format!(
                         "{} · {}%",
-                        direction_label(matches!(
-                            transfer.direction,
-                            rundrive_domain::TransferDirection::Upload
-                        )),
-                        transfer.progress_percent
+                        direction_label(transfer.direction()),
+                        transfer.progress_percent()
                     ))
                     .text_xs()
                     .text_color(muted),
@@ -202,7 +194,7 @@ fn transfer_row(
                 .child(actions),
         );
 
-    if let Some(error) = transfer.error.as_deref() {
+    if let Some(error) = transfer.error() {
         row = row.child(Label::new(error.to_string()).text_xs().text_color(danger));
     }
 

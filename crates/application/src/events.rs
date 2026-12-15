@@ -1,18 +1,11 @@
-use rundrive_domain::{Account, Drive, Transfer};
+use rundrive_domain::Transfer;
 
-/// Events emitted by use cases for the UI and the transfer queue.
+/// Asynchronous events emitted while transfers run.
+///
+/// Session and drive transitions are returned directly by their use cases; only
+/// work that continues after a call returns needs an event channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppEvent {
-    SignedIn {
-        account: Account,
-    },
-    SessionRestored {
-        account: Account,
-    },
-    SignedOut,
-    DriveLoaded {
-        drive: Drive,
-    },
     TransferUpdated {
         transfer: Transfer,
     },

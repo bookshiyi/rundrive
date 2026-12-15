@@ -9,7 +9,7 @@ impl RunDriveApp {
     /// traffic does not compete with session restore; automatic failures stay
     /// silent and retry on the next launch.
     pub(crate) fn start_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
-        let Some(services) = self.services.clone() else {
+        let Some(services) = self.services() else {
             if manual {
                 self.state.apply(UiAction::Update(UpdateAction::CheckFailed(
                     "Updates are only available in packaged builds.".to_string(),
@@ -31,7 +31,7 @@ impl RunDriveApp {
             return;
         }
         // Never let a development build replace itself unless explicitly asked.
-        if cfg!(debug_assertions) && !env_flag("RUNDRIVE_UPDATE_DEV") {
+        if !self.environment.updates_enabled {
             if manual {
                 self.state.apply(UiAction::Update(UpdateAction::CheckFailed(
                     "Update checks are disabled in development builds.".to_string(),
@@ -62,7 +62,7 @@ impl RunDriveApp {
     /// Downloads and installs the known release, streaming progress into the UI.
     /// A successful install restarts the app after a short delay.
     pub(crate) fn install_update(&mut self, cx: &mut Context<Self>) {
-        let Some(services) = self.services.clone() else {
+        let Some(services) = self.services() else {
             return;
         };
         if !services.has_updater() {
@@ -82,7 +82,7 @@ impl RunDriveApp {
             cx.notify();
             return;
         }
-        let (Some(spawner), Some(handle)) = (self.spawner.clone(), self.window_handle) else {
+        let (Some(spawner), Some(handle)) = (self.spawner(), self.window_handle) else {
             return;
         };
 
@@ -111,7 +111,7 @@ impl RunDriveApp {
     }
 
     pub(super) fn schedule_restart(&self, cx: &mut Context<Self>) {
-        let Some(services) = self.services.clone() else {
+        let Some(services) = self.services() else {
             return;
         };
         cx.spawn(async move |this, cx| {

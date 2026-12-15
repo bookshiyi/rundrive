@@ -40,8 +40,17 @@ pub enum TransferState {
 }
 
 impl TransferState {
+    /// Finished rows drop out of the active count and can be cleared.
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Done | Self::Cancelled)
+    }
+
+    /// Work that holds a queue slot or is waiting for one.
+    ///
+    /// `Failed` is retryable but not active: a failed row stays visible without
+    /// counting as running work.
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Queued | Self::Running)
     }
 }
 
@@ -266,17 +275,6 @@ impl Transfer {
         }
     }
 
-    pub fn retry(&mut self) -> Result<(), DomainError> {
-        match self.state {
-            TransferState::Failed => {
-                self.state = TransferState::Queued;
-                self.error = None;
-                Ok(())
-            }
-            from => Err(self.invalid_transition("retry", from)),
-        }
-    }
-
     fn invalid_transition(&self, action: &'static str, from: TransferState) -> DomainError {
         DomainError::InvalidTransition { action, from }
     }
@@ -297,14 +295,14 @@ mod tests {
     }
 
     #[test]
-    fn failed_transfer_can_retry_and_keeps_progress() {
+    fn failed_transfer_keeps_progress_and_cannot_restart_itself() {
         let mut transfer = transfer(10);
         transfer.start().unwrap();
         transfer.advance(4).unwrap();
         transfer.fail("boom").unwrap();
-        transfer.retry().unwrap();
         assert_eq!(transfer.bytes_done(), 4);
-        assert_eq!(transfer.state(), TransferState::Queued);
+        assert_eq!(transfer.state(), TransferState::Failed);
+        assert!(transfer.start().is_err());
     }
 
     #[test]

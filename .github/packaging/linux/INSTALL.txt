@@ -42,7 +42,7 @@ docs/microsoft-app-registration.md for the app registration steps.
 Where files go
 --------------
   * Configuration: ~/.config/rundrive/
-  * Logs:          ~/.local/state/rundrive/ (or the XDG state dir)
+  * Logs:          ~/.local/state/rundrive/logs/ (or the XDG state dir)
   * Refresh token: Secret Service only, never on disk in plain text
 
 Security

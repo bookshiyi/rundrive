@@ -1,5 +1,5 @@
-use rundrive_application::{TransferQueueStatus, TransferSnapshot};
-use rundrive_domain::{Transfer, TransferState};
+use rundrive_application::TransferQueueStatus;
+use rundrive_domain::Transfer;
 
 use crate::components::format::format_local_time;
 
@@ -11,7 +11,7 @@ use crate::components::format::format_local_time;
 pub enum QueueAction {
     /// Authoritative refresh after reading `AppServices::transfers()`.
     Refreshed {
-        transfers: Vec<TransferSnapshot>,
+        transfers: Vec<Transfer>,
         status: TransferQueueStatus,
     },
     /// A single `AppEvent::TransferUpdated`; upserts by transfer id.
@@ -25,7 +25,7 @@ pub enum QueueAction {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QueueState {
-    transfers: Vec<TransferSnapshot>,
+    transfers: Vec<Transfer>,
     status: TransferQueueStatus,
     last_error: Option<String>,
 }
@@ -35,7 +35,7 @@ impl QueueState {
         Self::default()
     }
 
-    pub fn transfers(&self) -> &[TransferSnapshot] {
+    pub fn transfers(&self) -> &[Transfer] {
         &self.transfers
     }
 
@@ -78,28 +78,22 @@ impl QueueState {
     pub fn active_count(&self) -> usize {
         self.transfers
             .iter()
-            .filter(|transfer| !transfer.state.is_terminal())
+            .filter(|transfer| transfer.state().is_active())
             .count()
     }
 
-    /// True when an update restart would interrupt work (queued, running, or
-    /// paused transfers). Failed transfers do not block an update.
+    /// True when an update restart would interrupt work. Failed transfers stay
+    /// retryable but do not block an update.
     pub fn has_active_transfers(&self) -> bool {
-        self.transfers.iter().any(|transfer| {
-            !matches!(
-                transfer.state,
-                TransferState::Done | TransferState::Cancelled | TransferState::Failed
-            )
-        })
+        self.transfers
+            .iter()
+            .any(|transfer| transfer.state().is_active())
     }
 
     pub fn has_finished(&self) -> bool {
-        self.transfers.iter().any(|transfer| {
-            matches!(
-                transfer.state,
-                TransferState::Done | TransferState::Cancelled
-            )
-        })
+        self.transfers
+            .iter()
+            .any(|transfer| transfer.state().is_terminal())
     }
 
     pub fn last_error(&self) -> Option<&str> {
@@ -145,19 +139,18 @@ impl QueueState {
                 self.last_error = None;
             }
             QueueAction::Updated(transfer) => {
-                let snapshot = TransferSnapshot::from(&transfer);
                 match self
                     .transfers
                     .iter_mut()
-                    .find(|existing| existing.id == snapshot.id)
+                    .find(|existing| existing.id() == transfer.id())
                 {
-                    Some(existing) => *existing = snapshot,
-                    None => self.transfers.push(snapshot),
+                    Some(existing) => *existing = transfer,
+                    None => self.transfers.push(transfer),
                 }
             }
             QueueAction::FinishedCleared => {
                 self.transfers
-                    .retain(|transfer| !transfer.state.is_terminal());
+                    .retain(|transfer| !transfer.state().is_terminal());
             }
             QueueAction::PauseChanged(paused) => {
                 // Only the manual half changes: an active rate limit still keeps

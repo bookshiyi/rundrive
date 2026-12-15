@@ -3,7 +3,6 @@ use std::fmt;
 use crate::error::DomainError;
 
 const ACCOUNT_ID_MAX: usize = 128;
-const DRIVE_ID_MAX: usize = 512;
 const ITEM_ID_MAX: usize = 1024;
 const PAGE_TOKEN_MAX: usize = 8192;
 const REFRESH_TOKEN_MAX: usize = 16 * 1024;
@@ -63,7 +62,6 @@ macro_rules! string_id {
 }
 
 string_id!(AccountId, "account id", ACCOUNT_ID_MAX);
-string_id!(DriveId, "drive id", DRIVE_ID_MAX);
 string_id!(ItemId, "item id", ITEM_ID_MAX);
 
 /// Opaque `@odata.nextLink` page cursor.

@@ -3,20 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, Utc};
-use rundrive_domain::{
-    DriveId, DriveItem, ItemId, ItemName, LocalPath, PageToken, RefreshToken, Transfer,
-    TransferDirection, TransferId, TransferState,
-};
-
-/// Tokens obtained by an authentication flow.
-///
-/// The access token never reaches the application or UI; infrastructure keeps
-/// it in memory and this struct only carries the refresh token that must be
-/// persisted in Secret Service.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AuthSession {
-    pub refresh_token: RefreshToken,
-}
+use rundrive_domain::{DriveItem, ItemId, ItemName, LocalPath, PageToken, Transfer, TransferId};
 
 /// A newer release advertised by the update manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +48,6 @@ pub enum InstallOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListChildrenRequest {
-    pub drive_id: DriveId,
     pub folder_id: Option<ItemId>,
     pub page: Option<PageToken>,
 }
@@ -86,7 +72,6 @@ impl CancelToken {
 
 #[derive(Debug, Clone)]
 pub struct DownloadRequest {
-    pub drive_id: DriveId,
     pub item_id: ItemId,
     pub name: ItemName,
     pub size: u64,
@@ -97,7 +82,6 @@ pub struct DownloadRequest {
 
 #[derive(Debug, Clone)]
 pub struct UploadRequest {
-    pub drive_id: DriveId,
     pub parent_id: ItemId,
     pub name: ItemName,
     pub source: LocalPath,
@@ -143,36 +127,6 @@ pub enum ChunkOutcome {
 pub struct UploadResult {
     pub item: DriveItem,
     pub transfer: Transfer,
-}
-
-/// UI-facing snapshot of one transfer managed by the queue.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TransferSnapshot {
-    pub id: TransferId,
-    pub direction: TransferDirection,
-    pub item_id: Option<ItemId>,
-    pub name: ItemName,
-    pub state: TransferState,
-    pub bytes_done: u64,
-    pub bytes_total: u64,
-    pub error: Option<String>,
-    pub progress_percent: u8,
-}
-
-impl From<&Transfer> for TransferSnapshot {
-    fn from(transfer: &Transfer) -> Self {
-        Self {
-            id: transfer.id().clone(),
-            direction: transfer.direction(),
-            item_id: transfer.item_id().cloned(),
-            name: transfer.name().clone(),
-            state: transfer.state(),
-            bytes_done: transfer.bytes_done(),
-            bytes_total: transfer.bytes_total(),
-            error: transfer.error().map(str::to_string),
-            progress_percent: transfer.progress_percent(),
-        }
-    }
 }
 
 /// Read-only queue status for the UI status bar.

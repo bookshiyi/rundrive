@@ -86,6 +86,7 @@ impl UiState {
         Self::default()
     }
 
+    #[cfg(test)]
     pub fn signed_out() -> Self {
         Self {
             status: SessionStatus::SignedOut,
@@ -175,7 +176,7 @@ impl UiState {
             SessionStatus::SignedIn(account) => {
                 format!("Signed in as {}.", account.display_name())
             }
-            SessionStatus::Error(message) => format!("Something went wrong: {message}"),
+            SessionStatus::Error(_) => "Sign-in could not be completed.".to_string(),
         }
     }
 
@@ -227,6 +228,11 @@ impl UiState {
                 // Settings are app-wide (theme) and survive sign-out.
             }
             UiAction::DriveLoaded(drive) => {
+                // A drive load can finish after sign-out (for example a retry
+                // still in flight). Never repopulate a signed-out session.
+                if !self.is_signed_in() {
+                    return;
+                }
                 self.browser.set_drive(&drive);
                 self.drive = Some(drive);
                 self.message = None;
@@ -264,6 +270,7 @@ impl UiState {
         }
     }
 
+    #[cfg(test)]
     pub fn apply_event(&mut self, event: &AppEvent) {
         if let Some(action) = action_for_event(event) {
             self.apply(action);
@@ -271,18 +278,13 @@ impl UiState {
     }
 }
 
-/// Maps an application event to a UI action.
+/// Maps an asynchronous application event to a UI action.
 ///
-/// `TransferQueueChanged` has no payload: the view re-reads the authoritative
-/// queue snapshot through `AppServices::transfers()`.
+/// Session and drive transitions arrive as return values from `AppServices`, so
+/// only transfer progress flows through this channel. `TransferQueueChanged`
+/// carries no payload: the view re-reads the authoritative snapshot.
 pub fn action_for_event(event: &AppEvent) -> Option<UiAction> {
     match event {
-        AppEvent::SignedIn { account } => Some(UiAction::SignInFinished(account.clone())),
-        AppEvent::SessionRestored { account } => {
-            Some(UiAction::RestoreFinished(Some(account.clone())))
-        }
-        AppEvent::SignedOut => Some(UiAction::SignedOut),
-        AppEvent::DriveLoaded { drive } => Some(UiAction::DriveLoaded(drive.clone())),
         AppEvent::TransferUpdated { transfer } => Some(UiAction::TransferUpdated(transfer.clone())),
         AppEvent::TransferQueueChanged => None,
     }
@@ -292,26 +294,20 @@ pub fn action_for_event(event: &AppEvent) -> Option<UiAction> {
 mod tests {
     use super::*;
     use rundrive_application::UpdateInfo;
-    use rundrive_domain::{
-        AccountId, AccountType, DriveId, DriveQuota, ItemId, ItemName, TransferDirection,
-        TransferId,
-    };
+    use rundrive_domain::{AccountId, DriveQuota, ItemId, ItemName, TransferDirection, TransferId};
 
     fn account() -> Account {
         Account::new(
             AccountId::new("account-1").unwrap(),
             "Ada Lovelace".to_string(),
-            AccountType::Personal,
-            "consumers".to_string(),
         )
         .unwrap()
     }
 
     fn drive() -> Drive {
         Drive::new(
-            DriveId::new("drive-1").unwrap(),
             ItemId::new("root-1").unwrap(),
-            Some(DriveQuota::new(100, 10, 90)),
+            Some(DriveQuota::new(100, 90)),
         )
     }
 
@@ -360,9 +356,9 @@ mod tests {
         let mut state = UiState::signed_out();
         state.apply(UiAction::SignInStarted);
         state.apply(UiAction::Failed("browser was closed".to_string()));
-        assert!(matches!(state.status(), SessionStatus::Error(_)));
+        assert_eq!(state.status().error(), Some("browser was closed"));
         assert!(state.can_sign_in());
-        assert!(state.status_text().contains("browser was closed"));
+        assert!(state.status_text().contains("could not be completed"));
     }
 
     #[test]
@@ -403,27 +399,32 @@ mod tests {
             transfer: transfer.clone(),
         });
         assert_eq!(state.queue().transfers().len(), 1);
-        assert_eq!(state.queue().transfers()[0].id, transfer.id().clone());
+        assert_eq!(state.queue().transfers()[0].id(), transfer.id());
     }
 
     #[test]
-    fn queue_changed_events_do_not_disturb_session_state() {
-        let mut state = UiState::new();
-        state.apply_event(&AppEvent::SessionRestored { account: account() });
+    fn queue_changed_events_do_not_disturb_session_or_drive_state() {
+        let mut state = UiState::signed_in(account(), drive());
         state.apply_event(&AppEvent::TransferQueueChanged);
         assert!(state.is_signed_in());
+        assert_eq!(state.drive().unwrap(), &drive());
+    }
+
+    #[test]
+    fn signing_out_clears_session_and_drive_state() {
+        let mut state = UiState::signed_in(account(), drive());
+        state.apply(UiAction::SignedOut);
+        assert!(!state.is_signed_in());
         assert!(state.drive().is_none());
     }
 
     #[test]
-    fn application_events_reduce_through_the_same_state_machine() {
-        let mut state = UiState::new();
-        state.apply_event(&AppEvent::SessionRestored { account: account() });
-        assert!(state.is_signed_in());
-        state.apply_event(&AppEvent::DriveLoaded { drive: drive() });
-        assert!(state.drive().is_some());
-        state.apply_event(&AppEvent::SignedOut);
-        assert!(!state.is_signed_in());
+    fn a_drive_loaded_after_sign_out_is_ignored() {
+        let mut state = UiState::signed_in(account(), drive());
+        state.apply(UiAction::SignedOut);
+        state.apply(UiAction::DriveLoaded(drive()));
+        assert!(state.drive().is_none());
+        assert!(!state.browser().has_drive());
     }
 
     fn update_info() -> UpdateInfo {
@@ -445,7 +446,6 @@ mod tests {
 
         state.apply(UiAction::Update(UpdateAction::Available(update_info())));
         assert_eq!(state.update().status(), &UpdateStatus::Available);
-        assert!(state.update().has_known_update());
         assert!(state.update().can_install());
 
         state.apply(UiAction::Update(UpdateAction::InstallStarted));
@@ -509,7 +509,7 @@ mod tests {
         state.apply(UiAction::Update(UpdateAction::UpToDate));
         assert_eq!(state.update().status(), &UpdateStatus::UpToDate);
         assert!(state.update().info().is_none());
-        assert!(!state.update().has_known_update());
+        assert!(!state.update().can_install());
     }
 
     #[test]
@@ -524,7 +524,6 @@ mod tests {
             state.update().status(),
             &UpdateStatus::InstallFailed("not writable".to_string())
         );
-        assert!(state.update().has_known_update());
         assert!(state.update().can_install());
     }
 
@@ -545,6 +544,7 @@ mod tests {
         running.start().unwrap();
         queue.apply(QueueAction::Updated(running));
         assert!(queue.has_active_transfers());
+        assert_eq!(queue.active_count(), 1);
 
         queue.clear();
         let mut failed = transfer("t2");
@@ -552,6 +552,11 @@ mod tests {
         failed.fail("offline").unwrap();
         queue.apply(QueueAction::Updated(failed));
         assert!(!queue.has_active_transfers());
+        assert_eq!(
+            queue.active_count(),
+            0,
+            "a failed row is retryable but not active; the badge must not count it"
+        );
 
         queue.clear();
         let mut done = transfer("t3");
@@ -559,5 +564,6 @@ mod tests {
         done.complete().unwrap();
         queue.apply(QueueAction::Updated(done));
         assert!(!queue.has_active_transfers());
+        assert_eq!(queue.active_count(), 0);
     }
 }

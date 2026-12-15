@@ -27,21 +27,11 @@ impl EventSink for ChannelEventSink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rundrive_domain::{Account, AccountId, AccountType};
 
     #[test]
     fn events_are_forwarded_to_the_receiver() {
         let (sink, mut receiver) = event_channel();
-        let account = Account::new(
-            AccountId::new("a1").unwrap(),
-            "Ada".to_string(),
-            AccountType::Personal,
-            "consumers".to_string(),
-        )
-        .unwrap();
-        sink.emit(AppEvent::SignedIn {
-            account: account.clone(),
-        });
-        assert_eq!(receiver.try_recv().unwrap(), AppEvent::SignedIn { account });
+        sink.emit(AppEvent::TransferQueueChanged);
+        assert_eq!(receiver.try_recv().unwrap(), AppEvent::TransferQueueChanged);
     }
 }

@@ -9,6 +9,9 @@
 //!   timeout). A stalled server still fails promptly, while a server that
 //!   keeps sending bytes is never cut off by an arbitrary total limit.
 //!
+//! HTTPS is enforced so a redirect cannot downgrade a token-bearing or
+//! pre-authenticated request to cleartext.
+//!
 //! Metadata requests are bounded by `read_timeout` per read as well; they
 //! cannot hang silently forever because every stalled read fails.
 
@@ -24,11 +27,12 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
 fn client_builder(user_agent: impl Into<String>) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(user_agent.into())
+        .https_only(true)
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
 }
 
-/// Convenience wrapper around [`client_builder`].
+/// Builds the shared reqwest client used for Graph, OAuth, and downloads.
 pub fn build_client(user_agent: impl Into<String>) -> Result<reqwest::Client, reqwest::Error> {
     client_builder(user_agent).build()
 }
@@ -46,5 +50,16 @@ mod tests {
         drop(client);
         assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(30));
         assert_eq!(READ_TIMEOUT, Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn plain_http_is_rejected_before_a_connection_is_attempted() {
+        let client = build_client("RunDrive/test").expect("client builds");
+        let error = client
+            .get("http://127.0.0.1:9/")
+            .send()
+            .await
+            .expect_err("https_only must reject plain HTTP");
+        assert!(error.is_builder(), "{error}");
     }
 }

@@ -78,14 +78,6 @@ impl TokenManager {
             .and_then(|tokens| tokens.refresh_token.clone())
     }
 
-    pub async fn expires_at(&self) -> Option<DateTime<Utc>> {
-        self.inner
-            .read()
-            .await
-            .as_ref()
-            .map(|tokens| tokens.expires_at)
-    }
-
     pub async fn clear(&self) {
         *self.inner.write().await = None;
     }

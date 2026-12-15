@@ -18,10 +18,10 @@ impl RunDriveApp {
     }
 
     pub(crate) fn save_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(services) = self.services.clone() else {
+        let Some(services) = self.services() else {
             return;
         };
-        let Some(spawner) = self.spawner.clone() else {
+        let Some(spawner) = self.spawner() else {
             return;
         };
         self.state

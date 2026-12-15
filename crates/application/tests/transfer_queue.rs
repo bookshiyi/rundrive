@@ -7,7 +7,7 @@ use rundrive_application::{
     AppEvent, CancelToken, DownloadRequest, TransferQueue, TransferQueueStatus, UploadRequest,
 };
 use rundrive_domain::{
-    AppError, DriveId, ItemId, ItemName, LocalPath, TransferDirection, TransferId, TransferState,
+    AppError, ItemId, ItemName, LocalPath, Transfer, TransferDirection, TransferId, TransferState,
 };
 use support::*;
 use tokio::time::timeout;
@@ -25,7 +25,6 @@ fn queue(
 
 fn download_request(id: &str, item: &str, size: u64) -> DownloadRequest {
     DownloadRequest {
-        drive_id: DriveId::new("drive-1").unwrap(),
         item_id: ItemId::new(item).unwrap(),
         name: ItemName::new(format!("{id}.bin")).unwrap(),
         size,
@@ -37,7 +36,6 @@ fn download_request(id: &str, item: &str, size: u64) -> DownloadRequest {
 
 fn upload_request(id: &str, source: &str) -> UploadRequest {
     UploadRequest {
-        drive_id: DriveId::new("drive-1").unwrap(),
         parent_id: ItemId::new("folder-1").unwrap(),
         name: ItemName::new(format!("{id}.bin")).unwrap(),
         source: LocalPath::new(source.into()).unwrap(),
@@ -77,14 +75,11 @@ where
     .expect("queue status did not reach the expected value")
 }
 
-async fn wait_for_all_terminal(
-    queue: &TransferQueue,
-    expected: usize,
-) -> Vec<rundrive_application::TransferSnapshot> {
+async fn wait_for_all_terminal(queue: &TransferQueue, expected: usize) -> Vec<Transfer> {
     timeout(Duration::from_secs(3), async {
         loop {
             let transfers = queue.transfers();
-            if transfers.len() == expected && transfers.iter().all(|t| t.state.is_terminal()) {
+            if transfers.len() == expected && transfers.iter().all(|t| t.state().is_terminal()) {
                 return transfers;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -149,9 +144,9 @@ async fn queue_emits_queued_running_progress_and_done_in_order() {
 
     let snapshots = queue.transfers();
     assert_eq!(snapshots.len(), 1);
-    assert_eq!(snapshots[0].state, TransferState::Done);
-    assert_eq!(snapshots[0].bytes_done, 4);
-    assert_eq!(snapshots[0].progress_percent, 100);
+    assert_eq!(snapshots[0].state(), TransferState::Done);
+    assert_eq!(snapshots[0].bytes_done(), 4);
+    assert_eq!(snapshots[0].progress_percent(), 100);
     assert!(local.sink.snapshot().finished);
 }
 
@@ -180,7 +175,7 @@ async fn concurrency_is_capped_at_three() {
     assert_eq!(graph.download_calls(), 3);
     assert_eq!(queue.status().running, 3);
     assert_eq!(
-        queue.transfers()[3].state,
+        queue.transfers()[3].state(),
         TransferState::Queued,
         "the fourth job must wait for a slot"
     );
@@ -188,7 +183,7 @@ async fn concurrency_is_capped_at_three() {
     graph.release_downloads(4);
     let transfers = wait_for_all_terminal(&queue, 4).await;
     assert_eq!(graph.max_active_downloads(), 3);
-    assert!(transfers.iter().all(|t| t.state == TransferState::Done));
+    assert!(transfers.iter().all(|t| t.state() == TransferState::Done));
 }
 
 #[tokio::test]
@@ -205,9 +200,9 @@ async fn cancel_before_start_never_touches_the_network_or_disk() {
 
     queue.set_paused(true);
     let id = queue.enqueue_download(download_request("d1", "item-1", 1));
-    assert_eq!(queue.transfers()[0].state, TransferState::Queued);
+    assert_eq!(queue.transfers()[0].state(), TransferState::Queued);
     assert!(queue.cancel_transfer(&id));
-    assert_eq!(queue.transfers()[0].state, TransferState::Cancelled);
+    assert_eq!(queue.transfers()[0].state(), TransferState::Cancelled);
 
     queue.set_paused(false);
     graph.release_downloads(1);
@@ -252,7 +247,7 @@ async fn cancel_during_run_is_cooperative_and_aborts_the_partial_file() {
     assert!(sink.aborted);
     assert!(!sink.finished);
     assert_eq!(sink.bytes, b"aa");
-    assert_eq!(queue.transfers()[0].state, TransferState::Cancelled);
+    assert_eq!(queue.transfers()[0].state(), TransferState::Cancelled);
 }
 
 #[tokio::test]
@@ -276,18 +271,17 @@ async fn retry_requeues_a_failed_transfer_and_preserves_its_identity() {
     )
     .await
     .unwrap();
-    assert_eq!(queue.transfers()[0].state, TransferState::Failed);
+    assert_eq!(queue.transfers()[0].state(), TransferState::Failed);
     assert!(
         queue.transfers()[0]
-            .error
-            .as_deref()
+            .error()
             .unwrap()
             .contains("connection reset")
     );
     assert_eq!(graph.download_calls(), 1);
 
     assert!(queue.retry_transfer(&id));
-    assert_eq!(queue.transfers()[0].state, TransferState::Queued);
+    assert_eq!(queue.transfers()[0].state(), TransferState::Queued);
     graph.release_downloads(1);
     let _ = timeout(
         Duration::from_secs(2),
@@ -297,7 +291,7 @@ async fn retry_requeues_a_failed_transfer_and_preserves_its_identity() {
     .unwrap();
 
     assert_eq!(graph.download_calls(), 2);
-    assert!(queue.transfers()[0].state == TransferState::Done);
+    assert!(queue.transfers()[0].state() == TransferState::Done);
     assert!(!queue.retry_transfer(&id), "done transfers cannot retry");
 }
 
@@ -339,8 +333,8 @@ async fn clear_finished_removes_only_done_and_cancelled_jobs() {
     assert_eq!(queue.clear_finished(), 2);
     let remaining = queue.transfers();
     assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining[0].id, failed_id);
-    assert_eq!(remaining[0].state, TransferState::Failed);
+    assert_eq!(remaining[0].id(), &failed_id);
+    assert_eq!(remaining[0].state(), TransferState::Failed);
     assert_eq!(queue.clear_finished(), 0);
 }
 
@@ -369,11 +363,11 @@ async fn busy_error_pauses_the_whole_queue_until_retry_after_and_auto_retries() 
     let status = wait_for_status(&queue, |status| status.rate_limited_until.is_some()).await;
     assert!(status.is_paused());
     assert_eq!(graph.downloads_for(&ItemId::new("item-busy").unwrap()), 1);
-    assert_eq!(queue.transfers()[0].state, TransferState::Queued);
+    assert_eq!(queue.transfers()[0].state(), TransferState::Queued);
 
     let second = queue.enqueue_download(download_request("queued", "item-queued", 1));
     assert_eq!(graph.downloads_for(&ItemId::new("item-queued").unwrap()), 0);
-    assert_eq!(queue.transfers()[1].state, TransferState::Queued);
+    assert_eq!(queue.transfers()[1].state(), TransferState::Queued);
 
     timer.wait_until_sleeping(1).await;
     clock.advance_seconds(6);
@@ -381,7 +375,7 @@ async fn busy_error_pauses_the_whole_queue_until_retry_after_and_auto_retries() 
     graph.release_downloads(2);
 
     let transfers = wait_for_all_terminal(&queue, 2).await;
-    assert!(transfers.iter().all(|t| t.state == TransferState::Done));
+    assert!(transfers.iter().all(|t| t.state() == TransferState::Done));
     assert_eq!(graph.downloads_for(&ItemId::new("item-busy").unwrap()), 2);
     assert_eq!(graph.downloads_for(&ItemId::new("item-queued").unwrap()), 1);
     assert!(!queue.status().is_paused());
@@ -431,7 +425,7 @@ async fn manual_pause_blocks_new_starts_until_resumed() {
     let id = queue.enqueue_download(download_request("d1", "item-1", 1));
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(graph.download_calls(), 0);
-    assert_eq!(queue.transfers()[0].state, TransferState::Queued);
+    assert_eq!(queue.transfers()[0].state(), TransferState::Queued);
 
     queue.set_paused(false);
     graph.release_downloads(1);
@@ -465,9 +459,9 @@ async fn uploads_run_through_the_same_queue_and_simple_upload_path() {
     .unwrap();
 
     let snapshot = &queue.transfers()[0];
-    assert_eq!(snapshot.direction, TransferDirection::Upload);
-    assert_eq!(snapshot.state, TransferState::Done);
-    assert_eq!(snapshot.bytes_done, 5);
+    assert_eq!(snapshot.direction(), TransferDirection::Upload);
+    assert_eq!(snapshot.state(), TransferState::Done);
+    assert_eq!(snapshot.bytes_done(), 5);
     assert_eq!(graph.upload_small_calls.lock().unwrap().len(), 1);
 }
 
@@ -490,13 +484,7 @@ async fn a_job_that_fails_before_emitting_events_is_still_marked_failed_and_free
     )
     .await
     .unwrap();
-    assert!(
-        queue.transfers()[0]
-            .error
-            .as_deref()
-            .unwrap()
-            .contains("not found")
-    );
+    assert!(queue.transfers()[0].error().unwrap().contains("not found"));
 
     let id = queue.enqueue_download(download_request("after", "item-1", 1));
     graph.release_downloads(1);
@@ -525,7 +513,7 @@ async fn cancelled_transfers_can_be_retried_with_a_fresh_cancel_token() {
     let id = queue.enqueue_download(download_request("d1", "item-1", 1));
     assert!(queue.cancel_transfer(&id));
     assert!(queue.retry_transfer(&id));
-    assert_eq!(queue.transfers()[0].state, TransferState::Queued);
+    assert_eq!(queue.transfers()[0].state(), TransferState::Queued);
 
     queue.set_paused(false);
     graph.release_downloads(1);
@@ -561,81 +549,11 @@ async fn app_services_exposes_the_queue_api_without_transport_types() {
 
     let transfers = services.transfers();
     assert_eq!(transfers.len(), 1);
-    assert_eq!(transfers[0].state, TransferState::Done);
+    assert_eq!(transfers[0].state(), TransferState::Done);
     assert!(!services.queue_status().is_paused());
     assert_eq!(services.queue_status().max_concurrent, 3);
     assert_eq!(services.clear_finished(), 1);
     assert!(services.transfers().is_empty());
-}
-
-#[tokio::test]
-async fn cancel_all_cancels_queued_jobs_without_starting_them() {
-    let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("a", 1))
-            .with_download_chunks(vec![b"x"]),
-    );
-    let local = Arc::new(FakeLocalFiles::default());
-    let events = Arc::new(FakeEvents::default());
-    let clock = Arc::new(ManualClock::default());
-    let timer = Arc::new(ManualTimer::default());
-    let queue = queue(graph.clone(), local, events.clone(), clock, timer);
-
-    queue.set_paused(true);
-    let first = queue.enqueue_download(download_request("q1", "item-q1", 1));
-    let second = queue.enqueue_download(download_request("q2", "item-q2", 1));
-    assert_eq!(queue.cancel_all(), 2);
-    assert!(
-        queue
-            .transfers()
-            .iter()
-            .all(|transfer| transfer.state == TransferState::Cancelled)
-    );
-
-    queue.set_paused(false);
-    graph.release_downloads(2);
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(graph.download_calls(), 0);
-    let emitted = events.events();
-    for id in [&first, &second] {
-        assert!(!transfer_states(&emitted, id).contains(&TransferState::Failed));
-    }
-}
-
-#[tokio::test]
-async fn cancel_all_cooperatively_aborts_a_running_download() {
-    let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("a", 2))
-            .with_download_chunks(vec![b"aa", b"bb"]),
-    );
-    *graph.download_pause_after_chunks.lock().unwrap() = Some(1);
-    let local = Arc::new(FakeLocalFiles::default());
-    let events = Arc::new(FakeEvents::default());
-    let clock = Arc::new(ManualClock::default());
-    let timer = Arc::new(ManualTimer::default());
-    let queue = queue(graph.clone(), local.clone(), events.clone(), clock, timer);
-
-    let id = queue.enqueue_download(download_request("running", "item-running", 4));
-    graph.release_downloads(1);
-    let _ = timeout(
-        Duration::from_secs(2),
-        events.wait_for_transfer_progress(&id),
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(queue.cancel_all(), 1);
-    graph.download_resume.notify_one();
-    let emitted = timeout(
-        Duration::from_secs(2),
-        events.wait_for_transfer_state(&id, TransferState::Cancelled),
-    )
-    .await
-    .unwrap();
-
-    assert!(!transfer_states(&emitted, &id).contains(&TransferState::Failed));
-    let sink = local.sink.snapshot();
-    assert!(sink.aborted);
-    assert!(!sink.finished);
 }
 
 #[tokio::test]
@@ -657,20 +575,73 @@ async fn sign_out_cancels_running_transfers_without_emitting_failed() {
     services.sign_out().await.unwrap();
     graph.release_downloads(1);
 
-    let emitted = timeout(
-        Duration::from_secs(2),
-        events.wait_for_transfer_state(&id, TransferState::Cancelled),
-    )
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if local.sink.snapshot().aborted {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
     .await
-    .unwrap();
+    .expect("the running download must be aborted after sign-out");
+
+    let emitted = events.events();
     assert!(
         !transfer_states(&emitted, &id).contains(&TransferState::Failed),
         "sign-out must not surface an auth failure as Failed: {emitted:?}"
     );
-    assert!(local.sink.snapshot().aborted);
+    assert!(
+        !transfer_states(&emitted, &id).contains(&TransferState::Cancelled),
+        "late events for a reset job are dropped entirely: {emitted:?}"
+    );
     assert!(
         services.transfers().is_empty(),
         "a late terminal event must not re-add the signed-out job"
+    );
+}
+
+#[tokio::test]
+async fn a_new_session_stays_within_the_limit_while_old_tasks_drain() {
+    let graph = Arc::new(
+        FakeGraph::new(test_profile(), test_drive(), test_item("a", 1))
+            .with_download_chunks(vec![b"x"]),
+    );
+    graph.gate_downloads();
+    let local = Arc::new(FakeLocalFiles::default());
+    let events = Arc::new(FakeEvents::default());
+    let clock = Arc::new(ManualClock::default());
+    let timer = Arc::new(ManualTimer::default());
+    let services = test_services(graph.clone(), local, events.clone(), clock, timer);
+
+    services.enqueue_download(download_request("old", "item-old", 1));
+    wait_for_active(&graph, 1).await;
+    services.sign_out().await.unwrap();
+
+    let new_ids: Vec<_> = (0..3)
+        .map(|index| {
+            services.enqueue_download(download_request(
+                &format!("new-{index}"),
+                &format!("item-new-{index}"),
+                1,
+            ))
+        })
+        .collect();
+
+    graph.release_downloads(4);
+    for id in &new_ids {
+        timeout(
+            Duration::from_secs(2),
+            events.wait_for_transfer_state(id, TransferState::Done),
+        )
+        .await
+        .unwrap();
+    }
+
+    assert!(
+        graph.max_active_downloads() <= 3,
+        "old draining tasks must keep holding their slots: max was {}",
+        graph.max_active_downloads()
     );
 }
 
@@ -712,8 +683,8 @@ async fn sign_out_resets_the_queue_and_never_starts_old_queued_jobs() {
 
     let transfers = services.transfers();
     assert_eq!(transfers.len(), 1);
-    assert_eq!(transfers[0].id, new_id);
-    assert_ne!(transfers[0].id, old);
+    assert_eq!(transfers[0].id(), &new_id);
+    assert_ne!(transfers[0].id(), &old);
 }
 
 #[tokio::test]

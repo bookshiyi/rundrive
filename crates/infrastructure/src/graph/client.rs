@@ -8,9 +8,7 @@ use rundrive_application::{
     AppResult, CancelToken, ChunkOutcome, DownloadSink, GraphGateway, ListChildrenRequest,
     UploadSession,
 };
-use rundrive_domain::{
-    AppError, Drive, DriveId, DriveItem, FolderPage, ItemId, ItemName, UserProfile,
-};
+use rundrive_domain::{AppError, Drive, DriveItem, FolderPage, ItemId, ItemName, UserProfile};
 use url::Url;
 
 use crate::auth::TokenRefresher;
@@ -38,8 +36,9 @@ impl GraphClient {
         base_url: impl AsRef<str>,
     ) -> AppResult<Self> {
         let base_url = base_url.as_ref().trim_end_matches('/');
-        let base = Url::parse(base_url)
-            .map_err(|_| AppError::Configuration("the Graph base URL is not a valid URL"))?;
+        let base = Url::parse(base_url).map_err(|_| {
+            AppError::Configuration("the Graph base URL is not a valid URL".to_string())
+        })?;
         Ok(Self {
             http,
             tokens,
@@ -173,7 +172,6 @@ impl GraphGateway for GraphClient {
 
     async fn download(
         &self,
-        _drive_id: &DriveId,
         item_id: &ItemId,
         sink: &mut dyn DownloadSink,
         cancel: &CancelToken,
@@ -199,7 +197,6 @@ impl GraphGateway for GraphClient {
 
     async fn upload_small(
         &self,
-        _drive_id: &DriveId,
         parent_id: &ItemId,
         name: &ItemName,
         data: bytes::Bytes,
@@ -222,10 +219,8 @@ impl GraphGateway for GraphClient {
 
     async fn create_upload_session(
         &self,
-        _drive_id: &DriveId,
         parent_id: &ItemId,
         name: &ItemName,
-        _total_bytes: u64,
     ) -> AppResult<UploadSession> {
         let url = endpoints::create_upload_session(self.base_url(), parent_id, name);
         let body = serde_json::json!({
@@ -308,12 +303,7 @@ impl GraphGateway for GraphClient {
         check_status(response).await.map(|_| ())
     }
 
-    async fn create_folder(
-        &self,
-        _drive_id: &DriveId,
-        parent_id: &ItemId,
-        name: &ItemName,
-    ) -> AppResult<DriveItem> {
+    async fn create_folder(&self, parent_id: &ItemId, name: &ItemName) -> AppResult<DriveItem> {
         let url = endpoints::create_folder(self.base_url(), parent_id);
         let body = serde_json::json!({
             "name": name.as_str(),

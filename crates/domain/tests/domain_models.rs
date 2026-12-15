@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use rundrive_domain::{
-    Account, AccountId, AccountType, AppError, DomainError, DriveId, FolderPage, ItemId, ItemKind,
-    ItemName, LocalPath, PageToken, Transfer, TransferDirection, TransferId, TransferState,
+    Account, AccountId, AppError, DomainError, FolderPage, ItemId, ItemKind, ItemName, LocalPath,
+    PageToken, Transfer, TransferDirection, TransferId, TransferState,
 };
 
 #[test]
@@ -16,10 +16,8 @@ fn account_id_trims_and_rejects_invalid_values() {
 }
 
 #[test]
-fn drive_and_item_ids_reject_empty_values() {
-    assert!(DriveId::new("").is_err());
+fn item_ids_reject_empty_values() {
     assert!(ItemId::new(" ").is_err());
-    assert_eq!(DriveId::new("d1").unwrap().as_str(), "d1");
     assert_eq!(ItemId::new("i1").unwrap().as_str(), "i1");
 }
 
@@ -104,49 +102,33 @@ fn local_path_is_validated() {
 #[test]
 fn folder_page_exposes_pagination_state() {
     let page = FolderPage::new(Vec::new(), Some(PageToken::new("next").unwrap()));
-    assert!(page.has_more());
+    assert!(page.next_page_token().is_some());
     assert!(page.items().is_empty());
     assert_eq!(page.next_page_token().unwrap().as_str(), "next");
 
     let last = FolderPage::new(Vec::new(), None);
-    assert!(!last.has_more());
     assert!(last.next_page_token().is_none());
 }
 
 #[test]
-fn account_requires_display_name_and_personal_type() {
+fn account_requires_a_non_empty_display_name() {
     let id = AccountId::new("account-1").unwrap();
-    let account = Account::new(
-        id.clone(),
-        "Ada Lovelace".to_string(),
-        AccountType::Personal,
-        "consumers".to_string(),
-    )
-    .unwrap();
+    let account = Account::new(id.clone(), "Ada Lovelace".to_string()).unwrap();
     assert_eq!(account.id(), &id);
     assert_eq!(account.display_name(), "Ada Lovelace");
-    assert_eq!(account.account_type(), AccountType::Personal);
 
-    assert!(
-        Account::new(
-            id,
-            "".to_string(),
-            AccountType::Personal,
-            "consumers".to_string()
-        )
-        .is_err()
-    );
+    assert!(Account::new(id, "   ".to_string()).is_err());
 }
 
 #[test]
-fn drive_exposes_the_root_item_id() {
+fn drive_exposes_the_root_item_and_quota() {
     let drive = rundrive_domain::Drive::new(
-        DriveId::new("drive-1").unwrap(),
         ItemId::new("root-item-1").unwrap(),
-        Some(rundrive_domain::DriveQuota::new(100, 10, 90)),
+        Some(rundrive_domain::DriveQuota::new(100, 90)),
     );
     assert_eq!(drive.root_item_id().as_str(), "root-item-1");
-    assert_eq!(drive.id().as_str(), "drive-1");
+    let quota = drive.quota().unwrap();
+    assert_eq!((quota.total, quota.remaining), (100, 90));
 }
 
 #[test]
@@ -193,17 +175,12 @@ fn transfer_follows_the_documented_state_machine() {
     assert_eq!(transfer.state(), TransferState::Failed);
     assert_eq!(transfer.error(), Some("network reset"));
 
-    transfer.retry().unwrap();
-    assert_eq!(transfer.state(), TransferState::Queued);
-    assert_eq!(transfer.error(), None);
-
-    transfer.start().unwrap();
-    transfer.complete().unwrap();
-    assert_eq!(transfer.state(), TransferState::Done);
-    assert_eq!(transfer.progress_percent(), 100);
-
-    assert!(transfer.cancel().is_err(), "done is terminal");
-    assert!(transfer.start().is_err(), "done is terminal");
+    // Failed rows stay put until the queue replaces them with a fresh retry.
+    assert!(
+        transfer.start().is_err(),
+        "failed is not restartable in place"
+    );
+    assert!(transfer.complete().is_err(), "failed is not completable");
 }
 
 #[test]
@@ -221,7 +198,6 @@ fn transfer_cancellation_is_terminal_and_progress_is_saturating() {
     transfer.cancel().unwrap();
     assert_eq!(transfer.state(), TransferState::Cancelled);
     assert!(transfer.start().is_err());
-    assert!(transfer.retry().is_err());
 }
 
 #[test]
@@ -262,6 +238,6 @@ fn app_error_display_is_safe_and_actionable() {
     let cancelled = AppError::Cancelled;
     assert_eq!(cancelled.to_string(), "operation cancelled");
 
-    let config = AppError::Configuration("client id is not configured");
+    let config = AppError::Configuration("client id is not configured".to_string());
     assert!(config.to_string().contains("client id"));
 }

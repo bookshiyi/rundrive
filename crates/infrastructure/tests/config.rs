@@ -62,6 +62,5 @@ fn paths_resolve_rundrive_directories() {
     let paths = rundrive_infrastructure::config::AppPaths::discover().unwrap();
     assert!(paths.config_dir().ends_with("rundrive"));
     assert!(paths.data_dir().ends_with("rundrive"));
-    assert!(paths.cache_dir().ends_with("rundrive"));
     assert!(paths.logs_dir().ends_with("logs"));
 }

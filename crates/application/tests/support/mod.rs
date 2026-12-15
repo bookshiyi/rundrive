@@ -10,13 +10,13 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
 use rundrive_application::{
-    AccountStore, AppDependencies, AppEvent, AppResult, AppServices, AuthGateway, AuthSession,
-    CancelToken, ChunkOutcome, Clock, DownloadSink, EventSink, GraphGateway, ListChildrenRequest,
+    AccountStore, AppDependencies, AppEvent, AppResult, AppServices, AuthGateway, CancelToken,
+    ChunkOutcome, Clock, DownloadSink, EventSink, GraphGateway, ListChildrenRequest,
     LocalFileStore, SecretStore, TaskFuture, TaskSpawner, Timer, UploadSession, UploadSource,
 };
 use rundrive_domain::{
-    Account, AccountId, AccountType, AppError, Drive, DriveId, DriveItem, DriveQuota, FolderPage,
-    ItemId, ItemName, PageToken, RefreshToken, TransferId, TransferState, UserProfile,
+    Account, AccountId, AppError, Drive, DriveItem, DriveQuota, FolderPage, ItemId, ItemName,
+    PageToken, RefreshToken, TransferId, TransferState, UserProfile,
 };
 
 pub fn test_time() -> DateTime<Utc> {
@@ -27,8 +27,6 @@ pub fn test_account() -> Account {
     Account::new(
         AccountId::new("account-1").unwrap(),
         "Ada Lovelace".to_string(),
-        AccountType::Personal,
-        "consumers".to_string(),
     )
     .unwrap()
 }
@@ -43,9 +41,8 @@ pub fn test_profile() -> UserProfile {
 
 pub fn test_drive() -> Drive {
     Drive::new(
-        DriveId::new("drive-1").unwrap(),
         ItemId::new("root-1").unwrap(),
-        Some(DriveQuota::new(1000, 250, 750)),
+        Some(DriveQuota::new(1000, 750)),
     )
 }
 
@@ -67,8 +64,10 @@ pub fn test_folder(name: &str) -> DriveItem {
 }
 
 pub struct FakeAuth {
-    sign_in: Mutex<Option<AppResult<AuthSession>>>,
-    restore: Mutex<AppResult<AuthSession>>,
+    sign_in: Mutex<Option<AppResult<()>>>,
+    current: Mutex<Option<RefreshToken>>,
+    persisted: Mutex<Option<(AccountId, RefreshToken)>>,
+    restore: Mutex<AppResult<()>>,
     pub restored_tokens: Mutex<Vec<RefreshToken>>,
     pub sign_out_called: AtomicBool,
 }
@@ -77,6 +76,8 @@ impl Default for FakeAuth {
     fn default() -> Self {
         Self {
             sign_in: Mutex::new(None),
+            current: Mutex::new(None),
+            persisted: Mutex::new(None),
             restore: Mutex::new(Err(AppError::AuthRequired)),
             restored_tokens: Mutex::new(Vec::new()),
             sign_out_called: AtomicBool::new(false),
@@ -85,20 +86,36 @@ impl Default for FakeAuth {
 }
 
 impl FakeAuth {
-    pub fn with_sign_in(self, result: AppResult<AuthSession>) -> Self {
+    pub fn with_sign_in(self, result: AppResult<()>, current: RefreshToken) -> Self {
         *self.sign_in.lock().unwrap() = Some(result);
+        *self.current.lock().unwrap() = Some(current);
         self
     }
 
-    pub fn with_restore(self, result: AppResult<AuthSession>) -> Self {
+    /// Simulates a rotation performed while `/me` ran.
+    pub fn with_current_token(self, token: RefreshToken) -> Self {
+        *self.current.lock().unwrap() = Some(token);
+        self
+    }
+
+    pub fn with_restore(self, result: AppResult<()>) -> Self {
         *self.restore.lock().unwrap() = result;
         self
+    }
+
+    pub fn persisted_token(&self, account_id: &AccountId) -> Option<RefreshToken> {
+        self.persisted
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(persisted_for, _)| persisted_for == account_id)
+            .map(|(_, token)| token.clone())
     }
 }
 
 #[async_trait]
 impl AuthGateway for FakeAuth {
-    async fn sign_in(&self) -> AppResult<AuthSession> {
+    async fn sign_in(&self) -> AppResult<()> {
         self.sign_in
             .lock()
             .unwrap()
@@ -106,12 +123,23 @@ impl AuthGateway for FakeAuth {
             .unwrap_or_else(|| Err(AppError::Other("no fake sign-in configured".to_string())))
     }
 
-    async fn restore(&self, refresh_token: &RefreshToken) -> AppResult<AuthSession> {
+    async fn restore(&self, refresh_token: &RefreshToken) -> AppResult<()> {
         self.restored_tokens
             .lock()
             .unwrap()
             .push(refresh_token.clone());
         self.restore.lock().unwrap().clone()
+    }
+
+    async fn persist_refresh_token(&self, account_id: &AccountId) -> AppResult<()> {
+        let token = self
+            .current
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(AppError::AuthRequired)?;
+        *self.persisted.lock().unwrap() = Some((account_id.clone(), token));
+        Ok(())
     }
 
     async fn sign_out(&self) -> AppResult<()> {
@@ -123,7 +151,7 @@ impl AuthGateway for FakeAuth {
 #[derive(Default)]
 pub struct FakeSecrets {
     tokens: Mutex<HashMap<AccountId, RefreshToken>>,
-    pub delete_error: Mutex<Option<AppError>>,
+    pub clear_error: Mutex<Option<AppError>>,
 }
 
 impl FakeSecrets {
@@ -155,9 +183,9 @@ impl SecretStore for FakeSecrets {
         Ok(self.tokens.lock().unwrap().get(account_id).cloned())
     }
 
-    async fn delete_refresh_token(&self, account_id: &AccountId) -> AppResult<()> {
-        self.tokens.lock().unwrap().remove(account_id);
-        if let Some(err) = self.delete_error.lock().unwrap().clone() {
+    async fn clear_refresh_tokens(&self) -> AppResult<()> {
+        self.tokens.lock().unwrap().clear();
+        if let Some(err) = self.clear_error.lock().unwrap().clone() {
             return Err(err);
         }
         Ok(())
@@ -167,11 +195,17 @@ impl SecretStore for FakeSecrets {
 #[derive(Default)]
 pub struct FakeAccounts {
     account: Mutex<Option<Account>>,
+    load_error: Mutex<Option<AppError>>,
 }
 
 impl FakeAccounts {
     pub fn with_account(self, account: Account) -> Self {
         *self.account.lock().unwrap() = Some(account);
+        self
+    }
+
+    pub fn with_load_error(self, error: AppError) -> Self {
+        *self.load_error.lock().unwrap() = Some(error);
         self
     }
 
@@ -183,6 +217,9 @@ impl FakeAccounts {
 #[async_trait]
 impl AccountStore for FakeAccounts {
     async fn load(&self) -> AppResult<Option<Account>> {
+        if let Some(error) = self.load_error.lock().unwrap().clone() {
+            return Err(error);
+        }
         Ok(self.get())
     }
 
@@ -327,7 +364,9 @@ impl ManualTimer {
     }
 
     pub fn release(&self) {
-        self.wake.notify_waiters();
+        // `notify_one` stores a permit when the sleeper has not registered yet,
+        // so a release racing with the start signal cannot be lost.
+        self.wake.notify_one();
     }
 }
 
@@ -341,6 +380,16 @@ impl Timer for ManualTimer {
             started.notify_one();
             wake.notified().await;
         })
+    }
+}
+
+/// Timer that completes instantly; for retry tests that must not sleep.
+#[derive(Default)]
+pub struct NoWaitTimer;
+
+impl Timer for NoWaitTimer {
+    fn sleep(&self, _duration: std::time::Duration) -> TaskFuture {
+        Box::pin(async {})
     }
 }
 
@@ -626,7 +675,6 @@ impl GraphGateway for FakeGraph {
 
     async fn download(
         &self,
-        _drive_id: &DriveId,
         item_id: &ItemId,
         sink: &mut dyn DownloadSink,
         cancel: &CancelToken,
@@ -681,7 +729,6 @@ impl GraphGateway for FakeGraph {
 
     async fn upload_small(
         &self,
-        _drive_id: &DriveId,
         _parent_id: &ItemId,
         name: &ItemName,
         data: bytes::Bytes,
@@ -695,10 +742,8 @@ impl GraphGateway for FakeGraph {
 
     async fn create_upload_session(
         &self,
-        _drive_id: &DriveId,
         _parent_id: &ItemId,
         _name: &ItemName,
-        _total_bytes: u64,
     ) -> AppResult<UploadSession> {
         self.sessions_created.fetch_add(1, Ordering::SeqCst);
         Ok(UploadSession::new(format!(
@@ -747,12 +792,7 @@ impl GraphGateway for FakeGraph {
         Ok(())
     }
 
-    async fn create_folder(
-        &self,
-        _drive_id: &DriveId,
-        parent_id: &ItemId,
-        name: &ItemName,
-    ) -> AppResult<DriveItem> {
+    async fn create_folder(&self, parent_id: &ItemId, name: &ItemName) -> AppResult<DriveItem> {
         self.folder_calls
             .lock()
             .unwrap()

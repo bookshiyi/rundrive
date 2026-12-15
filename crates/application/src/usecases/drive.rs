@@ -1,29 +1,23 @@
 use std::sync::Arc;
 
-use rundrive_domain::{Drive, DriveId, FolderPage, ItemId};
+use rundrive_domain::{Drive, FolderPage, ItemId};
 
 use crate::AppResult;
-use crate::events::AppEvent;
 use crate::models::ListChildrenRequest;
-use crate::ports::{EventSink, GraphGateway};
+use crate::ports::GraphGateway;
 
 /// Loads the signed-in user's default personal drive.
 pub struct LoadDrive {
     graph: Arc<dyn GraphGateway>,
-    events: Arc<dyn EventSink>,
 }
 
 impl LoadDrive {
-    pub fn new(graph: Arc<dyn GraphGateway>, events: Arc<dyn EventSink>) -> Self {
-        Self { graph, events }
+    pub fn new(graph: Arc<dyn GraphGateway>) -> Self {
+        Self { graph }
     }
 
     pub async fn execute(&self) -> AppResult<Drive> {
-        let drive = self.graph.get_default_drive().await?;
-        self.events.emit(AppEvent::DriveLoaded {
-            drive: drive.clone(),
-        });
-        Ok(drive)
+        self.graph.get_default_drive().await
     }
 }
 
@@ -53,14 +47,9 @@ impl RefreshFolder {
         Self { graph }
     }
 
-    pub async fn execute(
-        &self,
-        drive_id: DriveId,
-        folder_id: Option<ItemId>,
-    ) -> AppResult<FolderPage> {
+    pub async fn execute(&self, folder_id: Option<ItemId>) -> AppResult<FolderPage> {
         self.graph
             .list_children(ListChildrenRequest {
-                drive_id,
                 folder_id,
                 page: None,
             })

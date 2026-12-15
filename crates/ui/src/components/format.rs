@@ -31,21 +31,6 @@ pub fn format_local_time(time: DateTime<Utc>) -> String {
     local.format("%H:%M:%S").to_string()
 }
 
-/// The kind of row the table draws; maps to an icon in the view layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileKind {
-    Folder,
-    File,
-}
-
-pub fn file_kind(item: &DriveItem) -> FileKind {
-    if item.is_folder() {
-        FileKind::Folder
-    } else {
-        FileKind::File
-    }
-}
-
 /// Size column text: folders have no meaningful byte size.
 pub fn size_label(item: &DriveItem) -> String {
     if item.is_folder() {
@@ -56,8 +41,11 @@ pub fn size_label(item: &DriveItem) -> String {
 }
 
 /// Direction glyph for a transfer row.
-pub fn direction_label(upload: bool) -> &'static str {
-    if upload { "↑ Upload" } else { "↓ Download" }
+pub fn direction_label(direction: rundrive_domain::TransferDirection) -> &'static str {
+    match direction {
+        rundrive_domain::TransferDirection::Upload => "↑ Upload",
+        rundrive_domain::TransferDirection::Download => "↓ Download",
+    }
 }
 
 #[cfg(test)]
@@ -104,8 +92,6 @@ mod tests {
         );
         assert_eq!(size_label(&folder), "—");
         assert_eq!(size_label(&file), "2.0 KiB");
-        assert_eq!(file_kind(&folder), FileKind::Folder);
-        assert_eq!(file_kind(&file), FileKind::File);
     }
 
     #[test]
@@ -117,7 +103,8 @@ mod tests {
 
     #[test]
     fn direction_labels_are_readable() {
-        assert_eq!(direction_label(true), "↑ Upload");
-        assert_eq!(direction_label(false), "↓ Download");
+        use rundrive_domain::TransferDirection;
+        assert_eq!(direction_label(TransferDirection::Upload), "↑ Upload");
+        assert_eq!(direction_label(TransferDirection::Download), "↓ Download");
     }
 }

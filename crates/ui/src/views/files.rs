@@ -21,7 +21,7 @@ pub fn render(
     cx: &mut Context<RunDriveApp>,
 ) -> AnyElement {
     let browser = app.state().browser();
-    let has_drive = browser.drive_id().is_some();
+    let has_drive = browser.has_drive();
     let loading = browser.is_loading();
     let loading_more = browser.is_loading_more();
     let has_items = !browser.items().is_empty();
@@ -35,7 +35,6 @@ pub fn render(
     let table = app.table().cloned();
 
     let muted = cx.theme().muted_foreground;
-    let danger = cx.theme().danger;
     let border = cx.theme().border;
 
     let mut content = div().flex().flex_col().size_full().gap_2().p_3();
@@ -82,24 +81,21 @@ pub fn render(
         });
     } else {
         // Rows exist: show them even while refreshing so the list never blinks.
-        if let Some(message) = error.as_deref().or(append_error.as_deref()) {
-            content = content.child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .p_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(danger)
-                    .child(Icon::new(IconName::CircleAlert).small().text_color(danger))
-                    .child(Label::new(message.to_string()).text_color(danger))
-                    .child(
-                        Button::new("retry-banner")
-                            .ghost()
-                            .label("Retry")
-                            .on_click(cx.listener(|this, _, _window, cx| this.retry_load(cx))),
-                    ),
-            );
+        // A failed page append retries that page, not the whole folder.
+        if let Some(message) = error.as_deref() {
+            content = content.child(retry_banner(
+                message,
+                "retry-banner",
+                RunDriveApp::retry_load,
+                cx,
+            ));
+        } else if let Some(message) = append_error.as_deref() {
+            content = content.child(retry_banner(
+                message,
+                "retry-more-banner",
+                RunDriveApp::retry_load_more,
+                cx,
+            ));
         } else if no_matches {
             content = content.child(empty_block(
                 "No matches",
@@ -158,5 +154,30 @@ pub fn render(
         .size_full()
         .min_h_0()
         .child(content)
+        .into_any_element()
+}
+
+fn retry_banner(
+    message: &str,
+    button_id: &'static str,
+    retry: fn(&mut RunDriveApp, &mut Context<RunDriveApp>),
+    cx: &mut Context<RunDriveApp>,
+) -> AnyElement {
+    let danger = cx.theme().danger;
+    h_flex()
+        .gap_2()
+        .items_center()
+        .p_2()
+        .rounded_md()
+        .border_1()
+        .border_color(danger)
+        .child(Icon::new(IconName::CircleAlert).small().text_color(danger))
+        .child(Label::new(message.to_string()).text_color(danger))
+        .child(
+            Button::new(button_id)
+                .ghost()
+                .label("Retry")
+                .on_click(cx.listener(move |this, _, _window, cx| retry(this, cx))),
+        )
         .into_any_element()
 }

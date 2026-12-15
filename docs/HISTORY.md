@@ -4,67 +4,7 @@
 > to live in `docs/PROGRESS.md`. For current status, verification, known gaps,
 > and next steps, read `docs/PROGRESS.md`.
 
-# RunDrive MVP — progress
-
-Status: MVP complete — implementation, automated verification, and user acceptance passed
-Last updated: 2026-12-14
-
-## Checklist
-
-- [x] Phase 0: Wayland-only `gpui-kit` spike; verify no X11 backend; file dialog API; `oo7` compile smoke test
-- [x] Phase 1: workspace skeleton (`domain`, `application`, `infrastructure`, `ui`, `app`)
-- [x] Phase 2: OAuth PKCE + loopback + token persistence + restore/sign-out
-- [x] Phase 3: Graph drive/children/pagination + download/upload/create-folder infrastructure + drive root item id
-- [x] Phase 3.5: Transfer queue (3 concurrent, rate-limit pause, cancel/retry/clear-finished, snapshots/events)
-- [x] Phase 4: Remote browser UI (shell, breadcrumb, file table, refresh, pagination, search) — implemented and tested
-- [x] Phase 5: Download UI with save dialog, progress, cancel/retry — implemented and tested
-- [x] Phase 6: Upload UI (simple + upload session), file picker, progress, create folder — implemented and tested
-- [x] Phase 7: Tray, settings, error toasts, transfer-queue panel wiring — implemented and tested
-- [x] Phase 8: Full manual Wayland verification — sign-in, browse, download/upload, large upload, create folder, restart restore, and sign-out confirmed by the user
-
-## Current status
-
-The workspace builds and the app opens a Wayland window with the tray running.
-Session restore, interactive OAuth, Secret Service persistence, Graph browsing,
-download, simple upload, resumable upload, create-folder, transfer queue,
-onboarding, browser, transfers, settings, and tray are implemented. The product
-name is now **RunDrive**; the Microsoft client id is config/env-only and is not
-shown anywhere in the GUI; the sidebar collapses to an icon rail with a toggle
-button, its menu is only My files + Transfers, and the account/avatar opens
-Settings. Automated tests use fake ports/wiremock and headless GPUI frames. The
-user has exercised sign-in, browse, download, small upload, large upload, create
-folder, restart restore, and sign-out with no major issues.
-
-Latest product changes:
-
-- Display strings use **RunDrive**; lowercase crate, binary, config-dir, and
-  Entra app-id identifiers are intentionally unchanged.
-- The GUI displays no client-id information at all. Settings has no client-id
-  card; onboarding has no client-id guide; the unconfigured case shows only a
-  generic sign-in-configuration sentence.
-- `SettingsStore` only owns `theme`; `TomlSettingsStore` preserves hand-written
-  `client_id`, `tenant`, comments, and unknown keys when saving.
-- Sidebar collapse state is pure UI state (`UiAction::ToggleSidebar`), defaults
-  expanded, and is not persisted.
-- Sidebar menu is only My files + Transfers. Sidebar Settings, Sign out, and Quit
-  were removed; the account/avatar opens Settings, and Settings owns Sign out.
-- In-app updates ship as a separate follow-up PR: the app checks the public
-  static release manifest, verifies the archive SHA-256, replaces the running
-  binary, and restarts. CI/packaging automation (`.github/`) ships with it.
-
-Latest automated verification:
-
-```text
-cargo fmt --all -- --check                              FMT_OK
-cargo check --workspace                                 CHECK_OK
-cargo clippy --workspace --all-targets -- -D warnings    CLIPPY_OK
-cargo test --workspace                                  see the verification section below
-cargo build -p rundrive                                 BUILD_OK
-ldd target/debug/rundrive | grep -i x11                  no output
-timeout 12 ./target/debug/rundrive                      tray started, Intel Vulkan, window created
-```
-
-### Phase 0 spike
+## Phase 0 spike
 
 - Built `/tmp/opencode/spike` with:
 
@@ -80,7 +20,7 @@ timeout 12 ./target/debug/rundrive                      tray started, Intel Vulk
 - Verified `cx.prompt_for_paths(PathPromptOptions { ... })` compiles on the
   pinned `gpui-pre` engine.
 - Compiled an `oo7` 0.7.3 create/search/delete smoke binary.
-- Wayland feature checks (see “Verification” below) show the Wayland backend
+- Wayland feature checks (see `docs/VERIFICATION.md`) show the Wayland backend
   and no `x11rb` / `x11-dl` / `libxkbcommon-x11`.
 - The `x11` feature name on `gpui-pre` is present but only gates screen-capture
   configuration, as documented in `docs/gpui-kit-integration.md`.
@@ -305,141 +245,7 @@ Every slice below started with failing tests. Test files are under
   `JsonAccountStore`, `LocalFiles`, `EventSink` channel, dedicated runtime, and
   the GPUI window.
 
-## Verification (exact commands)
-
-```bash
-cargo fmt --all
-cargo fmt --all -- --check          # exit 0
-cargo check --workspace             # Finished
-cargo clippy --workspace --all-targets -- -D warnings   # Finished, no warnings
-cargo test --workspace              # current count: see "Review refactor" below
-```
-
-Test breakdown: app 4, application 51 (3 unit + 19 queue + 29 use-case),
-domain 23 (9 unit + 14 integration), infrastructure 90 passed + 1 ignored,
-ui 92 (38 unit + 54 reducer).
-
-Wayland checks:
-
-```bash
-echo "$XDG_SESSION_TYPE"
-# wayland
-
-cargo tree -e features -p gpui-pre-linux -f "{p} {f}"
-# gpui-pre-linux v0.3.16 ... wayland,wayland-backend,wayland-client,...
-# (includes xkbcommon; no x11rb)
-
-cargo tree -e features -p gpui-pre-platform -f "{p} {f}"
-# gpui-pre-platform v0.3.16 ... wayland
-
-cargo tree -i x11rb    # package not found
-cargo tree -i x11-dl   # package not found
-ldd target/debug/rundrive | grep -i x11   # no matches
-```
-
-Runtime smoke:
-
-```bash
-cargo build -p rundrive
-timeout 12 ./target/debug/rundrive
-# exit 124 (killed by timeout after the window stayed open)
-# log: GPUI selected Intel Vulkan adapter, created the Wayland window
-```
-
-The process stayed alive with a visible window; no XWayland requirement was
-observed. The expected startup warning is the missing public client id:
-`OAuth is not configured; sign-in will explain how to fix it`.
-
-Tray live verification over D-Bus (no Microsoft account needed):
-
-```text
-SNI name: org.kde.StatusNotifierItem-<pid>-1
-Id: io.github.bookshiyi.rundrive
-IconName: folder
-Title: RunDrive
-Activate(0,0) -> ()
-process still alive
-com.canonical.dbusmenu.GetLayout -> ids 1=Show RunDrive, 2=separator, 3=Quit
-Event(3, "clicked") -> ()
-process exited cleanly
-```
-
-The tray item was registered with `org.kde.StatusNotifierWatcher`; both the
-left-click Show path and the Quit menu path were exercised against the real
-Plasma Wayland session.
-
-## Known gaps / decisions
-
-- Live acceptance is complete: sign-in, browse, download, small upload, >10 MiB
-  upload session, create folder, restart/session restore, and sign-out were
-  exercised with a real personal account (see `GOAL.md`).
-- Secret Service round-trip test is `#[ignore]`d; it needs a running keyring
-  daemon (and Flatpak portal in a sandbox). Run with
-  `cargo test -p rundrive-infrastructure --test stores -- --ignored`.
-- The queue stops starting new jobs during a manual or rate-limit pause; running
-  jobs are not force-paused. Busy failures auto-requeue up to 3 times; other
-  network failures wait for manual retry. There is no general exponential
-  backoff or jitter.
-- Download follows reqwest redirects and accepts both direct `200` and `302`
-  pre-authenticated responses; no separate 2027 migration path is exercised.
-- `gpui-kit` emits a harmless warning for its placeholder font family during
-  startup; the theme resolves to an installed system font.
-- `cargo tree` under the test profile shows `test-support` because dev-dependency
-  feature unification; release/binary builds do not enable it.
-- App registration/client id setup is documented in `README.md` and
-  `docs/microsoft-app-registration.md`. No client id is baked into the build.
-  Do not commit tokens or a client secret.
-- The tray is implemented with `ksni`; `QuitMode::Explicit` is used only when the
-  tray actually started, otherwise the app falls back to `LastWindowClosed`. A
-  missing StatusNotifier host is reported and does not strand the process.
-- The `cx.on_window_closed` subscription is deliberately leaked so it outlives
-  the startup closure; it is a single small subscription.
-- Pagination is button-driven on purpose: the virtualised table can call its
-  delegate during the app entity's own render, where `Entity::update` would be a
-  re-entrant borrow.
-- Search filters the loaded pages client-side; it does not query Graph.
-- The tray icon is the freedesktop `folder` icon name, not a bundled RunDrive
-  asset.
-
-## UI transfer-queue API
-
-`AppServices` exposes:
-
-```rust
-fn enqueue_download(&self, request: DownloadRequest) -> TransferId;
-fn enqueue_upload(&self, request: UploadRequest) -> TransferId;
-fn cancel_transfer(&self, id: &TransferId) -> bool;
-fn retry_transfer(&self, id: &TransferId) -> bool;
-fn clear_finished(&self) -> usize;
-fn transfers(&self) -> Vec<TransferSnapshot>;
-fn set_paused(&self, paused: bool);
-fn queue_status(&self) -> TransferQueueStatus;
-fn next_transfer_id(&self, prefix: &str) -> TransferId;
-```
-
-Signing out through `AppServices::sign_out()` resets the queue (cancelling
-queued/running work) before clearing credentials. The UI should keep using that
-method rather than clearing services itself.
-
-`AppServices::new` takes the injected `TaskSpawner` and `Timer` in addition to
-the existing ports; only the `app` composition root wires those adapters. The
-optional in-app updater is attached with `with_updater(...)`.
-
-For root-folder operations, use `Drive::root_item_id()` as the `parent_id` for
-`CreateFolder` and upload requests. The UI already receives the drive through
-`LoadDrive` / `AppEvent::DriveLoaded`.
-
-`DownloadRequest` / `UploadRequest` carry `transfer_id` and `CancelToken`;
-generate ids with `AppServices::next_transfer_id("download" | "upload")`.
-Events arrive as `AppEvent::TransferUpdated { transfer }` for
-queued/running/progress/failed/done/cancelled transitions plus
-`AppEvent::TransferQueueChanged` whenever membership or queue status changes.
-The UI reads `transfers()` only after a queue-changed event; `TransferUpdated`
-upserts the single row. `TransferQueueStatus` carries `manually_paused`,
-`rate_limited_until`, `running`, and `max_concurrent`; its `is_paused()` helper
-derives the combined pause state.
-
-### Transfer/filesystem/domain review fixes
+## Transfer/filesystem/domain review fixes
 
 - Upload-session restart now rewinds progress (`Transfer::rewind`) and cancels
   the expired session on every early-return path. Test:
@@ -489,7 +295,7 @@ green. Full-workspace
 fmt/check was blocked by concurrent UI/auth edits in this checkout, not by these
 crates.
 
-### UI review fixes
+## UI review fixes
 
 All slices started with failing reducer/UI tests; files touched are
 `crates/ui/src/{app,state,lib}.rs`, `crates/ui/src/views/{shell,transfers,settings}.rs`,
@@ -647,16 +453,6 @@ Merged as `bf44407` after the Linux integrity and x86_64/aarch64 build jobs
 passed. The Windows experimental leg still fails because `ashpd` (GPUI's portal
 dependency) is Linux-only; it is `continue-on-error` and does not gate.
 
-## Next step
-
-`main` is the shipping baseline (`bf44407` for the merged MVP + updates, then
-`25f89b0` docs and `6765f90` dependency bumps). The architecture review below
-runs on top of that baseline.
-
-Optional post-MVP polish: transfer sheet with per-row ETA, drag-and-drop upload,
-a custom tray icon, packaging/desktop integration, and a review of the
-deliberately leaked `on_window_closed` subscription.
-
 ## Architecture review refactor (2026-12-14)
 
 A whole-repository review removed drift, dead code, and defensive fallbacks.
@@ -727,10 +523,10 @@ Robustness fixes:
 Docs:
 
 - `docs/UI_TASKS.md` and `docs/UI_PROGRESS.md` were removed as stale duplicates;
-  `docs/PROGRESS.md` is the single implementation log.
+  current status lives in `docs/PROGRESS.md` and history in this file.
 - `docs/PLAN.md` now matches the shipped stack: 3 concurrent transfers,
   Retry-After handling instead of exponential backoff, no baked-in client id,
   `UpdateGateway`/`TaskSpawner`/`Timer`/`LocalFileStore` in the port list, and
   in-app updates no longer listed as a non-goal.
 
-Run the verification block above after this review.
+Run the gates listed in `README.md`/`docs/VERIFICATION.md` after this review.

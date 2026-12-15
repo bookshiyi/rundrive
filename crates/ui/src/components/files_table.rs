@@ -14,7 +14,7 @@ use gpui_kit::component::{
 use gpui_kit::{AnyElement, App, Context, IntoElement, ParentElement, Styled, Window, div, px};
 use rundrive_domain::DriveItem;
 
-use crate::components::format::{FileKind, file_kind, format_modified, size_label};
+use crate::components::format::{format_modified, size_label};
 
 pub const COLUMN_SIZE: usize = 1;
 pub const COLUMN_MODIFIED: usize = 2;
@@ -24,7 +24,6 @@ pub const COLUMN_COUNT: usize = 3;
 pub struct FilesTableDelegate {
     items: Vec<DriveItem>,
     loading: bool,
-    empty_hint: Option<String>,
 }
 
 impl FilesTableDelegate {
@@ -39,10 +38,6 @@ impl FilesTableDelegate {
 
     pub fn set_loading(&mut self, loading: bool) {
         self.loading = loading;
-    }
-
-    pub fn set_empty_hint(&mut self, hint: Option<String>) {
-        self.empty_hint = hint;
     }
 
     pub fn items(&self) -> &[DriveItem] {
@@ -94,7 +89,7 @@ impl TableDelegate for FilesTableDelegate {
                 .gap_2()
                 .items_center()
                 .min_w_0()
-                .child(kind_icon(file_kind(item)))
+                .child(kind_icon(item.is_folder()))
                 .child(div().min_w_0().truncate().child(item.name().to_string()))
                 .into_any_element(),
         }
@@ -119,10 +114,6 @@ impl TableDelegate for FilesTableDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let description = self
-            .empty_hint
-            .clone()
-            .unwrap_or_else(|| "This folder is empty.".to_string());
         let muted = cx.theme().muted_foreground;
         Empty::new()
             .header(
@@ -133,16 +124,19 @@ impl TableDelegate for FilesTableDelegate {
                             .child(Icon::new(IconName::FolderOpen).size_5()),
                     )
                     .title(EmptyTitle::new().child(Label::new("Nothing here yet")))
-                    .description(EmptyDescription::new().child(Label::new(description))),
+                    .description(
+                        EmptyDescription::new().child(Label::new("This folder is empty.")),
+                    ),
             )
             .text_color(muted)
             .into_any_element()
     }
 }
 
-fn kind_icon(kind: FileKind) -> AnyElement {
-    match kind {
-        FileKind::Folder => Icon::new(IconName::FolderClosed).small().into_any_element(),
-        FileKind::File => Icon::new(IconName::FileText).small().into_any_element(),
+fn kind_icon(is_folder: bool) -> AnyElement {
+    if is_folder {
+        Icon::new(IconName::FolderClosed).small().into_any_element()
+    } else {
+        Icon::new(IconName::FileText).small().into_any_element()
     }
 }

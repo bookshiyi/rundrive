@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 
-use rundrive_application::TransferSnapshot;
-use rundrive_domain::{LocalPath, TransferId};
+use rundrive_domain::{LocalPath, Transfer, TransferId};
 
 // ---------------------------------------------------------------------------
 // Download destinations
@@ -51,11 +50,11 @@ impl PendingDownloads {
     }
 
     /// Drops reservations that are terminal or no longer in the queue.
-    pub fn retain_live(&mut self, snapshots: &[TransferSnapshot]) {
-        let live: HashSet<&TransferId> = snapshots
+    pub fn retain_live(&mut self, transfers: &[Transfer]) {
+        let live: HashSet<&TransferId> = transfers
             .iter()
-            .filter(|snapshot| !snapshot.state.is_terminal())
-            .map(|snapshot| &snapshot.id)
+            .filter(|transfer| !transfer.state().is_terminal())
+            .map(|transfer| transfer.id())
             .collect();
         self.entries.retain(|(_, id)| live.contains(id));
     }

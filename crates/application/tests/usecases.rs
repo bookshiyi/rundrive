@@ -4,12 +4,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use rundrive_application::{
-    AppEvent, AuthSession, CancelToken, ChunkOutcome, CreateFolder, DownloadFile, DownloadRequest,
+    AppEvent, CancelToken, ChunkOutcome, CreateFolder, DownloadFile, DownloadRequest,
     ListChildrenRequest, ListFolder, LoadDrive, RefreshFolder, RestoreSession, SignIn, SignOut,
     TransferIdFactory, UploadFile, UploadRequest,
 };
 use rundrive_domain::{
-    AppError, DriveId, ItemId, ItemName, LocalPath, RefreshToken, TransferDirection, TransferState,
+    AppError, ItemId, ItemName, LocalPath, RefreshToken, TransferDirection, TransferState,
 };
 use support::*;
 
@@ -29,67 +29,71 @@ fn transfer_states(events: &FakeEvents) -> Vec<TransferState> {
 }
 
 #[tokio::test]
-async fn sign_in_persists_account_and_refresh_token() {
-    let auth = Arc::new(FakeAuth::default().with_sign_in(Ok(AuthSession {
-        refresh_token: token("refresh-1"),
-    })));
+async fn sign_in_persists_account_and_current_refresh_token() {
+    let auth = Arc::new(FakeAuth::default().with_sign_in(Ok(()), token("refresh-1")));
     let graph = Arc::new(FakeGraph::new(
         test_profile(),
         test_drive(),
         test_item("a", 1),
     ));
-    let secrets = Arc::new(FakeSecrets::default());
     let accounts = Arc::new(FakeAccounts::default());
-    let events = Arc::new(FakeEvents::default());
 
-    let account = SignIn::new(
-        auth.clone(),
-        graph.clone(),
-        secrets.clone(),
-        accounts.clone(),
-        events.clone(),
-    )
-    .execute()
-    .await
-    .unwrap();
+    let account = SignIn::new(auth.clone(), graph.clone(), accounts.clone())
+        .execute()
+        .await
+        .unwrap();
 
     assert_eq!(accounts.get().unwrap(), account);
     assert_eq!(
-        secrets.token(account.id()).unwrap().expose_secret(),
+        auth.persisted_token(account.id()).unwrap().expose_secret(),
         "refresh-1"
     );
-    assert!(matches!(
-        events.events().first(),
-        Some(AppEvent::SignedIn { account: emitted }) if emitted == &account
+}
+
+#[tokio::test]
+async fn a_token_rotated_during_get_me_is_the_one_persisted() {
+    let auth = Arc::new(
+        FakeAuth::default()
+            .with_sign_in(Ok(()), token("refresh-1"))
+            .with_current_token(token("refresh-2")),
+    );
+    let graph = Arc::new(FakeGraph::new(
+        test_profile(),
+        test_drive(),
+        test_item("a", 1),
     ));
+    let accounts = Arc::new(FakeAccounts::default());
+
+    let account = SignIn::new(auth.clone(), graph, accounts)
+        .execute()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        auth.persisted_token(account.id()).unwrap().expose_secret(),
+        "refresh-2",
+        "the token written must be the one held after /me"
+    );
 }
 
 #[tokio::test]
 async fn sign_in_failure_does_not_persist_anything() {
-    let auth = Arc::new(FakeAuth::default().with_sign_in(Err(AppError::AuthRequired)));
+    let auth =
+        Arc::new(FakeAuth::default().with_sign_in(Err(AppError::AuthRequired), token("refresh-1")));
     let graph = Arc::new(FakeGraph::new(
         test_profile(),
         test_drive(),
         test_item("a", 1),
     ));
-    let secrets = Arc::new(FakeSecrets::default());
     let accounts = Arc::new(FakeAccounts::default());
-    let events = Arc::new(FakeEvents::default());
 
-    let result = SignIn::new(
-        auth,
-        graph,
-        secrets.clone(),
-        accounts.clone(),
-        events.clone(),
-    )
-    .execute()
-    .await;
+    let result = SignIn::new(auth.clone(), graph, accounts.clone())
+        .execute()
+        .await;
 
     assert_eq!(result, Err(AppError::AuthRequired));
     assert!(accounts.get().is_none());
-    assert!(secrets.token(test_account().id()).is_none());
-    assert!(events.events().is_empty());
+    assert!(auth.persisted_token(test_account().id()).is_none());
 }
 
 #[tokio::test]
@@ -97,28 +101,23 @@ async fn restore_returns_none_when_no_account_is_stored() {
     let auth = Arc::new(FakeAuth::default());
     let secrets = Arc::new(FakeSecrets::default());
     let accounts = Arc::new(FakeAccounts::default());
-    let events = Arc::new(FakeEvents::default());
 
-    let result = RestoreSession::new(auth.clone(), secrets, accounts, events.clone())
+    let result = RestoreSession::new(auth.clone(), secrets, accounts)
         .execute()
         .await;
 
     assert_eq!(result, Ok(None));
     assert!(auth.restored_tokens.lock().unwrap().is_empty());
-    assert!(events.events().is_empty());
 }
 
 #[tokio::test]
-async fn restore_refreshes_and_rotates_the_stored_token() {
+async fn restore_passes_the_stored_token_to_the_gateway() {
     let account = test_account();
-    let auth = Arc::new(FakeAuth::default().with_restore(Ok(AuthSession {
-        refresh_token: token("refresh-2"),
-    })));
+    let auth = Arc::new(FakeAuth::default().with_restore(Ok(())));
     let secrets = Arc::new(FakeSecrets::default().with_token(account.id(), token("refresh-1")));
     let accounts = Arc::new(FakeAccounts::default().with_account(account.clone()));
-    let events = Arc::new(FakeEvents::default());
 
-    let result = RestoreSession::new(auth.clone(), secrets.clone(), accounts, events.clone())
+    let result = RestoreSession::new(auth.clone(), secrets.clone(), accounts)
         .execute()
         .await
         .unwrap();
@@ -130,12 +129,9 @@ async fn restore_refreshes_and_rotates_the_stored_token() {
     );
     assert_eq!(
         secrets.token(account.id()).unwrap().expose_secret(),
-        "refresh-2"
+        "refresh-1",
+        "the auth gateway owns rotation persistence"
     );
-    assert!(matches!(
-        events.events().first(),
-        Some(AppEvent::SessionRestored { account: emitted }) if emitted == &account
-    ));
 }
 
 #[tokio::test]
@@ -143,9 +139,8 @@ async fn restore_with_a_missing_secret_clears_the_stale_account() {
     let auth = Arc::new(FakeAuth::default());
     let secrets = Arc::new(FakeSecrets::default());
     let accounts = Arc::new(FakeAccounts::default().with_account(test_account()));
-    let events = Arc::new(FakeEvents::default());
 
-    let result = RestoreSession::new(auth.clone(), secrets, accounts.clone(), events.clone())
+    let result = RestoreSession::new(auth.clone(), secrets, accounts.clone())
         .execute()
         .await;
 
@@ -155,7 +150,6 @@ async fn restore_with_a_missing_secret_clears_the_stale_account() {
         "stale account metadata must be cleared"
     );
     assert!(auth.restored_tokens.lock().unwrap().is_empty());
-    assert!(events.events().is_empty());
 }
 
 #[tokio::test]
@@ -164,96 +158,100 @@ async fn restore_failure_propagates_and_keeps_the_account_for_retry() {
     let auth = Arc::new(FakeAuth::default().with_restore(Err(AppError::AuthRequired)));
     let secrets = Arc::new(FakeSecrets::default().with_token(account.id(), token("refresh-1")));
     let accounts = Arc::new(FakeAccounts::default().with_account(account));
-    let events = Arc::new(FakeEvents::default());
 
-    let result = RestoreSession::new(auth, secrets, accounts.clone(), events.clone())
+    let result = RestoreSession::new(auth, secrets, accounts.clone())
         .execute()
         .await;
 
     assert_eq!(result, Err(AppError::AuthRequired));
     assert!(accounts.get().is_some());
-    assert!(events.events().is_empty());
 }
 
 #[tokio::test]
-async fn sign_out_clears_token_account_and_notifies() {
+async fn sign_out_clears_token_and_account() {
     let account = test_account();
     let auth = Arc::new(FakeAuth::default());
     let secrets = Arc::new(FakeSecrets::default().with_token(account.id(), token("refresh-1")));
     let accounts = Arc::new(FakeAccounts::default().with_account(account.clone()));
-    let events = Arc::new(FakeEvents::default());
 
-    SignOut::new(
-        auth.clone(),
-        secrets.clone(),
-        accounts.clone(),
-        events.clone(),
-    )
-    .execute()
-    .await
-    .unwrap();
+    SignOut::new(auth.clone(), secrets.clone(), accounts.clone())
+        .execute()
+        .await
+        .unwrap();
 
     assert!(accounts.get().is_none());
     assert!(secrets.token(account.id()).is_none());
     assert!(auth.sign_out_called.load(Ordering::SeqCst));
-    assert_eq!(events.events(), vec![AppEvent::SignedOut]);
 }
 
 #[tokio::test]
-async fn sign_out_clears_local_state_even_if_secret_deletion_fails() {
+async fn sign_out_does_not_depend_on_readable_account_metadata() {
+    let account = test_account();
+    let account_id = account.id().clone();
+    let auth = Arc::new(FakeAuth::default());
+    let secrets = Arc::new(FakeSecrets::default().with_token(&account_id, token("refresh-1")));
+    let accounts = Arc::new(
+        FakeAccounts::default()
+            .with_account(account)
+            .with_load_error(AppError::Io("account.json is corrupt".to_string())),
+    );
+
+    let result = SignOut::new(auth.clone(), secrets.clone(), accounts.clone())
+        .execute()
+        .await;
+
+    assert_eq!(result, Ok(()));
+    assert!(
+        auth.sign_out_called.load(Ordering::SeqCst),
+        "in-memory credentials must be cleared even if metadata cannot load"
+    );
+    assert!(
+        secrets.token(&account_id).is_none(),
+        "the service secret is cleared without needing the account id"
+    );
+    assert!(accounts.get().is_none(), "the account record is removed");
+}
+
+#[tokio::test]
+async fn sign_out_clears_local_state_even_if_secret_clear_fails() {
     let account = test_account();
     let auth = Arc::new(FakeAuth::default());
     let secrets = Arc::new(FakeSecrets::default().with_token(account.id(), token("refresh-1")));
-    *secrets.delete_error.lock().unwrap() = Some(AppError::Io("keyring unavailable".to_string()));
+    *secrets.clear_error.lock().unwrap() = Some(AppError::Io("keyring unavailable".to_string()));
     let accounts = Arc::new(FakeAccounts::default().with_account(account));
-    let events = Arc::new(FakeEvents::default());
 
-    let result = SignOut::new(auth, secrets, accounts.clone(), events.clone())
+    let result = SignOut::new(auth, secrets, accounts.clone())
         .execute()
         .await;
 
     assert_eq!(result, Err(AppError::Io("keyring unavailable".to_string())));
     assert!(accounts.get().is_none());
-    assert_eq!(events.events(), vec![AppEvent::SignedOut]);
 }
 
 #[tokio::test]
-async fn load_drive_returns_and_emits_the_drive() {
+async fn load_drive_returns_the_default_drive() {
     let graph = Arc::new(FakeGraph::new(
         test_profile(),
         test_drive(),
         test_item("a", 1),
     ));
-    let events = Arc::new(FakeEvents::default());
-
-    let drive = LoadDrive::new(graph, events.clone())
-        .execute()
-        .await
-        .unwrap();
+    let drive = LoadDrive::new(graph).execute().await.unwrap();
 
     assert_eq!(drive, test_drive());
-    assert_eq!(
-        events.events(),
-        vec![AppEvent::DriveLoaded {
-            drive: test_drive()
-        }]
-    );
 }
 
 #[tokio::test]
-async fn load_drive_failure_does_not_emit() {
+async fn load_drive_failure_propagates() {
     let graph = Arc::new(FakeGraph::new(
         test_profile(),
         test_drive(),
         test_item("a", 1),
     ));
     *graph.drive_error.lock().unwrap() = Some(AppError::Network("offline".to_string()));
-    let events = Arc::new(FakeEvents::default());
 
-    let result = LoadDrive::new(graph, events.clone()).execute().await;
+    let result = LoadDrive::new(graph).execute().await;
 
     assert!(matches!(result, Err(AppError::Network(_))));
-    assert!(events.events().is_empty());
 }
 
 #[tokio::test]
@@ -264,7 +262,6 @@ async fn list_folder_passes_the_opaque_page_token() {
         test_item("a", 1),
     ));
     let request = ListChildrenRequest {
-        drive_id: DriveId::new("drive-1").unwrap(),
         folder_id: Some(ItemId::new("folder-1").unwrap()),
         page: Some(page_token("next-page")),
     };
@@ -289,10 +286,7 @@ async fn refresh_folder_starts_from_the_first_page() {
     ));
 
     RefreshFolder::new(graph.clone())
-        .execute(
-            DriveId::new("drive-1").unwrap(),
-            Some(ItemId::new("folder-1").unwrap()),
-        )
+        .execute(Some(ItemId::new("folder-1").unwrap()))
         .await
         .unwrap();
 
@@ -309,7 +303,6 @@ async fn download_success_streams_commits_and_marks_the_transfer_done() {
     let local = Arc::new(FakeLocalFiles::default());
     let events = Arc::new(FakeEvents::default());
     let request = DownloadRequest {
-        drive_id: DriveId::new("drive-1").unwrap(),
         item_id: ItemId::new("item-1").unwrap(),
         name: ItemName::new("report.pdf").unwrap(),
         size: 6,
@@ -344,7 +337,6 @@ async fn download_larger_than_the_listing_completes_with_the_actual_byte_count()
     let local = Arc::new(FakeLocalFiles::default());
     let events = Arc::new(FakeEvents::default());
     let request = DownloadRequest {
-        drive_id: DriveId::new("drive-1").unwrap(),
         item_id: ItemId::new("item-1").unwrap(),
         name: ItemName::new("report.pdf").unwrap(),
         size: 8,
@@ -376,7 +368,6 @@ async fn download_progress_is_throttled_but_always_reports_completion() {
     let local = Arc::new(FakeLocalFiles::default());
     let events = Arc::new(FakeEvents::default());
     let request = DownloadRequest {
-        drive_id: DriveId::new("drive-1").unwrap(),
         item_id: ItemId::new("item-many").unwrap(),
         name: ItemName::new("many.bin").unwrap(),
         size: 1000,
@@ -420,7 +411,6 @@ async fn download_failure_aborts_the_partial_file_and_marks_failure() {
     let local = Arc::new(FakeLocalFiles::default());
     let events = Arc::new(FakeEvents::default());
     let request = DownloadRequest {
-        drive_id: DriveId::new("drive-1").unwrap(),
         item_id: ItemId::new("item-1").unwrap(),
         name: ItemName::new("report.pdf").unwrap(),
         size: 6,
@@ -453,7 +443,6 @@ async fn download_pre_cancelled_never_touches_the_network_or_disk() {
     let cancel = CancelToken::default();
     cancel.cancel();
     let request = DownloadRequest {
-        drive_id: DriveId::new("drive-1").unwrap(),
         item_id: ItemId::new("item-1").unwrap(),
         name: ItemName::new("report.pdf").unwrap(),
         size: 6,
@@ -483,7 +472,6 @@ async fn download_cancelled_mid_stream_aborts_without_committing() {
     let events = Arc::new(FakeEvents::default());
     *graph.cancel_after_chunks.lock().unwrap() = Some((1, cancel.clone()));
     let request = DownloadRequest {
-        drive_id: DriveId::new("drive-1").unwrap(),
         item_id: ItemId::new("item-1").unwrap(),
         name: ItemName::new("report.pdf").unwrap(),
         size: 6,
@@ -514,7 +502,6 @@ async fn small_upload_uses_simple_upload_and_emits_completion() {
     let local = Arc::new(FakeLocalFiles::default().with_source("/tmp/a.txt", b"hello".to_vec()));
     let events = Arc::new(FakeEvents::default());
     let request = UploadRequest {
-        drive_id: DriveId::new("drive-1").unwrap(),
         parent_id: ItemId::new("folder-1").unwrap(),
         name: ItemName::new("a.txt").unwrap(),
         source: LocalPath::new("/tmp/a.txt".into()).unwrap(),
@@ -522,7 +509,7 @@ async fn small_upload_uses_simple_upload_and_emits_completion() {
         cancel: CancelToken::default(),
     };
 
-    let result = UploadFile::new(graph.clone(), local, events.clone())
+    let result = UploadFile::new(graph.clone(), local, events.clone(), Arc::new(NoWaitTimer))
         .execute(request)
         .await
         .unwrap();
@@ -552,7 +539,6 @@ async fn large_upload_uses_a_session_and_sequential_chunks() {
     let local = Arc::new(FakeLocalFiles::default().with_source("/tmp/big.bin", data));
     let events = Arc::new(FakeEvents::default());
     let request = UploadRequest {
-        drive_id: DriveId::new("drive-1").unwrap(),
         parent_id: ItemId::new("folder-1").unwrap(),
         name: ItemName::new("big.bin").unwrap(),
         source: LocalPath::new("/tmp/big.bin".into()).unwrap(),
@@ -560,7 +546,7 @@ async fn large_upload_uses_a_session_and_sequential_chunks() {
         cancel: CancelToken::default(),
     };
 
-    let result = UploadFile::new(graph.clone(), local, events.clone())
+    let result = UploadFile::new(graph.clone(), local, events.clone(), Arc::new(NoWaitTimer))
         .execute(request)
         .await
         .unwrap();
@@ -579,6 +565,133 @@ async fn large_upload_uses_a_session_and_sequential_chunks() {
 }
 
 #[tokio::test]
+async fn a_rate_limited_chunk_is_reused_instead_of_restarting_the_session() {
+    let size = rundrive_application::SIMPLE_UPLOAD_LIMIT + 1;
+    let graph = Arc::new(
+        FakeGraph::new(test_profile(), test_drive(), test_item("big.bin", size))
+            .with_chunk_outcomes(vec![Err(AppError::Busy {
+                retry_after_secs: Some(2),
+            })]),
+    );
+    *graph.upload_total.lock().unwrap() = size;
+    let local =
+        Arc::new(FakeLocalFiles::default().with_source("/tmp/big.bin", vec![0u8; size as usize]));
+    let events = Arc::new(FakeEvents::default());
+    let request = UploadRequest {
+        parent_id: ItemId::new("folder-1").unwrap(),
+        name: ItemName::new("big.bin").unwrap(),
+        source: LocalPath::new("/tmp/big.bin".into()).unwrap(),
+        transfer_id: rundrive_domain::TransferId::new("u-busy").unwrap(),
+        cancel: CancelToken::default(),
+    };
+
+    let result = UploadFile::new(graph.clone(), local, events, Arc::new(NoWaitTimer))
+        .execute(request)
+        .await
+        .unwrap();
+
+    assert_eq!(result.transfer.state(), TransferState::Done);
+    assert_eq!(
+        graph.sessions_created.load(Ordering::SeqCst),
+        1,
+        "the same upload session must survive a rate-limited chunk"
+    );
+    let chunks = graph.chunk_calls.lock().unwrap();
+    assert_eq!(chunks[0].0, 0);
+    assert_eq!(
+        chunks[1].0, 0,
+        "the rejected chunk is retried at its offset"
+    );
+}
+
+#[tokio::test]
+async fn a_chunk_gives_up_after_bounded_rate_limit_retries() {
+    let size = rundrive_application::SIMPLE_UPLOAD_LIMIT + 1;
+    let busy = || {
+        Err(AppError::Busy {
+            retry_after_secs: Some(1),
+        })
+    };
+    let graph = Arc::new(
+        FakeGraph::new(test_profile(), test_drive(), test_item("big.bin", size))
+            .with_chunk_outcomes(vec![busy(), busy(), busy(), busy()]),
+    );
+    *graph.upload_total.lock().unwrap() = size;
+    let local =
+        Arc::new(FakeLocalFiles::default().with_source("/tmp/big.bin", vec![0u8; size as usize]));
+    let events = Arc::new(FakeEvents::default());
+    let request = UploadRequest {
+        parent_id: ItemId::new("folder-1").unwrap(),
+        name: ItemName::new("big.bin").unwrap(),
+        source: LocalPath::new("/tmp/big.bin".into()).unwrap(),
+        transfer_id: rundrive_domain::TransferId::new("u-busy-exhausted").unwrap(),
+        cancel: CancelToken::default(),
+    };
+
+    let result = UploadFile::new(graph.clone(), local, events, Arc::new(NoWaitTimer))
+        .execute(request)
+        .await;
+
+    assert!(matches!(result, Err(AppError::Busy { .. })));
+    assert_eq!(
+        graph.chunk_calls.lock().unwrap().len(),
+        4,
+        "three in-place retries plus the original attempt"
+    );
+    assert_eq!(graph.sessions_cancelled.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn cancelling_during_a_rate_limit_pause_stops_before_resending() {
+    let size = rundrive_application::SIMPLE_UPLOAD_LIMIT + 1;
+    let graph = Arc::new(
+        FakeGraph::new(test_profile(), test_drive(), test_item("big.bin", size))
+            .with_chunk_outcomes(vec![Err(AppError::Busy {
+                retry_after_secs: Some(30),
+            })]),
+    );
+    *graph.upload_total.lock().unwrap() = size;
+    let local =
+        Arc::new(FakeLocalFiles::default().with_source("/tmp/big.bin", vec![0u8; size as usize]));
+    let events = Arc::new(FakeEvents::default());
+    let timer = Arc::new(ManualTimer::default());
+    let cancel = CancelToken::default();
+    let request = UploadRequest {
+        parent_id: ItemId::new("folder-1").unwrap(),
+        name: ItemName::new("big.bin").unwrap(),
+        source: LocalPath::new("/tmp/big.bin".into()).unwrap(),
+        transfer_id: rundrive_domain::TransferId::new("u-cancel-pause").unwrap(),
+        cancel: cancel.clone(),
+    };
+
+    let upload = {
+        let graph = graph.clone();
+        let timer = timer.clone();
+        let events = events.clone();
+        tokio::spawn(async move {
+            UploadFile::new(graph, local, events, timer)
+                .execute(request)
+                .await
+        })
+    };
+    timer.wait_until_sleeping(1).await;
+    cancel.cancel();
+    timer.release();
+
+    assert_eq!(upload.await.unwrap(), Err(AppError::Cancelled));
+    assert_eq!(
+        graph.chunk_calls.lock().unwrap().len(),
+        1,
+        "the chunk must not be sent again after cancellation"
+    );
+    assert_eq!(graph.sessions_cancelled.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        transfer_states(&events).last(),
+        Some(&TransferState::Cancelled)
+    );
+}
+
+#[tokio::test]
 async fn cancelling_a_session_upload_cancels_the_remote_session() {
     let size = rundrive_application::SIMPLE_UPLOAD_LIMIT + 1;
     let graph = Arc::new(FakeGraph::new(
@@ -594,7 +707,6 @@ async fn cancelling_a_session_upload_cancels_the_remote_session() {
         Arc::new(FakeLocalFiles::default().with_source("/tmp/big.bin", vec![0u8; size as usize]));
     let events = Arc::new(FakeEvents::default());
     let request = UploadRequest {
-        drive_id: DriveId::new("drive-1").unwrap(),
         parent_id: ItemId::new("folder-1").unwrap(),
         name: ItemName::new("big.bin").unwrap(),
         source: LocalPath::new("/tmp/big.bin".into()).unwrap(),
@@ -602,7 +714,7 @@ async fn cancelling_a_session_upload_cancels_the_remote_session() {
         cancel,
     };
 
-    let result = UploadFile::new(graph.clone(), local, events.clone())
+    let result = UploadFile::new(graph.clone(), local, events.clone(), Arc::new(NoWaitTimer))
         .execute(request)
         .await;
 
@@ -624,7 +736,6 @@ async fn expired_upload_session_restarts_from_zero_once() {
         Arc::new(FakeLocalFiles::default().with_source("/tmp/big.bin", vec![0u8; size as usize]));
     let events = Arc::new(FakeEvents::default());
     let request = UploadRequest {
-        drive_id: DriveId::new("drive-1").unwrap(),
         parent_id: ItemId::new("folder-1").unwrap(),
         name: ItemName::new("big.bin").unwrap(),
         source: LocalPath::new("/tmp/big.bin".into()).unwrap(),
@@ -632,7 +743,7 @@ async fn expired_upload_session_restarts_from_zero_once() {
         cancel: CancelToken::default(),
     };
 
-    let result = UploadFile::new(graph.clone(), local.clone(), events)
+    let result = UploadFile::new(graph.clone(), local.clone(), events, Arc::new(NoWaitTimer))
         .execute(request)
         .await
         .unwrap();
@@ -663,7 +774,6 @@ async fn expired_session_mid_upload_rewinds_progress_and_cancels_the_old_session
         Arc::new(FakeLocalFiles::default().with_source("/tmp/big.bin", vec![0u8; size as usize]));
     let events = Arc::new(FakeEvents::default());
     let request = UploadRequest {
-        drive_id: DriveId::new("drive-1").unwrap(),
         parent_id: ItemId::new("folder-1").unwrap(),
         name: ItemName::new("big.bin").unwrap(),
         source: LocalPath::new("/tmp/big.bin".into()).unwrap(),
@@ -671,10 +781,15 @@ async fn expired_session_mid_upload_rewinds_progress_and_cancels_the_old_session
         cancel: CancelToken::default(),
     };
 
-    let result = UploadFile::new(graph.clone(), local.clone(), events.clone())
-        .execute(request)
-        .await
-        .unwrap();
+    let result = UploadFile::new(
+        graph.clone(),
+        local.clone(),
+        events.clone(),
+        Arc::new(NoWaitTimer),
+    )
+    .execute(request)
+    .await
+    .unwrap();
 
     assert_eq!(result.transfer.state(), TransferState::Done);
     assert_eq!(result.transfer.bytes_done(), size);
@@ -717,7 +832,6 @@ async fn upload_session_seeks_the_source_to_the_range_requested_by_graph() {
     let local = Arc::new(FakeLocalFiles::default().with_source("/tmp/big.bin", data.clone()));
     let events = Arc::new(FakeEvents::default());
     let request = UploadRequest {
-        drive_id: DriveId::new("drive-1").unwrap(),
         parent_id: ItemId::new("folder-1").unwrap(),
         name: ItemName::new("big.bin").unwrap(),
         source: LocalPath::new("/tmp/big.bin".into()).unwrap(),
@@ -725,7 +839,7 @@ async fn upload_session_seeks_the_source_to_the_range_requested_by_graph() {
         cancel: CancelToken::default(),
     };
 
-    let result = UploadFile::new(graph.clone(), local.clone(), events)
+    let result = UploadFile::new(graph.clone(), local.clone(), events, Arc::new(NoWaitTimer))
         .execute(request)
         .await
         .unwrap();
@@ -760,7 +874,6 @@ async fn invalid_upload_names_are_rejected_before_touching_disk_or_network() {
     let local = Arc::new(FakeLocalFiles::default().with_source("/tmp/a:b.txt", b"hello".to_vec()));
     let events = Arc::new(FakeEvents::default());
     let request = UploadRequest {
-        drive_id: DriveId::new("drive-1").unwrap(),
         parent_id: ItemId::new("folder-1").unwrap(),
         name: ItemName::new("a:b.txt").unwrap(),
         source: LocalPath::new("/tmp/a:b.txt".into()).unwrap(),
@@ -768,7 +881,7 @@ async fn invalid_upload_names_are_rejected_before_touching_disk_or_network() {
         cancel: CancelToken::default(),
     };
 
-    let result = UploadFile::new(graph.clone(), local.clone(), events)
+    let result = UploadFile::new(graph.clone(), local.clone(), events, Arc::new(NoWaitTimer))
         .execute(request)
         .await;
 
@@ -792,7 +905,6 @@ async fn a_chunk_that_reports_no_progress_fails_with_a_protocol_error() {
         Arc::new(FakeLocalFiles::default().with_source("/tmp/big.bin", vec![0u8; size as usize]));
     let events = Arc::new(FakeEvents::default());
     let request = UploadRequest {
-        drive_id: DriveId::new("drive-1").unwrap(),
         parent_id: ItemId::new("folder-1").unwrap(),
         name: ItemName::new("big.bin").unwrap(),
         source: LocalPath::new("/tmp/big.bin".into()).unwrap(),
@@ -800,7 +912,7 @@ async fn a_chunk_that_reports_no_progress_fails_with_a_protocol_error() {
         cancel: CancelToken::default(),
     };
 
-    let result = UploadFile::new(graph.clone(), local, events.clone())
+    let result = UploadFile::new(graph.clone(), local, events.clone(), Arc::new(NoWaitTimer))
         .execute(request)
         .await;
 
@@ -819,7 +931,6 @@ async fn create_folder_delegates_to_the_gateway() {
     ));
     let folder = CreateFolder::new(graph.clone())
         .execute(
-            DriveId::new("drive-1").unwrap(),
             ItemId::new("parent-1").unwrap(),
             ItemName::new("Reports").unwrap(),
         )
@@ -843,7 +954,6 @@ async fn create_folder_rejects_names_that_are_invalid_for_onedrive() {
 
     let result = CreateFolder::new(graph.clone())
         .execute(
-            DriveId::new("drive-1").unwrap(),
             ItemId::new("parent-1").unwrap(),
             ItemName::new("a:b").unwrap(),
         )

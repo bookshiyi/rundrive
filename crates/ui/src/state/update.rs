@@ -62,11 +62,6 @@ impl UpdateState {
         self.info.as_ref()
     }
 
-    /// A known release, unless a check or install is currently running.
-    pub fn has_known_update(&self) -> bool {
-        self.info.is_some() && !self.is_busy()
-    }
-
     pub fn is_busy(&self) -> bool {
         matches!(
             self.status,

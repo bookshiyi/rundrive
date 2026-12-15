@@ -21,7 +21,7 @@ impl RunDriveApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.services.is_none() {
+        if !self.is_connected() {
             return;
         }
         let directory = self.environment.download_dir.clone();
@@ -54,9 +54,7 @@ impl RunDriveApp {
         match result {
             Ok(Some(path)) => self.enqueue_download(item, path, window, cx),
             Ok(None) => {}
-            Err(error) => {
-                self.report_failure(format!("The save dialog failed: {error}"), window, cx)
-            }
+            Err(error) => self.report_failure(format!("The save dialog failed: {error}"), cx),
         }
     }
 
@@ -67,23 +65,23 @@ impl RunDriveApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(services) = self.services.clone() else {
+        let Some(services) = self.services() else {
             return;
         };
-        let Some(drive_id) = self.state.browser().drive_id().cloned() else {
+        if !self.state.browser().has_drive() {
             return;
-        };
+        }
         let destination = match LocalPath::new(path) {
             Ok(path) => path,
             Err(error) => {
-                self.report_failure(error.to_string(), window, cx);
+                self.report_failure(error.to_string(), cx);
                 return;
             }
         };
         let name = match ItemName::new(item.name()) {
             Ok(name) => name,
             Err(error) => {
-                self.report_failure(error.to_string(), window, cx);
+                self.report_failure(error.to_string(), cx);
                 return;
             }
         };
@@ -105,7 +103,6 @@ impl RunDriveApp {
             return;
         }
         let request = DownloadRequest {
-            drive_id,
             item_id: item.id().clone(),
             name,
             size: item.size(),
@@ -121,7 +118,7 @@ impl RunDriveApp {
     }
 
     pub(crate) fn prompt_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.services.is_none() {
+        if !self.is_connected() {
             return;
         }
         let Some(parent_id) = self.state.browser().upload_parent_id().cloned() else {
@@ -146,9 +143,7 @@ impl RunDriveApp {
                     this.enqueue_uploads(paths, parent_id, window, cx)
                 }
                 Ok(_) => {}
-                Err(error) => {
-                    this.report_failure(format!("The file picker failed: {error}"), window, cx)
-                }
+                Err(error) => this.report_failure(format!("The file picker failed: {error}"), cx),
             })
             .unwrap_or_else(|_| tracing::debug!("window closed before the file picker finished"));
         })
@@ -162,17 +157,16 @@ impl RunDriveApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(services) = self.services.clone() else {
+        let Some(services) = self.services() else {
             return;
         };
-        let Some(drive_id) = self.state.browser().drive_id().cloned() else {
+        if !self.state.browser().has_drive() {
             return;
-        };
+        }
         let plan = plan_uploads(paths);
         let queued = plan.uploads.len();
         for upload in plan.uploads {
             services.enqueue_upload(UploadRequest {
-                drive_id: drive_id.clone(),
                 parent_id: parent_id.clone(),
                 name: upload.name,
                 source: upload.source,
@@ -265,10 +259,7 @@ impl RunDriveApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(services) = self.services.clone() else {
-            return;
-        };
-        let Some(drive_id) = self.state.browser().drive_id().cloned() else {
+        let Some(services) = self.services() else {
             return;
         };
         let Some(parent_id) = self.state.browser().upload_parent_id().cloned() else {
@@ -277,7 +268,7 @@ impl RunDriveApp {
         let name = match upload_item_name(&raw_name) {
             Ok(name) => name,
             Err(error) => {
-                self.report_failure(format!("Invalid folder name: {error}"), window, cx);
+                self.report_failure(format!("Invalid folder name: {error}"), cx);
                 return;
             }
         };
@@ -293,7 +284,7 @@ impl RunDriveApp {
         self.sync_table(cx);
         self.spawn_actions(cx, async move {
             if let Err(error) = services
-                .create_folder(drive_id.clone(), parent_id.clone(), name.clone())
+                .create_folder(parent_id.clone(), name.clone())
                 .await
             {
                 return vec![UiAction::Browser(BrowserAction::LoadFailed {
@@ -301,7 +292,7 @@ impl RunDriveApp {
                     message: format!("Could not create {}: {error}", name.as_str()),
                 })];
             }
-            match services.refresh_folder(drive_id, Some(parent_id)).await {
+            match services.refresh_folder(Some(parent_id)).await {
                 Ok(page) => {
                     let next_page = page.next_page_token().cloned();
                     vec![UiAction::Browser(BrowserAction::LoadSucceeded {

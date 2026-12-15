@@ -7,7 +7,7 @@ use chrono::Utc;
 use rundrive_application::{
     AppResult, CancelToken, ChunkOutcome, DownloadSink, GraphGateway, ListChildrenRequest,
 };
-use rundrive_domain::{AppError, DriveId, ItemId, ItemName, PageToken, RefreshToken};
+use rundrive_domain::{AppError, ItemId, ItemName, PageToken, RefreshToken};
 use rundrive_infrastructure::auth::TokenRefresher;
 use rundrive_infrastructure::graph::GraphClient;
 use rundrive_infrastructure::token::TokenManager;
@@ -137,7 +137,7 @@ async fn get_default_drive_maps_the_quota_and_root_item() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/me/drive"))
-        .and(query_param("$select", "id,quota,owner"))
+        .and(query_param("$select", "quota"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "id": "drive-1",
             "driveType": "personal",
@@ -159,10 +159,9 @@ async fn get_default_drive_maps_the_quota_and_root_item() {
     let (client, _, _) = test_client(&server).await;
     let drive = client.get_default_drive().await.unwrap();
 
-    assert_eq!(drive.id().as_str(), "drive-1");
     assert_eq!(drive.root_item_id().as_str(), "root-item-1");
     assert_eq!(drive.quota().unwrap().total, 1000);
-    assert_eq!(drive.quota().unwrap().used, 250);
+    assert_eq!(drive.quota().unwrap().remaining, 750);
 }
 
 #[tokio::test]
@@ -220,7 +219,6 @@ async fn root_children_are_paginated_and_mapped_to_domain_items() {
     let (client, _, _) = test_client(&server).await;
     let page = client
         .list_children(rundrive_application::ListChildrenRequest {
-            drive_id: DriveId::new("drive-1").unwrap(),
             folder_id: None,
             page: None,
         })
@@ -235,14 +233,13 @@ async fn root_children_are_paginated_and_mapped_to_domain_items() {
 
     let second = client
         .list_children(rundrive_application::ListChildrenRequest {
-            drive_id: DriveId::new("drive-1").unwrap(),
             folder_id: None,
             page: page.next_page_token().cloned(),
         })
         .await
         .unwrap();
     assert_eq!(second.items()[0].name(), "second.pdf");
-    assert!(!second.has_more());
+    assert!(second.next_page_token().is_none());
 }
 
 #[tokio::test]
@@ -260,7 +257,6 @@ async fn item_children_uses_the_folder_scoped_endpoint() {
     let (client, _, _) = test_client(&server).await;
     let page = client
         .list_children(rundrive_application::ListChildrenRequest {
-            drive_id: DriveId::new("drive-1").unwrap(),
             folder_id: Some(ItemId::new("folder-1").unwrap()),
             page: None,
         })
@@ -395,7 +391,6 @@ async fn status_codes_map_to_typed_errors() {
     assert_eq!(
         client
             .create_folder(
-                &DriveId::new("drive-1").unwrap(),
                 &ItemId::new("folder-1").unwrap(),
                 &ItemName::new("Reports").unwrap(),
             )
@@ -424,7 +419,6 @@ async fn simple_upload_puts_the_content_and_parses_the_item() {
     let (client, _, _) = test_client(&server).await;
     let item = client
         .upload_small(
-            &DriveId::new("drive-1").unwrap(),
             &ItemId::new("folder-1").unwrap(),
             &ItemName::new("hello world.txt").unwrap(),
             b"hello".to_vec().into(),
@@ -462,10 +456,8 @@ async fn create_upload_session_posts_the_item_metadata() {
     let (client, _, _) = test_client(&server).await;
     let session = client
         .create_upload_session(
-            &DriveId::new("drive-1").unwrap(),
             &ItemId::new("folder-1").unwrap(),
             &ItemName::new("big.bin").unwrap(),
-            2000,
         )
         .await
         .unwrap();
@@ -599,7 +591,6 @@ async fn download_streams_to_the_sink() {
     };
     let bytes = client
         .download(
-            &DriveId::new("drive-1").unwrap(),
             &ItemId::new("file-1").unwrap(),
             &mut sink,
             &CancelToken::new(),
@@ -636,7 +627,6 @@ async fn download_follows_a_302_to_a_pre_authenticated_url() {
     };
     let bytes = client
         .download(
-            &DriveId::new("drive-1").unwrap(),
             &ItemId::new("file-1").unwrap(),
             &mut sink,
             &CancelToken::new(),
@@ -666,12 +656,7 @@ async fn download_cancellation_stops_the_stream() {
         aborted: false,
     };
     let result = client
-        .download(
-            &DriveId::new("drive-1").unwrap(),
-            &ItemId::new("file-1").unwrap(),
-            &mut sink,
-            &cancel,
-        )
+        .download(&ItemId::new("file-1").unwrap(), &mut sink, &cancel)
         .await;
 
     assert_eq!(result, Err(AppError::Cancelled));
@@ -697,7 +682,6 @@ async fn create_folder_posts_name_and_folder_facet() {
     let (client, _, _) = test_client(&server).await;
     let item = client
         .create_folder(
-            &DriveId::new("drive-1").unwrap(),
             &ItemId::new("parent-1").unwrap(),
             &ItemName::new("Reports").unwrap(),
         )
@@ -790,7 +774,6 @@ async fn download_is_not_attempted_when_the_token_is_missing() {
     assert_eq!(
         client
             .download(
-                &DriveId::new("drive-1").unwrap(),
                 &ItemId::new("file-1").unwrap(),
                 &mut sink,
                 &CancelToken::new()
@@ -891,7 +874,6 @@ async fn a_slow_body_is_not_cut_off_by_a_total_request_timeout() {
     let started = std::time::Instant::now();
     let bytes = client
         .download(
-            &DriveId::new("drive-1").unwrap(),
             &ItemId::new("file-1").unwrap(),
             &mut sink,
             &CancelToken::new(),
@@ -924,7 +906,6 @@ async fn an_idle_body_is_cut_off_by_the_read_timeout() {
 
     let result = client
         .download(
-            &DriveId::new("drive-1").unwrap(),
             &ItemId::new("file-1").unwrap(),
             &mut sink,
             &CancelToken::new(),
@@ -1047,7 +1028,6 @@ async fn an_untrusted_next_link_is_rejected_without_sending_a_request() {
 
     let result = client
         .list_children(ListChildrenRequest {
-            drive_id: DriveId::new("drive-1").unwrap(),
             folder_id: None,
             page: Some(PageToken::new("http://evil.example/next").unwrap()),
         })
@@ -1112,7 +1092,6 @@ async fn a_download_redirect_failure_does_not_leak_the_pre_authenticated_url() {
     let mut sink = recording_sink();
     let error = client
         .download(
-            &DriveId::new("drive-1").unwrap(),
             &ItemId::new("file-1").unwrap(),
             &mut sink,
             &CancelToken::new(),
