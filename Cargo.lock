@@ -6650,6 +6650,7 @@ name = "rundrive-application"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "chrono",
  "rundrive-domain",
  "tokio",
@@ -6669,6 +6670,7 @@ name = "rundrive-infrastructure"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "chrono",
  "directories",
  "flate2",

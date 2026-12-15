@@ -23,11 +23,7 @@ ksni.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-gpui-kit = { version = "0.13.0", default-features = false, features = [
-    "gpui-pre",
-    "component",
-    "assets",
-] }
+gpui-kit.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
