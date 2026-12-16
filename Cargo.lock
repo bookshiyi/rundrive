@@ -6631,17 +6631,16 @@ dependencies = [
 name = "rundrive"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "directories",
  "gpui-kit",
  "ksni",
- "reqwest 0.12.28",
  "rundrive-application",
  "rundrive-domain",
  "rundrive-infrastructure",
  "rundrive-ui",
  "tempfile",
  "tokio",
+ "toml 1.2.3+spec-1.1.0",
  "tracing",
 ]
 
@@ -6650,6 +6649,7 @@ name = "rundrive-application"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "chrono",
  "rundrive-domain",
  "tokio",
@@ -6669,6 +6669,7 @@ name = "rundrive-infrastructure"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "chrono",
  "directories",
  "flate2",
@@ -6682,7 +6683,7 @@ dependencies = [
  "self_update",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2 0.10.9",
  "tar",
  "tempfile",
  "thiserror 2.0.21",

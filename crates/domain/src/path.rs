@@ -77,7 +77,10 @@ impl ItemName {
                 reason: "must not end with a dot or space".to_string(),
             });
         }
-        let stem = self.0.split('.').next().unwrap_or(&self.0);
+        let stem = self
+            .0
+            .split_once('.')
+            .map_or(self.0.as_str(), |(stem, _)| stem);
         let upper = stem.to_ascii_uppercase();
         let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
             || (upper.len() == 4
@@ -97,87 +100,6 @@ impl ItemName {
 impl fmt::Display for ItemName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
-    }
-}
-
-/// Absolute remote path made of validated segments.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
-pub struct RemotePath {
-    segments: Vec<ItemName>,
-}
-
-impl RemotePath {
-    pub fn root() -> Self {
-        Self {
-            segments: Vec::new(),
-        }
-    }
-
-    pub fn parse(raw: &str) -> Result<Self, DomainError> {
-        if raw.is_empty() {
-            return Err(DomainError::InvalidValue {
-                field: "remote path",
-                reason: "must not be empty".to_string(),
-            });
-        }
-        if raw == "/" {
-            return Ok(Self::root());
-        }
-        if !raw.starts_with('/') {
-            return Err(DomainError::InvalidValue {
-                field: "remote path",
-                reason: "must be absolute".to_string(),
-            });
-        }
-        let trimmed = raw.trim_end_matches('/');
-        let mut segments = Vec::new();
-        for segment in trimmed.split('/').skip(1) {
-            segments.push(ItemName::new(segment)?);
-        }
-        Ok(Self { segments })
-    }
-
-    pub fn from_segments(segments: Vec<ItemName>) -> Self {
-        Self { segments }
-    }
-
-    pub fn is_root(&self) -> bool {
-        self.segments.is_empty()
-    }
-
-    pub fn segments(&self) -> &[ItemName] {
-        &self.segments
-    }
-
-    pub fn child(&self, name: &ItemName) -> Self {
-        let mut segments = self.segments.clone();
-        segments.push(name.clone());
-        Self { segments }
-    }
-
-    pub fn parent(&self) -> Option<Self> {
-        if self.is_root() {
-            return None;
-        }
-        let mut segments = self.segments.clone();
-        segments.pop();
-        Some(Self { segments })
-    }
-
-    pub fn name(&self) -> Option<&ItemName> {
-        self.segments.last()
-    }
-}
-
-impl fmt::Display for RemotePath {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.segments.is_empty() {
-            return f.write_str("/");
-        }
-        for segment in &self.segments {
-            write!(f, "/{segment}")?;
-        }
-        Ok(())
     }
 }
 
@@ -202,10 +124,6 @@ impl LocalPath {
 
     pub fn into_path_buf(self) -> PathBuf {
         self.0
-    }
-
-    pub fn file_name(&self) -> Option<&str> {
-        self.0.file_name().and_then(|name| name.to_str())
     }
 
     /// Returns the unique sibling path used for streaming a download, e.g.

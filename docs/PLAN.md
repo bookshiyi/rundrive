@@ -1,7 +1,7 @@
 # RunDrive — Architecture & MVP Plan
 
-Status: active
-Last updated: 2026-12-13
+Status: implemented (MVP); architecture converged 2026-12-15
+Last updated: 2026-12-15
 
 ## 1. Product decisions
 
@@ -49,28 +49,33 @@ Why:
 - `gpui-pre` explicitly enables the GPUI engine and its platform crates;
 - `component` and `assets` provide the styled component library and icons.
 
-Verify with:
+Verify with the same assertion CI runs:
 
 ```bash
-cargo tree -e features | grep -E 'gpui-pre-linux|x11|wayland'
+tree="$(cargo tree -e features -i gpui-pre-linux --locked)"
+grep -q 'gpui-pre-linux feature "wayland"' <<<"$tree"
+! grep -q 'gpui-pre-linux feature "x11"' <<<"$tree"
 ```
 
-Expected: Wayland backend present, no `x11` feature.
+Expected: the Wayland backend feature is present and `gpui-pre-linux` has no
+`x11` feature. A placeholder `x11` config feature on `gpui-pre` itself is not a
+backend selection and is ignored by this check.
 
 ### Linux build dependencies (Arch / Ubuntu equivalent)
 
 Arch:
 
 ```bash
-sudo pacman -S --needed base-devel pkgconf fontconfig wayland libxkbcommon \
-  vulkan-icd-loader
+sudo pacman -S --needed base-devel pkgconf clang cmake lld fontconfig \
+  wayland libxkbcommon vulkan-icd-loader
 ```
 
-Ubuntu/Debian:
+Ubuntu/Debian (the same set CI installs):
 
 ```bash
-sudo apt install -y build-essential pkg-config libfontconfig-dev \
-  libwayland-dev libxkbcommon-dev libvulkan1
+sudo apt install -y build-essential pkg-config clang libclang-dev cmake lld \
+  libwayland-dev libxkbcommon-dev libfontconfig1-dev libfreetype-dev \
+  libvulkan-dev
 ```
 
 Runtime: a working Vulkan or OpenGL driver; `xdg-desktop-portal` plus a desktop portal backend for file dialogs.
@@ -86,7 +91,9 @@ Plan C gives a useful product quickly:
 - upload files into a folder;
 - keep the architecture ready for a later sync engine.
 
-The clean architecture keeps `SyncService` as a future application service rather than baking sync assumptions into the UI or Graph layer.
+Sync is not modeled now; no empty `SyncService` placeholder exists. A future
+engine can be added as a new application service without changing the UI or the
+Graph boundary.
 
 ## 4. Clean architecture layout
 
@@ -123,18 +130,21 @@ Hard rules:
 ## 5. Domain model (MVP)
 
 ```text
-AccountId, DriveId, ItemId        # newtypes
-Account { id, display_name, account_type, tenant_id }
-Drive { id, drive_type, quota_total, quota_used }
-DriveItem {
-  id, parent_id, name, is_folder,
-  size, etag, ctag, mtime, web_url,
-}
-RemotePath, LocalPath
+AccountId, ItemId                 # newtypes
+Account { id, display_name }
+Drive { root_item_id, quota }
+DriveQuota { total, remaining }
+DriveItem { id, name, kind, size, mtime }
+ItemName, LocalPath
 Transfer { id, item_id, direction, state, bytes_done, bytes_total }
-TransferState = Queued | Running | Paused | Failed | Done | Cancelled
+TransferState = Queued | Running | Failed | Done | Cancelled
 AppError / DomainError
 ```
+
+The MVP is single-account and single-default-drive, so the account type, tenant,
+and remote drive id are protocol constants rather than domain state. Every Graph
+request addresses `/me/drive`; the root item id is the only identity uploads and
+folder requests need.
 
 For the remote browser, the domain also needs a small `FolderPage` value:
 
@@ -142,7 +152,8 @@ For the remote browser, the domain also needs a small `FolderPage` value:
 FolderPage { items, next_page_token }
 ```
 
-`next_page_token` is the opaque `@odata.nextLink` URL. Keep it out of the domain if possible by representing it as `PageToken(String)`.
+`next_page_token` is the opaque `@odata.nextLink` URL, represented as
+`PageToken(String)`.
 
 ## 6. Application ports
 
@@ -152,22 +163,24 @@ Keep the port surface small. These are the only external boundaries for MVP:
 trait GraphGateway {
     async fn get_me(&self) -> Result<UserProfile>;
     async fn get_default_drive(&self) -> Result<Drive>;
-    async fn list_children(&self, drive_id, folder_id, page: Option<PageToken>)
+    async fn list_children(&self, request: ListChildrenRequest)
         -> Result<FolderPage>;
-    async fn download(&self, drive_id, item_id, sink) -> Result<DownloadResult>;
-    async fn upload_small(&self, drive_id, parent_id, name, reader, size)
+    async fn download(&self, item_id, sink: &mut dyn DownloadSink, cancel)
+        -> Result<u64>;
+    async fn upload_small(&self, parent_id, name, data: Bytes)
         -> Result<DriveItem>;
-    async fn create_upload_session(&self, drive_id, parent_id, name, size)
+    async fn create_upload_session(&self, parent_id, name)
         -> Result<UploadSession>;
-    async fn upload_chunk(&self, session, offset, bytes) -> Result<ChunkResult>;
+    async fn upload_chunk(&self, session, offset, total, data: Bytes)
+        -> Result<ChunkOutcome>;
     async fn cancel_upload_session(&self, session) -> Result<()>;
-    async fn create_folder(&self, drive_id, parent_id, name) -> Result<DriveItem>;
+    async fn create_folder(&self, parent_id, name) -> Result<DriveItem>;
 }
 
 trait SecretStore {
     async fn save_refresh_token(&self, account_id, token) -> Result<()>;
-    async fn load_refresh_token(&self, account_id) -> Result<Option<String>>;
-    async fn delete_refresh_token(&self, account_id) -> Result<()>;
+    async fn load_refresh_token(&self, account_id) -> Result<Option<RefreshToken>>;
+    async fn clear_refresh_tokens(&self) -> Result<()>;
 }
 
 trait AccountStore {
@@ -176,14 +189,21 @@ trait AccountStore {
     async fn clear(&self) -> Result<()>;
 }
 
-trait EventSink {
-    fn emit(&self, event: AppEvent);
-}
-
+trait EventSink { fn emit(&self, event: AppEvent); }
 trait Clock { fn now(&self) -> DateTime<Utc>; }
 ```
 
-Use `async-trait` if the trait must be used as `dyn`. If a port never needs dynamic dispatch, prefer native `async fn` in traits to reduce dependencies.
+Additional ports: `LocalFileStore` (download sinks / upload sources),
+`TaskSpawner` and `Timer` (executor/timer injection for the queue), and
+`UpdateGateway` (in-app updates).
+
+`AppEvent` carries only asynchronous transfer facts (`TransferUpdated`,
+`TransferQueueChanged`). Sign-in, restore, drive load, and sign-out return their
+results directly from their use cases; there is no second event copy of those
+facts.
+
+All ports are used through `dyn`, so `async-trait` is required for the async
+ones.
 
 ## 7. Use cases
 
@@ -195,19 +215,23 @@ LoadDrive
 ListFolder
 RefreshFolder
 DownloadFile
-UploadFiles
+UploadFile
 CreateFolder
-CancelTransfer
-RetryTransfer
+TransferIdFactory
 ```
 
-`TransferService` owns the transfer queue. It should be a single actor/task:
+`TransferQueue` owns transfer state and scheduling behind one mutex; it is not a
+separate async actor:
 
-- commands come in through an `mpsc` channel;
+- `enqueue_*`, `cancel_transfer`, `retry_transfer`, `clear_finished`,
+  `set_paused`, `status`, and `transfers` are plain synchronous commands;
+- work is spawned through the injected `TaskSpawner`;
 - progress and completion go out through `EventSink`;
-- concurrency limit starts at 4;
-- retries use bounded exponential backoff with jitter;
-- 429/503/509 pauses the queue and honors `Retry-After`.
+- concurrency limit is 3 for the MVP;
+- 429/5xx pauses the queue and honors `Retry-After`; busy failures are
+  auto-requeued up to 3 times (no general exponential backoff yet);
+- a large upload retries a rate-limited chunk in place, so the session and its
+  committed bytes survive a throttle.
 
 The UI never owns a `reqwest::Client` or a token.
 
@@ -243,8 +267,9 @@ Centralize all URLs in `infrastructure::graph::endpoints`. Never scatter strings
 Endpoints for MVP:
 
 ```text
-GET  /v1.0/me?$select=id,displayName,userPrincipalName
-GET  /v1.0/me/drive?$select=id,driveType,quota,owner
+GET  /v1.0/me?$select=id,displayName
+GET  /v1.0/me/drive?$select=quota
+GET  /v1.0/me/drive/root?$select=id                         # root item id
 GET  /v1.0/me/drive/root/children?$select=...&$top=200
 GET  /v1.0/me/drive/items/{item-id}/children?$select=...&$top=200
 GET  /v1.0/me/drive/items/{item-id}/content
@@ -257,12 +282,12 @@ POST /v1.0/me/drive/items/{parent-id}/children            # create folder
 Use `$select` to limit payloads:
 
 ```text
-id,name,size,lastModifiedDateTime,eTag,cTag,folder,file,parentReference,webUrl
+id,name,size,lastModifiedDateTime,folder
 ```
 
-Use `@odata.nextLink` as the opaque page token. Do not construct pagination URLs by hand.
+Use `@odata.nextLink` as the opaque page token. Do not construct pagination URLs by hand. A page link is followed only when its scheme, host, and port match the configured Graph base URL, so a bearer token is never sent to another host.
 
-For downloads, follow the 302 to the pre-authenticated URL or use `@microsoft.graph.downloadUrl`. Always tolerate both 302 and direct 200 responses because Microsoft is retiring pre-authenticated URLs in 2027. Personal accounts are not affected, but the abstraction should be ready.
+For downloads, follow the 302 to the pre-authenticated URL or use the direct 200 body. Personal accounts are not affected by the 2027 pre-authenticated URL retirement, but both responses are handled.
 
 For large uploads:
 
@@ -278,11 +303,11 @@ For large uploads:
 
 Use one `reqwest::Client` with:
 
-- rustls TLS;
+- rustls TLS and HTTPS-only requests (no cleartext downgrade);
 - connection pooling;
-- sane timeouts;
-- `User-Agent: RunDrive/<version>`;
-- request-id logging.
+- a 30 s connect timeout and a 60 s read/idle timeout, with **no total
+  request timeout** so a long download can stream for hours;
+- `User-Agent: RunDrive/<version>`.
 
 All HTTP work runs on a dedicated Tokio runtime in a background thread. GPUI has its own executors and is not a Tokio reactor. Bridge through channels.
 
@@ -290,7 +315,7 @@ All HTTP work runs on a dedicated Tokio runtime in a background thread. GPUI has
 
 Use `oo7` for Secret Service / Flatpak portal support:
 
-- service: `io.github.bookshiyi.RunDrive`;
+- service: `io.github.bookshiyi.rundrive`;
 - attribute: `account=<account-id>`;
 - label: `RunDrive OneDrive refresh token`;
 - store only the refresh token; access token in memory.
@@ -299,7 +324,9 @@ If `oo7` integration causes trouble, fall back to `keyring` 4.x with the Linux n
 
 ### 8.5 Persistence
 
-For Plan C, a full SQLite state database is not required. Keep a small JSON `account.json` under XDG config/data with non-secret account metadata, and store the refresh token in Secret Service.
+For Plan C, a full SQLite state database is not required. Keep a small JSON
+`account.json` under XDG data with the account id and display name, and store the
+refresh token in Secret Service.
 
 Implement `AccountStore` as `JsonAccountStore` now. A future `SqliteAccountStore`/sync store can replace it without touching the UI.
 
@@ -308,18 +335,15 @@ Use `directories` or `xdg` to resolve:
 ```text
 config: ~/.config/rundrive
 data:   ~/.local/share/rundrive
-cache:  ~/.cache/rundrive
 logs:   ~/.local/state/rundrive/logs
 ```
 
-Config file `config.toml` supports:
+`config.toml` under the XDG config directory only stores UI settings such as the
+theme.
 
-```toml
-client_id = "..."          # optional override; default baked-in public client id
-tenant = "consumers"       # consumers | common | tenant-id
-```
-
-The default client id is public and safe to ship. Document how open-source users can register their own.
+The Microsoft registration is source configuration in `config/app.toml`,
+compiled into the binary with `include_str!`; it is never read from the user's
+config directory or environment.
 
 ## 9. UI plan (GPUI Kit)
 
@@ -336,19 +360,20 @@ Use GPUI Kit components rather than hand-rolling controls.
 
 2. **Main shell**
    - sidebar: My files, Transfers; account/avatar opens Settings; no sidebar Sign out or Quit;
-   - toolbar: back/up, breadcrumb, refresh, upload, new folder;
-   - content: file/folder table or list;
-   - right/bottom panel or dialog: transfer queue;
-   - status bar: connection state, active transfers, last error.
+   - toolbar: up, breadcrumb, refresh, download, upload, new folder, search;
+   - content: virtualised file/folder table;
+   - status bar: account, quota, active transfers, last error.
 
-3. **Transfer queue**
-   - filename, direction, progress, speed (optional), cancel/retry;
-   - completed items can be cleared.
+3. **Transfers screen**
+   - filename, direction, progress percentage, cancel/retry;
+   - queue pause/resume and rate-limit state;
+   - completed/cancelled rows can be cleared; failed rows remain retryable.
 
 4. **Settings**
    - account, theme, about;
    - sign out;
-   - no client-id information is displayed in the GUI; configuration is via `config.toml`/`RUNDRIVE_CLIENT_ID` only.
+   - no client-id information is displayed or configurable in the GUI; the
+     registration is compiled into the binary.
 
 5. **Tray**
    - “Show RunDrive”
@@ -358,28 +383,36 @@ Use GPUI Kit components rather than hand-rolling controls.
 
 ### State and async patterns
 
-- Use `Entity<AppState>` / view models; call `cx.notify()` after updates.
+- `RunDriveApp` is the root `Entity`; pure `UiState` reducers own screen state and
+  are unit-tested without GPUI.
 - `cx.spawn` for foreground tasks that await channel messages and update entities.
-- `cx.background_spawn` for CPU work only.
+- Backend work runs on the injected `TaskSpawner` and returns `UiAction`s over a
+  channel; call `cx.notify()` after applying them.
 - Never block the UI thread on HTTP, keyring, or file IO.
-- Map domain/application read models to UI row types; do not render raw Graph DTOs.
+- The UI reads domain/application view models only; Graph DTOs stay in
+  infrastructure.
 
 ### File dialogs
 
-Use GPUI's platform file dialog APIs (`prompt_for_paths`, `prompt_for_new_path`). On Linux these use the XDG desktop portal. If the pinned `gpui-pre` API differs, wrap it in `ui::platform::FileDialog` and use `ashpd` directly as a fallback.
+Use GPUI's platform file dialog APIs (`prompt_for_paths`, `prompt_for_new_path`)
+directly. On Linux these use the XDG desktop portal; there is no separate
+dialog wrapper.
 
 ## 10. Error handling and UX
 
-- Every network call has a user-visible failure path: toast + retry.
+- Every failure has exactly one in-place surface: the session/onboarding error,
+  the folder error banner, the queue error line, or the settings/update status.
+  There is no second generic error toast that duplicates the same message.
 - Distinguish:
   - auth expired/revoked -> sign-in again;
+  - invalid client/scope/request -> configuration error, not a sign-in loop;
   - 403 -> permission/admin message;
   - 404 -> item no longer exists, refresh folder;
-  - 429/503/509 -> “busy, retrying in …”;
+  - 429/5xx -> “busy, retrying in …”;
   - 507 -> quota exceeded;
   - network offline -> retry later.
-- Log request-id and endpoint on failure; never log tokens.
-- Cancellation must be cooperative and leave no half-written target file.
+- Never log tokens, authorization codes, or pre-authenticated URLs.
+- Cancellation is cooperative and leaves no half-written target file.
 
 ## 11. Security
 
@@ -390,7 +423,9 @@ Use GPUI's platform file dialog APIs (`prompt_for_paths`, `prompt_for_new_path`)
 - Do not log tokens, authorization codes, or full download URLs.
 - Sanitize remote names before using them in local paths (even on download, the save dialog supplies the path; still validate).
 - Limit file sizes and stream to disk; do not load large files into memory.
-- Use `rustls`; keep dependencies audited (`cargo-deny` in CI later).
+- Use `rustls` and enforce HTTPS-only requests.
+- Crate-dependency boundaries are enforced by `crates/app/tests/architecture.rs`.
+- `cargo-deny` (advisories/licenses/duplicates) is not wired up yet.
 
 ## 12. Testing strategy (TDD)
 
@@ -398,31 +433,24 @@ Development is test-driven: write a failing test first, implement the smallest c
 
 - Domain unit tests: path/name handling, transfer state transitions, pagination token wrapper.
 - Application tests with fake ports: sign-in restore, list/refresh, upload/download dispatch, cancellation, auth-expired, and error paths.
-- Infrastructure contract tests with `wiremock` (or `httpmock`):
+- Infrastructure contract tests with `wiremock`:
   - children page with `@odata.nextLink`;
-  - 401 then refresh;
-  - 429 with `Retry-After`;
-  - upload session create/chunk/complete/cancel;
-  - 404 upload session restart.
-- Filesystem tests with `tempfile`: `.partial` writes and atomic rename.
-- UI: test view-model/state reduction where possible; add a GPUI Kit smoke test for startup. Do not pixel-test the UI.
+  - 401 then one refresh, including concurrent single-flight;
+  - 429 with `Retry-After` and 5xx mapping;
+  - upload session create/chunk/complete/cancel, 416 resume, 404 restart;
+  - untrusted paging links and pre-authenticated URL redaction.
+- Filesystem tests with `tempfile`: `.partial` writes, atomic rename, abort, and
+  the closed-sink state machine.
+- UI: pure reducer tests plus headless GPUI smoke renders. Do not pixel-test.
+- Architecture fitness tests assert crate dependency direction and the
+  Wayland-only `gpui-kit` feature set.
 - Async tests: `#[tokio::test]`.
-- Optional manual integration test against a real personal OneDrive test account, ignored by default. Never commit tokens.
-- Update `docs/PROGRESS.md` with red→green→refactor notes and the test names that cover each feature.
+- Optional manual integration test against a real personal OneDrive account,
+  ignored by default. Never commit tokens.
+- Current red→green detail lives in `docs/HISTORY.md`; status and gaps live in
+  `docs/PROGRESS.md`.
 
-## 13. Implementation order
-
-1. **Spike**: compile a Wayland-only `gpui-kit` hello world; verify no x11; open a file dialog; confirm `oo7` works.
-2. **Workspace skeleton**: five crates, shared error/result types, CI-friendly formatting.
-3. **OAuth + account**: sign in, token persistence, restore, sign out.
-4. **Graph read**: drive + children + pagination; in-memory folder cache.
-5. **UI browser**: onboarding, shell, breadcrumb, file table, refresh.
-6. **Download**: save dialog, queue, progress, cancel/retry, atomic write.
-7. **Upload**: file picker, simple upload, session upload, progress, cancel/retry, create folder.
-8. **Tray + settings + polish**: tray actions, about, error toasts, logging.
-9. **Verification**: fmt, clippy, tests, manual Wayland run, update progress docs.
-
-## 14. Non-goals / future phases
+## 13. Non-goals / future phases
 
 Future, not in this MVP:
 
@@ -434,7 +462,11 @@ Future, not in this MVP:
 - shared folders;
 - multiple accounts;
 - sharing links, versions, recycle bin;
-- autostart, auto-update;
+- autostart;
 - Windows/macOS.
+
+Shipped after the MVP: in-app updates from a static GitHub release manifest
+(`self_update`, SHA-256 verification, binary replacement, restart). See
+`docs/PROGRESS.md`.
 
 The clean architecture leaves room for these via new application services and infrastructure implementations, without rewriting the UI or domain.

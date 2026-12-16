@@ -1,22 +1,33 @@
-use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
+use async_trait::async_trait;
 use rundrive_application::{AppResult, DownloadSink};
 use rundrive_domain::{AppError, LocalPath, TransferId};
+use tokio::fs::{File, OpenOptions};
+use tokio::io::{AsyncWriteExt, BufWriter};
+
+enum SinkState {
+    Open(BufWriter<File>),
+    Committed,
+    Aborted,
+}
 
 /// Downloads are streamed into a transfer-unique partial file and only renamed
 /// after a successful `finish`. `abort` and `Drop` remove only that transfer's
 /// partial file, so two downloads to the same destination cannot corrupt each
 /// other.
+///
+/// The state machine is explicit: a sink is writable only while open, and a
+/// second `finish` after commit or abort is an error rather than a silent
+/// success. `abort` itself is idempotent.
 pub struct PartialFile {
     destination: PathBuf,
     partial: PathBuf,
-    writer: Option<BufWriter<File>>,
+    state: SinkState,
 }
 
 impl PartialFile {
-    pub fn create(destination: &Path, transfer_id: &TransferId) -> AppResult<Self> {
+    pub async fn create(destination: &Path, transfer_id: &TransferId) -> AppResult<Self> {
         let destination = LocalPath::new(destination.to_path_buf())?;
         let partial = destination.partial_path_for(transfer_id)?;
         let file = OpenOptions::new()
@@ -24,65 +35,76 @@ impl PartialFile {
             .create(true)
             .truncate(true)
             .open(&partial)
+            .await
             .map_err(|error| {
                 AppError::Io(format!("could not create {}: {error}", partial.display()))
             })?;
         Ok(Self {
             destination: destination.into_path_buf(),
             partial,
-            writer: Some(BufWriter::new(file)),
+            state: SinkState::Open(BufWriter::new(file)),
         })
-    }
-
-    pub fn partial_path(&self) -> &Path {
-        &self.partial
     }
 }
 
-impl rundrive_application::DownloadSink for PartialFile {
-    fn write_chunk(&mut self, chunk: &[u8]) -> AppResult<()> {
-        let writer = self
-            .writer
-            .as_mut()
-            .ok_or_else(|| AppError::Io("download target is already closed".to_string()))?;
+#[async_trait]
+impl DownloadSink for PartialFile {
+    async fn write_chunk(&mut self, chunk: &[u8]) -> AppResult<()> {
+        let SinkState::Open(writer) = &mut self.state else {
+            return Err(AppError::Io(
+                "download target is already closed".to_string(),
+            ));
+        };
         writer
             .write_all(chunk)
+            .await
             .map_err(|error| AppError::Io(error.to_string()))
     }
 
-    fn finish(&mut self) -> AppResult<()> {
-        let Some(mut writer) = self.writer.take() else {
-            return Ok(());
+    async fn finish(&mut self) -> AppResult<()> {
+        let mut writer = match std::mem::replace(&mut self.state, SinkState::Aborted) {
+            SinkState::Open(writer) => writer,
+            other => {
+                // Preserve Committed/Aborted; a rejected second finish must not
+                // silently turn a committed sink back into an aborted one.
+                self.state = other;
+                return Err(AppError::Io(
+                    "download target is already closed".to_string(),
+                ));
+            }
         };
-        let flushed = writer
-            .flush()
-            .map_err(|error| AppError::Io(error.to_string()))
-            .and_then(|_| {
-                writer
-                    .get_ref()
-                    .sync_all()
-                    .map_err(|error| AppError::Io(error.to_string()))
-            });
+        let flushed = match writer.flush().await {
+            Ok(()) => writer.get_ref().sync_all().await,
+            Err(error) => Err(error),
+        };
         drop(writer);
-        let result = flushed.and_then(|_| {
-            std::fs::rename(&self.partial, &self.destination).map_err(|error| {
-                AppError::Io(format!(
-                    "could not commit {}: {error}",
-                    self.destination.display()
-                ))
-            })
-        });
+        let result = match flushed {
+            Ok(()) => tokio::fs::rename(&self.partial, &self.destination)
+                .await
+                .map_err(|error| {
+                    AppError::Io(format!(
+                        "could not commit {}: {error}",
+                        self.destination.display()
+                    ))
+                }),
+            Err(error) => Err(AppError::Io(error.to_string())),
+        };
         if result.is_ok() {
-            sync_parent(&self.destination);
+            self.state = SinkState::Committed;
+            sync_parent(&self.destination).await;
         } else {
-            let _ = std::fs::remove_file(&self.partial);
+            let _ = tokio::fs::remove_file(&self.partial).await;
         }
         result
     }
 
-    fn abort(&mut self) {
-        self.writer.take();
-        if let Err(error) = std::fs::remove_file(&self.partial)
+    async fn abort(&mut self) {
+        if !matches!(self.state, SinkState::Open(_)) {
+            return;
+        }
+        // Dropping the writer closes the handle before the unlink on Linux.
+        self.state = SinkState::Aborted;
+        if let Err(error) = tokio::fs::remove_file(&self.partial).await
             && error.kind() != std::io::ErrorKind::NotFound
         {
             tracing::warn!(
@@ -96,16 +118,29 @@ impl rundrive_application::DownloadSink for PartialFile {
 
 impl Drop for PartialFile {
     fn drop(&mut self) {
-        if self.writer.is_some() {
-            self.abort();
+        if matches!(self.state, SinkState::Open(_)) {
+            // `Drop` cannot await. Prefer the runtime so a dropped sink does not
+            // block a worker; fall back to a synchronous unlink off-runtime.
+            self.state = SinkState::Aborted;
+            let partial = self.partial.clone();
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => {
+                    handle.spawn(async move {
+                        let _ = tokio::fs::remove_file(partial).await;
+                    });
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_file(&self.partial);
+                }
+            }
         }
     }
 }
 
-fn sync_parent(path: &Path) {
+async fn sync_parent(path: &Path) {
     if let Some(parent) = path.parent()
-        && let Ok(dir) = File::open(parent)
+        && let Ok(dir) = File::open(parent).await
     {
-        let _ = dir.sync_all();
+        let _ = dir.sync_all().await;
     }
 }

@@ -8,9 +8,7 @@ use rundrive_application::{
     AppResult, CancelToken, ChunkOutcome, DownloadSink, GraphGateway, ListChildrenRequest,
     UploadSession,
 };
-use rundrive_domain::{
-    AppError, Drive, DriveId, DriveItem, FolderPage, ItemId, ItemName, UserProfile,
-};
+use rundrive_domain::{AppError, Drive, DriveItem, FolderPage, ItemId, ItemName, UserProfile};
 use url::Url;
 
 use crate::auth::TokenRefresher;
@@ -27,7 +25,7 @@ pub struct GraphClient {
     http: reqwest::Client,
     tokens: Arc<TokenManager>,
     refresher: Arc<dyn TokenRefresher>,
-    base_url: String,
+    base: Url,
 }
 
 impl GraphClient {
@@ -35,14 +33,22 @@ impl GraphClient {
         http: reqwest::Client,
         tokens: Arc<TokenManager>,
         refresher: Arc<dyn TokenRefresher>,
-        base_url: impl Into<String>,
-    ) -> Self {
-        Self {
+        base_url: impl AsRef<str>,
+    ) -> AppResult<Self> {
+        let base_url = base_url.as_ref().trim_end_matches('/');
+        let base = Url::parse(base_url).map_err(|_| {
+            AppError::Configuration("the Graph base URL is not a valid URL".to_string())
+        })?;
+        Ok(Self {
             http,
             tokens,
             refresher,
-            base_url: base_url.into().trim_end_matches('/').to_string(),
-        }
+            base,
+        })
+    }
+
+    fn base_url(&self) -> &str {
+        self.base.as_str().trim_end_matches('/')
     }
 
     async fn send_authorized<F>(&self, build: F) -> AppResult<reqwest::Response>
@@ -83,14 +89,11 @@ impl GraphClient {
     /// names, so the scheme, host, and port must match the configured Graph
     /// base before a request is sent.
     fn ensure_trusted_page_url(&self, url: &str) -> AppResult<()> {
-        let base = Url::parse(&self.base_url).map_err(|_| {
-            AppError::Configuration("the configured Graph base URL is not a valid URL")
-        })?;
         let page = Url::parse(url)
             .map_err(|_| AppError::Protocol("the paging link is not a valid URL".to_string()))?;
-        let trusted = page.scheme() == base.scheme()
-            && page.host_str() == base.host_str()
-            && page.port_or_known_default() == base.port_or_known_default();
+        let trusted = page.scheme() == self.base.scheme()
+            && page.host_str() == self.base.host_str()
+            && page.port_or_known_default() == self.base.port_or_known_default();
         if trusted {
             Ok(())
         } else {
@@ -105,7 +108,7 @@ impl GraphClient {
 #[async_trait]
 impl GraphGateway for GraphClient {
     async fn get_me(&self) -> AppResult<UserProfile> {
-        let url = endpoints::me(&self.base_url);
+        let url = endpoints::me(self.base_url());
         let response = self
             .send_authorized(|| {
                 self.http
@@ -118,7 +121,7 @@ impl GraphGateway for GraphClient {
     }
 
     async fn get_default_drive(&self) -> AppResult<Drive> {
-        let url = endpoints::drive(&self.base_url);
+        let url = endpoints::drive(self.base_url());
         let response = self
             .send_authorized(|| {
                 self.http
@@ -130,7 +133,7 @@ impl GraphGateway for GraphClient {
 
         // A separate root request is more stable than nested `$expand`
         // projection syntax across Graph versions.
-        let root_url = endpoints::default_drive_root(&self.base_url);
+        let root_url = endpoints::default_drive_root(self.base_url());
         let root_response = self
             .send_authorized(|| {
                 self.http
@@ -151,8 +154,8 @@ impl GraphGateway for GraphClient {
             }
             None => {
                 let url = match &request.folder_id {
-                    Some(folder_id) => endpoints::item_children(&self.base_url, folder_id),
-                    None => endpoints::root_children(&self.base_url),
+                    Some(folder_id) => endpoints::item_children(self.base_url(), folder_id),
+                    None => endpoints::root_children(self.base_url()),
                 };
                 self.send_authorized(|| {
                     self.http.get(&url).query(&[
@@ -169,7 +172,6 @@ impl GraphGateway for GraphClient {
 
     async fn download(
         &self,
-        _drive_id: &DriveId,
         item_id: &ItemId,
         sink: &mut dyn DownloadSink,
         cancel: &CancelToken,
@@ -177,7 +179,7 @@ impl GraphGateway for GraphClient {
         if cancel.is_cancelled() {
             return Err(AppError::Cancelled);
         }
-        let url = endpoints::item_content(&self.base_url, item_id);
+        let url = endpoints::item_content(self.base_url(), item_id);
         let response = self.send_authorized(|| self.http.get(&url)).await?;
 
         let mut stream = response.bytes_stream();
@@ -187,7 +189,7 @@ impl GraphGateway for GraphClient {
                 return Err(AppError::Cancelled);
             }
             let chunk = chunk.map_err(map_reqwest)?;
-            sink.write_chunk(&chunk)?;
+            sink.write_chunk(&chunk).await?;
             written += chunk.len() as u64;
         }
         Ok(written)
@@ -195,12 +197,11 @@ impl GraphGateway for GraphClient {
 
     async fn upload_small(
         &self,
-        _drive_id: &DriveId,
         parent_id: &ItemId,
         name: &ItemName,
-        data: Vec<u8>,
+        data: bytes::Bytes,
     ) -> AppResult<DriveItem> {
-        let url = endpoints::simple_upload(&self.base_url, parent_id, name);
+        let url = endpoints::simple_upload(self.base_url(), parent_id, name);
         let response = self
             .send_authorized(|| {
                 self.http
@@ -218,12 +219,10 @@ impl GraphGateway for GraphClient {
 
     async fn create_upload_session(
         &self,
-        _drive_id: &DriveId,
         parent_id: &ItemId,
         name: &ItemName,
-        _total_bytes: u64,
     ) -> AppResult<UploadSession> {
-        let url = endpoints::create_upload_session(&self.base_url, parent_id, name);
+        let url = endpoints::create_upload_session(self.base_url(), parent_id, name);
         let body = serde_json::json!({
             "item": {
                 "@microsoft.graph.conflictBehavior": "rename",
@@ -242,10 +241,15 @@ impl GraphGateway for GraphClient {
         session: &UploadSession,
         offset: u64,
         total_bytes: u64,
-        data: &[u8],
+        data: bytes::Bytes,
     ) -> AppResult<ChunkOutcome> {
+        if data.is_empty() {
+            return Err(AppError::Protocol(
+                "upload chunk must not be empty".to_string(),
+            ));
+        }
         let end = offset
-            .checked_add(data.len().saturating_sub(1) as u64)
+            .checked_add(data.len() as u64 - 1)
             .ok_or_else(|| AppError::Protocol("chunk offset overflow".to_string()))?;
         let content_range = format!("bytes {offset}-{end}/{total_bytes}");
         let request = self
@@ -253,9 +257,8 @@ impl GraphGateway for GraphClient {
             .put(session.expose_url())
             .header(CONTENT_RANGE, content_range)
             .header(CONTENT_TYPE, "application/octet-stream")
-            .body(data.to_vec());
+            .body(data);
         let response = request.send().await.map_err(map_reqwest)?;
-
         match response.status() {
             StatusCode::NOT_FOUND => Err(AppError::UploadSessionExpired),
             // A 416 means the offset this client sent is no longer where the
@@ -283,12 +286,7 @@ impl GraphGateway for GraphClient {
                 let dto: ItemDto = decode_json(response).await?;
                 Ok(ChunkOutcome::Complete(dto.into_domain()?))
             }
-            _ => {
-                check_status(response).await?;
-                Err(AppError::Protocol(
-                    "unexpected upload chunk response".to_string(),
-                ))
-            }
+            _ => Err(error_from_response(response).await),
         }
     }
 
@@ -305,13 +303,8 @@ impl GraphGateway for GraphClient {
         check_status(response).await.map(|_| ())
     }
 
-    async fn create_folder(
-        &self,
-        _drive_id: &DriveId,
-        parent_id: &ItemId,
-        name: &ItemName,
-    ) -> AppResult<DriveItem> {
-        let url = endpoints::create_folder(&self.base_url, parent_id);
+    async fn create_folder(&self, parent_id: &ItemId, name: &ItemName) -> AppResult<DriveItem> {
+        let url = endpoints::create_folder(self.base_url(), parent_id);
         let body = serde_json::json!({
             "name": name.as_str(),
             "folder": {},
@@ -336,19 +329,19 @@ async fn check_status(response: reqwest::Response) -> AppResult<reqwest::Respons
     if response.status().is_success() {
         return Ok(response);
     }
+    Err(error_from_response(response).await)
+}
+
+async fn error_from_response(response: reqwest::Response) -> AppError {
     let status = response.status();
     let retry_after = response
         .headers()
         .get(RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
-    let detail = graph_error_detail(response).await;
 
     match status {
-        StatusCode::UNAUTHORIZED => Err(AppError::AuthRequired),
-        StatusCode::FORBIDDEN => Err(AppError::PermissionDenied(detail)),
-        StatusCode::NOT_FOUND => Err(AppError::NotFound(detail)),
-        StatusCode::CONFLICT => Err(AppError::Conflict(detail)),
+        StatusCode::UNAUTHORIZED => AppError::AuthRequired,
         status
             if status == StatusCode::TOO_MANY_REQUESTS
                 || status == StatusCode::INTERNAL_SERVER_ERROR
@@ -357,19 +350,40 @@ async fn check_status(response: reqwest::Response) -> AppResult<reqwest::Respons
                 || status == StatusCode::GATEWAY_TIMEOUT
                 || status.as_u16() == 509 =>
         {
-            Err(AppError::Busy {
+            AppError::Busy {
                 retry_after_secs: retry_after,
-            })
+            }
         }
-        StatusCode::INSUFFICIENT_STORAGE => Err(AppError::QuotaExceeded),
-        _ => Err(AppError::Protocol(format!(
-            "Graph request failed with HTTP {status}: {detail}"
-        ))),
+        StatusCode::INSUFFICIENT_STORAGE => AppError::QuotaExceeded,
+        StatusCode::FORBIDDEN => AppError::PermissionDenied(graph_error_detail(response).await),
+        StatusCode::NOT_FOUND => AppError::NotFound(graph_error_detail(response).await),
+        StatusCode::CONFLICT => AppError::Conflict(graph_error_detail(response).await),
+        _ => AppError::Protocol(format!(
+            "Graph request failed with HTTP {status}: {}",
+            graph_error_detail(response).await
+        )),
     }
 }
 
+/// Reads at most [`ERROR_BODY_LIMIT`] bytes of an error body so a large or
+/// garbage response cannot be buffered in full.
+const ERROR_BODY_LIMIT: usize = 4 * 1024;
+
 async fn graph_error_detail(response: reqwest::Response) -> String {
-    let body = response.text().await.unwrap_or_default();
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else { break };
+        let remaining = ERROR_BODY_LIMIT.saturating_sub(body.len());
+        if remaining == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if body.len() >= ERROR_BODY_LIMIT {
+            break;
+        }
+    }
+    let body = String::from_utf8_lossy(&body);
     let parsed = serde_json::from_str::<GraphErrorEnvelope>(&body).ok();
     if let Some(error) = parsed.and_then(|envelope| envelope.error) {
         let code = error.code.unwrap_or_else(|| "unknown".to_string());

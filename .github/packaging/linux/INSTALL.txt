@@ -21,28 +21,10 @@ Then launch "RunDrive" from your application launcher, or run:
 
   rundrive
 
-Sign-in configuration
----------------------
-RunDrive is a public OAuth client and never uses a client secret. Supply your
-own Microsoft Entra app registration client id in one of these ways:
-
-  ~/.config/rundrive/config.toml
-
-    client_id = "your-public-client-id"
-    tenant = "consumers"
-
-  or set the environment variable:
-
-    RUNDRIVE_CLIENT_ID=your-public-client-id
-
-Without a client id the app still launches, but sign-in reports that Microsoft
-sign-in is not configured. See the project README and
-docs/microsoft-app-registration.md for the app registration steps.
-
 Where files go
 --------------
   * Configuration: ~/.config/rundrive/
-  * Logs:          ~/.local/state/rundrive/ (or the XDG state dir)
+  * Logs:          ~/.local/state/rundrive/logs/ (or the XDG state dir)
   * Refresh token: Secret Service only, never on disk in plain text
 
 Security

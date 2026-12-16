@@ -6,19 +6,27 @@
 
 use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::StandardItem;
-use rundrive_ui::TrayAction;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 const TRAY_ID: &str = "io.github.bookshiyi.rundrive";
 const ICON_NAME: &str = "folder";
+
+/// What the user picked in the tray menu.
+///
+/// The adapter only forwards this value; the GPUI foreground owns the window
+/// and decides whether to show it or quit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    Show,
+    Quit,
+}
 
 /// Keeps the tray service alive for the lifetime of the process.
 ///
 /// The service shuts down when this handle is dropped, so the composition root
 /// moves it into a task that lives as long as the app.
 pub struct TrayHandle {
-    #[allow(dead_code)]
-    handle: Handle<RunDriveTray>,
+    _handle: Handle<RunDriveTray>,
 }
 
 pub struct RunDriveTray {
@@ -89,5 +97,5 @@ pub fn spawn_tray() -> Result<(TrayHandle, UnboundedReceiver<TrayAction>), Strin
     let handle = tray
         .spawn()
         .map_err(|error| format!("the system tray is unavailable: {error}"))?;
-    Ok((TrayHandle { handle }, receiver))
+    Ok((TrayHandle { _handle: handle }, receiver))
 }

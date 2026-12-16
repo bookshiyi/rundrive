@@ -34,15 +34,23 @@ pub enum TransferDirection {
 pub enum TransferState {
     Queued,
     Running,
-    Paused,
     Failed,
     Done,
     Cancelled,
 }
 
 impl TransferState {
+    /// Finished rows drop out of the active count and can be cleared.
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Done | Self::Cancelled)
+    }
+
+    /// Work that holds a queue slot or is waiting for one.
+    ///
+    /// `Failed` is retryable but not active: a failed row stays visible without
+    /// counting as running work.
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Queued | Self::Running)
     }
 }
 
@@ -51,7 +59,6 @@ impl fmt::Display for TransferState {
         let name = match self {
             Self::Queued => "queued",
             Self::Running => "running",
-            Self::Paused => "paused",
             Self::Failed => "failed",
             Self::Done => "done",
             Self::Cancelled => "cancelled",
@@ -140,7 +147,7 @@ impl Transfer {
 
     pub fn start(&mut self) -> Result<(), DomainError> {
         match self.state {
-            TransferState::Queued | TransferState::Paused => {
+            TransferState::Queued => {
                 self.state = TransferState::Running;
                 self.error = None;
                 Ok(())
@@ -218,19 +225,9 @@ impl Transfer {
         Ok(())
     }
 
-    pub fn pause(&mut self) -> Result<(), DomainError> {
-        match self.state {
-            TransferState::Running => {
-                self.state = TransferState::Paused;
-                Ok(())
-            }
-            from => Err(self.invalid_transition("pause", from)),
-        }
-    }
-
     pub fn fail(&mut self, message: impl Into<String>) -> Result<(), DomainError> {
         match self.state {
-            TransferState::Running => {
+            TransferState::Queued | TransferState::Running => {
                 self.state = TransferState::Failed;
                 self.error = Some(message.into());
                 Ok(())
@@ -270,25 +267,11 @@ impl Transfer {
 
     pub fn cancel(&mut self) -> Result<(), DomainError> {
         match self.state {
-            TransferState::Queued
-            | TransferState::Running
-            | TransferState::Paused
-            | TransferState::Failed => {
+            TransferState::Queued | TransferState::Running | TransferState::Failed => {
                 self.state = TransferState::Cancelled;
                 Ok(())
             }
             from => Err(self.invalid_transition("cancel", from)),
-        }
-    }
-
-    pub fn retry(&mut self) -> Result<(), DomainError> {
-        match self.state {
-            TransferState::Failed => {
-                self.state = TransferState::Queued;
-                self.error = None;
-                Ok(())
-            }
-            from => Err(self.invalid_transition("retry", from)),
         }
     }
 
@@ -312,23 +295,14 @@ mod tests {
     }
 
     #[test]
-    fn paused_transfer_can_resume() {
-        let mut transfer = transfer(10);
-        transfer.start().unwrap();
-        transfer.pause().unwrap();
-        transfer.start().unwrap();
-        assert_eq!(transfer.state(), TransferState::Running);
-    }
-
-    #[test]
-    fn failed_transfer_can_retry_and_keeps_progress() {
+    fn failed_transfer_keeps_progress_and_cannot_restart_itself() {
         let mut transfer = transfer(10);
         transfer.start().unwrap();
         transfer.advance(4).unwrap();
         transfer.fail("boom").unwrap();
-        transfer.retry().unwrap();
         assert_eq!(transfer.bytes_done(), 4);
-        assert_eq!(transfer.state(), TransferState::Queued);
+        assert_eq!(transfer.state(), TransferState::Failed);
+        assert!(transfer.start().is_err());
     }
 
     #[test]

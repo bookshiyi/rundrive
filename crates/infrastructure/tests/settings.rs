@@ -1,8 +1,7 @@
 //! Contract tests for the TOML settings store.
 //!
-//! The store only owns the `theme` key. The Microsoft client id is configured by
-//! hand in `config.toml`/`RUNDRIVE_CLIENT_ID`, so saving a theme must never touch
-//! `client_id`, `tenant`, comments, or unknown keys.
+//! The store only owns the `theme` key, so saving a theme must never touch
+//! comments or future/unknown keys.
 
 use rundrive_application::{AppSettings, SettingsStore};
 use rundrive_infrastructure::settings::TomlSettingsStore;
@@ -38,15 +37,14 @@ fn saved_theme_round_trips() {
 }
 
 #[test]
-fn saving_the_theme_preserves_a_hand_configured_client_id_tenant_and_comments() {
+fn saving_the_theme_preserves_comments_and_unknown_keys() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     std::fs::write(
         &path,
-        "# RunDrive configuration\n\
-         client_id = \"12345678-1234-1234-1234-123456789012\"\n\
-         tenant = \"contoso.onmicrosoft.com\"\n\
-         # keep me\n\
+        "# RunDrive settings\n\
+         future_setting = \"keep me\"\n\
+         # a comment\n\
          custom_key = 7\n",
     )
     .unwrap();
@@ -59,13 +57,9 @@ fn saving_the_theme_preserves_a_hand_configured_client_id_tenant_and_comments() 
         .unwrap();
 
     let raw = std::fs::read_to_string(&path).unwrap();
-    assert!(
-        raw.contains("client_id = \"12345678-1234-1234-1234-123456789012\""),
-        "the client id must survive a theme save: {raw}"
-    );
-    assert!(raw.contains("contoso.onmicrosoft.com"), "raw: {raw}");
+    assert!(raw.contains("future_setting = \"keep me\""), "raw: {raw}");
     assert!(raw.contains("custom_key = 7"), "raw: {raw}");
-    assert!(raw.contains("keep me"), "comments must survive: {raw}");
+    assert!(raw.contains("# a comment"), "comments must survive: {raw}");
     assert!(raw.contains("light"), "raw: {raw}");
 
     let loaded = store.load().unwrap();
@@ -73,14 +67,10 @@ fn saving_the_theme_preserves_a_hand_configured_client_id_tenant_and_comments() 
 }
 
 #[test]
-fn loading_ignores_the_client_id_and_tenant_keys_it_no_longer_owns() {
+fn loading_ignores_keys_it_does_not_own() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    std::fs::write(
-        &path,
-        "client_id = \"12345678-1234-1234-1234-123456789012\"\ntenant = \"consumers\"\n",
-    )
-    .unwrap();
+    std::fs::write(&path, "future_setting = \"ignored\"\ncustom_key = 7\n").unwrap();
 
     let loaded = TomlSettingsStore::new(path).load().unwrap();
     assert_eq!(loaded, AppSettings::default());

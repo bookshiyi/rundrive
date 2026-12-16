@@ -105,7 +105,7 @@ fn render_sidebar(app: &mut RunDriveApp, cx: &mut Context<RunDriveApp>) -> AnyEl
         .unwrap_or_else(|| "Quota unavailable".to_string());
     let active_transfers = app.state().queue().active_count();
     let update_info = app.state().update().info().cloned();
-    let update_ready = app.state().update().has_known_update();
+    let update_ready = app.state().update().can_install();
     let update_busy = app.state().update().is_installing();
 
     let entity = cx.entity();
@@ -376,9 +376,10 @@ fn render_breadcrumb(app: &mut RunDriveApp, cx: &mut Context<RunDriveApp>) -> An
     let crumbs = app.state().browser().breadcrumbs();
     let entity = cx.entity();
 
+    let last = crumbs.len().saturating_sub(1);
     let mut crumb = Breadcrumb::new();
     for (index, segment) in crumbs.iter().enumerate() {
-        let item = if segment.is_current {
+        let item = if index == last {
             BreadcrumbItem::new(segment.name.clone()).disabled(true)
         } else {
             let entity = entity.clone();

@@ -3,15 +3,20 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import urllib.request
 
 
-def head_ok(url: str) -> bool:
-    request = urllib.request.Request(url, method="HEAD")
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return response.status == 200
+def sha256_url(url: str) -> str:
+    digest = hashlib.sha256()
+    with urllib.request.urlopen(url, timeout=120) as response:
+        if response.status != 200:
+            sys.exit(f"asset is not reachable: {url} (HTTP {response.status})")
+        for chunk in iter(lambda: response.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def main() -> None:
@@ -36,10 +41,15 @@ def main() -> None:
         sys.exit(f"notes_url must point at a version page, got: {notes_url!r}")
 
     for asset in release["assets"]:
-        if not asset.get("digest", "").startswith("sha256:"):
+        expected = asset.get("digest", "")
+        if not expected.startswith("sha256:"):
             sys.exit(f"asset has no sha256 digest: {asset.get('name')!r}")
-        if not head_ok(asset["url"]):
-            sys.exit(f"asset is not reachable: {asset['url']}")
+        actual = "sha256:" + sha256_url(asset["url"])
+        if actual != expected:
+            sys.exit(
+                f"asset digest mismatch for {asset['name']!r}: "
+                f"manifest says {expected}, downloaded {actual}"
+            )
 
     print(f"manifest ok: {release['version']} ({len(release['assets'])} assets)")
 

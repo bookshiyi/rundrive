@@ -38,7 +38,6 @@ pub fn render(
     let quota = app.state().quota_text().unwrap_or_default();
     let theme = app.state().settings().theme();
     let dirty = app.state().settings().is_dirty();
-    let load_error = app.state().settings().load_error().map(str::to_string);
     let save_error = app.state().settings().save_error().map(str::to_string);
     let note = app.state().settings().note().map(str::to_string);
     let version = app.environment().version.clone();
@@ -217,12 +216,6 @@ pub fn render(
                         .text_color(muted),
                 )
                 .child(theme_buttons)
-                .children(load_error.map(|error| {
-                    Label::new(format!("Could not load settings: {error}"))
-                        .id("settings-load-error")
-                        .text_xs()
-                        .text_color(danger)
-                }))
                 .children(save_error.map(|error| {
                     Label::new(error)
                         .id("settings-save-error")

@@ -7,7 +7,7 @@ use chrono::Utc;
 use rundrive_application::{
     AppResult, CancelToken, ChunkOutcome, DownloadSink, GraphGateway, ListChildrenRequest,
 };
-use rundrive_domain::{AppError, DriveId, ItemId, ItemName, PageToken, RefreshToken};
+use rundrive_domain::{AppError, ItemId, ItemName, PageToken, RefreshToken};
 use rundrive_infrastructure::auth::TokenRefresher;
 use rundrive_infrastructure::graph::GraphClient;
 use rundrive_infrastructure::token::TokenManager;
@@ -20,18 +20,19 @@ struct RecordingSink {
     aborted: bool,
 }
 
+#[async_trait]
 impl DownloadSink for RecordingSink {
-    fn write_chunk(&mut self, chunk: &[u8]) -> AppResult<()> {
+    async fn write_chunk(&mut self, chunk: &[u8]) -> AppResult<()> {
         self.bytes.extend_from_slice(chunk);
         Ok(())
     }
 
-    fn finish(&mut self) -> AppResult<()> {
+    async fn finish(&mut self) -> AppResult<()> {
         self.finished = true;
         Ok(())
     }
 
-    fn abort(&mut self) {
+    async fn abort(&mut self) {
         self.aborted = true;
     }
 }
@@ -84,7 +85,8 @@ async fn test_client(server: &MockServer) -> (GraphClient, Arc<FakeRefresher>, A
         tokens.clone(),
         refresher.clone(),
         server.uri(),
-    );
+    )
+    .unwrap();
     (client, refresher, tokens)
 }
 
@@ -112,7 +114,7 @@ async fn get_me_parses_the_profile_and_sends_a_bearer_token() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/me"))
-        .and(query_param("$select", "id,displayName,userPrincipalName"))
+        .and(query_param("$select", "id,displayName"))
         .and(header("authorization", "Bearer access-1"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "id": "account-1",
@@ -128,7 +130,6 @@ async fn get_me_parses_the_profile_and_sends_a_bearer_token() {
 
     assert_eq!(profile.id().as_str(), "account-1");
     assert_eq!(profile.display_name(), "Ada Lovelace");
-    assert_eq!(profile.user_principal_name(), Some("ada@example.com"));
 }
 
 #[tokio::test]
@@ -136,7 +137,7 @@ async fn get_default_drive_maps_the_quota_and_root_item() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/me/drive"))
-        .and(query_param("$select", "id,driveType,quota,owner"))
+        .and(query_param("$select", "quota"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "id": "drive-1",
             "driveType": "personal",
@@ -158,11 +159,9 @@ async fn get_default_drive_maps_the_quota_and_root_item() {
     let (client, _, _) = test_client(&server).await;
     let drive = client.get_default_drive().await.unwrap();
 
-    assert_eq!(drive.id().as_str(), "drive-1");
-    assert_eq!(drive.drive_type(), "personal");
     assert_eq!(drive.root_item_id().as_str(), "root-item-1");
     assert_eq!(drive.quota().unwrap().total, 1000);
-    assert_eq!(drive.quota().unwrap().used, 250);
+    assert_eq!(drive.quota().unwrap().remaining, 750);
 }
 
 #[tokio::test]
@@ -220,7 +219,6 @@ async fn root_children_are_paginated_and_mapped_to_domain_items() {
     let (client, _, _) = test_client(&server).await;
     let page = client
         .list_children(rundrive_application::ListChildrenRequest {
-            drive_id: DriveId::new("drive-1").unwrap(),
             folder_id: None,
             page: None,
         })
@@ -235,14 +233,13 @@ async fn root_children_are_paginated_and_mapped_to_domain_items() {
 
     let second = client
         .list_children(rundrive_application::ListChildrenRequest {
-            drive_id: DriveId::new("drive-1").unwrap(),
             folder_id: None,
             page: page.next_page_token().cloned(),
         })
         .await
         .unwrap();
     assert_eq!(second.items()[0].name(), "second.pdf");
-    assert!(!second.has_more());
+    assert!(second.next_page_token().is_none());
 }
 
 #[tokio::test]
@@ -260,7 +257,6 @@ async fn item_children_uses_the_folder_scoped_endpoint() {
     let (client, _, _) = test_client(&server).await;
     let page = client
         .list_children(rundrive_application::ListChildrenRequest {
-            drive_id: DriveId::new("drive-1").unwrap(),
             folder_id: Some(ItemId::new("folder-1").unwrap()),
             page: None,
         })
@@ -395,7 +391,6 @@ async fn status_codes_map_to_typed_errors() {
     assert_eq!(
         client
             .create_folder(
-                &DriveId::new("drive-1").unwrap(),
                 &ItemId::new("folder-1").unwrap(),
                 &ItemName::new("Reports").unwrap(),
             )
@@ -424,10 +419,9 @@ async fn simple_upload_puts_the_content_and_parses_the_item() {
     let (client, _, _) = test_client(&server).await;
     let item = client
         .upload_small(
-            &DriveId::new("drive-1").unwrap(),
             &ItemId::new("folder-1").unwrap(),
             &ItemName::new("hello world.txt").unwrap(),
-            b"hello".to_vec(),
+            b"hello".to_vec().into(),
         )
         .await
         .unwrap();
@@ -462,10 +456,8 @@ async fn create_upload_session_posts_the_item_metadata() {
     let (client, _, _) = test_client(&server).await;
     let session = client
         .create_upload_session(
-            &DriveId::new("drive-1").unwrap(),
             &ItemId::new("folder-1").unwrap(),
             &ItemName::new("big.bin").unwrap(),
-            2000,
         )
         .await
         .unwrap();
@@ -491,7 +483,7 @@ async fn upload_chunk_sends_content_range_and_parses_progress() {
     let session =
         rundrive_application::UploadSession::new(format!("{}/upload/session-1", server.uri()));
     let outcome = client
-        .upload_chunk(&session, 0, 20, &[0u8; 11])
+        .upload_chunk(&session, 0, 20, [0u8; 11].to_vec().into())
         .await
         .unwrap();
 
@@ -519,7 +511,7 @@ async fn upload_chunk_completion_parses_the_drive_item() {
     let session =
         rundrive_application::UploadSession::new(format!("{}/upload/session-1", server.uri()));
     let outcome = client
-        .upload_chunk(&session, 0, 4, &[0u8; 4])
+        .upload_chunk(&session, 0, 4, [0u8; 4].to_vec().into())
         .await
         .unwrap();
 
@@ -527,6 +519,21 @@ async fn upload_chunk_completion_parses_the_drive_item() {
         ChunkOutcome::Complete(item) => assert_eq!(item.id().as_str(), "file-9"),
         other => panic!("expected completion, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn an_empty_upload_chunk_is_rejected_before_the_request() {
+    let server = MockServer::start().await;
+    let (client, _, _) = test_client(&server).await;
+    let session =
+        rundrive_application::UploadSession::new(format!("{}/upload/session-1", server.uri()));
+
+    let error = client
+        .upload_chunk(&session, 0, 4, bytes::Bytes::new())
+        .await
+        .expect_err("empty chunks are not valid Content-Range requests");
+    assert!(matches!(error, AppError::Protocol(_)));
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -542,7 +549,9 @@ async fn a_404_upload_chunk_means_the_session_expired() {
     let session =
         rundrive_application::UploadSession::new(format!("{}/upload/session-1", server.uri()));
     assert_eq!(
-        client.upload_chunk(&session, 0, 4, &[0u8; 4]).await,
+        client
+            .upload_chunk(&session, 0, 4, [0u8; 4].to_vec().into())
+            .await,
         Err(AppError::UploadSessionExpired)
     );
 }
@@ -582,7 +591,6 @@ async fn download_streams_to_the_sink() {
     };
     let bytes = client
         .download(
-            &DriveId::new("drive-1").unwrap(),
             &ItemId::new("file-1").unwrap(),
             &mut sink,
             &CancelToken::new(),
@@ -619,7 +627,6 @@ async fn download_follows_a_302_to_a_pre_authenticated_url() {
     };
     let bytes = client
         .download(
-            &DriveId::new("drive-1").unwrap(),
             &ItemId::new("file-1").unwrap(),
             &mut sink,
             &CancelToken::new(),
@@ -649,12 +656,7 @@ async fn download_cancellation_stops_the_stream() {
         aborted: false,
     };
     let result = client
-        .download(
-            &DriveId::new("drive-1").unwrap(),
-            &ItemId::new("file-1").unwrap(),
-            &mut sink,
-            &cancel,
-        )
+        .download(&ItemId::new("file-1").unwrap(), &mut sink, &cancel)
         .await;
 
     assert_eq!(result, Err(AppError::Cancelled));
@@ -680,7 +682,6 @@ async fn create_folder_posts_name_and_folder_facet() {
     let (client, _, _) = test_client(&server).await;
     let item = client
         .create_folder(
-            &DriveId::new("drive-1").unwrap(),
             &ItemId::new("parent-1").unwrap(),
             &ItemName::new("Reports").unwrap(),
         )
@@ -714,7 +715,8 @@ async fn missing_access_token_triggers_a_refresh_before_the_request() {
         tokens,
         refresher.clone(),
         server.uri(),
-    );
+    )
+    .unwrap();
 
     client.get_me().await.unwrap();
     assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
@@ -738,7 +740,8 @@ async fn refresh_that_cannot_obtain_a_token_surfaces_auth_required() {
         tokens,
         Arc::new(Failing),
         server.uri(),
-    );
+    )
+    .unwrap();
 
     assert_eq!(client.get_me().await, Err(AppError::AuthRequired));
 }
@@ -761,7 +764,8 @@ async fn download_is_not_attempted_when_the_token_is_missing() {
         tokens,
         Arc::new(Failing),
         server.uri(),
-    );
+    )
+    .unwrap();
     let mut sink = RecordingSink {
         bytes: Vec::new(),
         finished: false,
@@ -770,7 +774,6 @@ async fn download_is_not_attempted_when_the_token_is_missing() {
     assert_eq!(
         client
             .download(
-                &DriveId::new("drive-1").unwrap(),
                 &ItemId::new("file-1").unwrap(),
                 &mut sink,
                 &CancelToken::new()
@@ -797,7 +800,7 @@ async fn client_with_http(base: impl Into<String>, http: reqwest::Client) -> Gra
     tokens
         .set_tokens("access-1", Utc::now() + chrono::Duration::hours(1), None)
         .await;
-    GraphClient::new(http, tokens, Arc::new(NeverRefresher), base)
+    GraphClient::new(http, tokens, Arc::new(NeverRefresher), base.into()).unwrap()
 }
 
 fn recording_sink() -> RecordingSink {
@@ -871,7 +874,6 @@ async fn a_slow_body_is_not_cut_off_by_a_total_request_timeout() {
     let started = std::time::Instant::now();
     let bytes = client
         .download(
-            &DriveId::new("drive-1").unwrap(),
             &ItemId::new("file-1").unwrap(),
             &mut sink,
             &CancelToken::new(),
@@ -904,7 +906,6 @@ async fn an_idle_body_is_cut_off_by_the_read_timeout() {
 
     let result = client
         .download(
-            &DriveId::new("drive-1").unwrap(),
             &ItemId::new("file-1").unwrap(),
             &mut sink,
             &CancelToken::new(),
@@ -930,7 +931,7 @@ async fn a_416_chunk_reports_the_next_offset_so_the_upload_can_resume() {
     let session =
         rundrive_application::UploadSession::new(format!("{}/upload/session-1", server.uri()));
     let outcome = client
-        .upload_chunk(&session, 0, 20000, &[0u8; 4])
+        .upload_chunk(&session, 0, 20000, [0u8; 4].to_vec().into())
         .await
         .unwrap();
 
@@ -957,7 +958,9 @@ async fn a_416_chunk_without_a_range_restarts_the_upload_session() {
         rundrive_application::UploadSession::new(format!("{}/upload/session-1", server.uri()));
 
     assert_eq!(
-        client.upload_chunk(&session, 0, 4, &[0u8; 4]).await,
+        client
+            .upload_chunk(&session, 0, 4, [0u8; 4].to_vec().into())
+            .await,
         Err(AppError::UploadSessionExpired)
     );
 }
@@ -1025,7 +1028,6 @@ async fn an_untrusted_next_link_is_rejected_without_sending_a_request() {
 
     let result = client
         .list_children(ListChildrenRequest {
-            drive_id: DriveId::new("drive-1").unwrap(),
             folder_id: None,
             page: Some(PageToken::new("http://evil.example/next").unwrap()),
         })
@@ -1047,7 +1049,7 @@ async fn upload_chunk_errors_do_not_leak_the_pre_authenticated_url() {
     ));
 
     let error = client
-        .upload_chunk(&session, 0, 4, &[0u8; 4])
+        .upload_chunk(&session, 0, 4, [0u8; 4].to_vec().into())
         .await
         .unwrap_err()
         .to_string();
@@ -1090,7 +1092,6 @@ async fn a_download_redirect_failure_does_not_leak_the_pre_authenticated_url() {
     let mut sink = recording_sink();
     let error = client
         .download(
-            &DriveId::new("drive-1").unwrap(),
             &ItemId::new("file-1").unwrap(),
             &mut sink,
             &CancelToken::new(),

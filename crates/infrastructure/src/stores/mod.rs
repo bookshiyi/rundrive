@@ -1,9 +1,11 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use rundrive_application::{AccountStore, AppResult, SecretStore};
-use rundrive_domain::{Account, AccountId, AccountType, AppError, RefreshToken};
+use rundrive_domain::{Account, AccountId, AppError, RefreshToken};
 use serde::{Deserialize, Serialize};
+use tokio::sync::OnceCell;
 
 const SERVICE_NAME: &str = "io.github.bookshiyi.rundrive";
 const SECRET_LABEL: &str = "RunDrive OneDrive refresh token";
@@ -18,8 +20,6 @@ pub struct JsonAccountStore {
 struct AccountRecord {
     id: String,
     display_name: String,
-    account_type: String,
-    tenant_id: String,
 }
 
 impl JsonAccountStore {
@@ -42,19 +42,9 @@ impl AccountStore for JsonAccountStore {
         };
         let record: AccountRecord = serde_json::from_str(&raw)
             .map_err(|error| AppError::Protocol(format!("invalid account.json: {error}")))?;
-        let account_type = match record.account_type.as_str() {
-            "personal" => AccountType::Personal,
-            other => {
-                return Err(AppError::Protocol(format!(
-                    "unsupported account type in account.json: {other}"
-                )));
-            }
-        };
         Ok(Some(Account::new(
             AccountId::new(record.id)?,
             record.display_name,
-            account_type,
-            record.tenant_id,
         )?))
     }
 
@@ -62,8 +52,6 @@ impl AccountStore for JsonAccountStore {
         let record = AccountRecord {
             id: account.id().as_str().to_string(),
             display_name: account.display_name().to_string(),
-            account_type: account.account_type().to_string(),
-            tenant_id: account.tenant_id().to_string(),
         };
         let raw = serde_json::to_vec_pretty(&record)
             .map_err(|error| AppError::Protocol(error.to_string()))?;
@@ -93,12 +81,24 @@ impl AccountStore for JsonAccountStore {
 
 /// Refresh-token storage backed by Secret Service or the sandbox file portal
 /// through `oo7`.
-#[derive(Debug, Clone, Default)]
-pub struct SecretServiceStore;
+///
+/// The keyring handle is opened lazily once and reused: `oo7::Keyring::new`
+/// performs sandbox detection and opens the D-Bus/file backend, so rebuilding it
+/// per operation is needless work and can re-prompt on a flaky portal.
+#[derive(Clone, Default)]
+pub struct SecretServiceStore {
+    keyring: Arc<OnceCell<oo7::Keyring>>,
+}
+
+impl std::fmt::Debug for SecretServiceStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretServiceStore")
+    }
+}
 
 impl SecretServiceStore {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 
     pub fn attributes(account_id: &AccountId) -> Vec<(String, String)> {
@@ -106,6 +106,16 @@ impl SecretServiceStore {
             ("service".to_string(), SERVICE_NAME.to_string()),
             ("account".to_string(), account_id.as_str().to_string()),
         ]
+    }
+
+    async fn keyring(&self) -> AppResult<&oo7::Keyring> {
+        self.keyring
+            .get_or_try_init(|| async {
+                oo7::Keyring::new()
+                    .await
+                    .map_err(|error| AppError::Io(format!("Secret Service unavailable: {error}")))
+            })
+            .await
     }
 }
 
@@ -116,9 +126,7 @@ impl SecretStore for SecretServiceStore {
         account_id: &AccountId,
         token: &RefreshToken,
     ) -> AppResult<()> {
-        let keyring = oo7::Keyring::new()
-            .await
-            .map_err(|error| AppError::Io(format!("Secret Service unavailable: {error}")))?;
+        let keyring = self.keyring().await?;
         let attributes = Self::attributes(account_id);
         keyring
             .create_item(
@@ -132,9 +140,7 @@ impl SecretStore for SecretServiceStore {
     }
 
     async fn load_refresh_token(&self, account_id: &AccountId) -> AppResult<Option<RefreshToken>> {
-        let keyring = oo7::Keyring::new()
-            .await
-            .map_err(|error| AppError::Io(format!("Secret Service unavailable: {error}")))?;
+        let keyring = self.keyring().await?;
         let attributes = Self::attributes(account_id);
         let items = keyring
             .search_items(&attributes)
@@ -153,14 +159,11 @@ impl SecretStore for SecretServiceStore {
         Ok(Some(RefreshToken::new(raw)?))
     }
 
-    async fn delete_refresh_token(&self, account_id: &AccountId) -> AppResult<()> {
-        let keyring = oo7::Keyring::new()
-            .await
-            .map_err(|error| AppError::Io(format!("Secret Service unavailable: {error}")))?;
-        let attributes = Self::attributes(account_id);
+    async fn clear_refresh_tokens(&self) -> AppResult<()> {
+        let keyring = self.keyring().await?;
         keyring
-            .delete(&attributes)
+            .delete(&[("service".to_string(), SERVICE_NAME.to_string())])
             .await
-            .map_err(|error| AppError::Io(format!("could not delete refresh token: {error}")))
+            .map_err(|error| AppError::Io(format!("could not clear refresh tokens: {error}")))
     }
 }

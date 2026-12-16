@@ -45,6 +45,10 @@ jobs:
       attestations: write
 
     steps:
+      # The publish job runs repository scripts (manifest generation and the
+      # published-release check), so it needs the checked-out tree.
+      - uses: actions/checkout@v7
+
       - name: Download archives
         uses: actions/download-artifact@v8
         with:

@@ -10,13 +10,13 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
 use rundrive_application::{
-    AccountStore, AppEvent, AppResult, AuthGateway, AuthSession, CancelToken, ChunkOutcome, Clock,
-    DownloadSink, EventSink, GraphGateway, ListChildrenRequest, LocalFileStore, SecretStore,
-    TaskFuture, TaskSpawner, Timer, UploadSession, UploadSource,
+    AccountStore, AppDependencies, AppEvent, AppResult, AppServices, AuthGateway, CancelToken,
+    ChunkOutcome, Clock, DownloadSink, EventSink, GraphGateway, ListChildrenRequest,
+    LocalFileStore, SecretStore, TaskFuture, TaskSpawner, Timer, UploadSession, UploadSource,
 };
 use rundrive_domain::{
-    Account, AccountId, AccountType, AppError, Drive, DriveId, DriveItem, DriveQuota, FolderPage,
-    ItemId, ItemName, PageToken, RefreshToken, TransferId, TransferState, UserProfile,
+    Account, AccountId, AppError, Drive, DriveItem, DriveQuota, FolderPage, ItemId, ItemName,
+    PageToken, RefreshToken, TransferId, TransferState, UserProfile,
 };
 
 pub fn test_time() -> DateTime<Utc> {
@@ -27,8 +27,6 @@ pub fn test_account() -> Account {
     Account::new(
         AccountId::new("account-1").unwrap(),
         "Ada Lovelace".to_string(),
-        AccountType::Personal,
-        "consumers".to_string(),
     )
     .unwrap()
 }
@@ -37,24 +35,20 @@ pub fn test_profile() -> UserProfile {
     UserProfile::new(
         AccountId::new("account-1").unwrap(),
         "Ada Lovelace".to_string(),
-        Some("ada@example.com".to_string()),
     )
     .unwrap()
 }
 
 pub fn test_drive() -> Drive {
     Drive::new(
-        DriveId::new("drive-1").unwrap(),
-        "personal".to_string(),
         ItemId::new("root-1").unwrap(),
-        Some(DriveQuota::new(1000, 250, 750)),
+        Some(DriveQuota::new(1000, 750)),
     )
 }
 
 pub fn test_item(name: &str, size: u64) -> DriveItem {
     DriveItem::file(
         ItemId::new("item-1").unwrap(),
-        None,
         ItemName::new(name).unwrap(),
         size,
         test_time(),
@@ -64,15 +58,16 @@ pub fn test_item(name: &str, size: u64) -> DriveItem {
 pub fn test_folder(name: &str) -> DriveItem {
     DriveItem::folder(
         ItemId::new("folder-1").unwrap(),
-        None,
         ItemName::new(name).unwrap(),
         test_time(),
     )
 }
 
 pub struct FakeAuth {
-    sign_in: Mutex<Option<AppResult<AuthSession>>>,
-    restore: Mutex<AppResult<AuthSession>>,
+    sign_in: Mutex<Option<AppResult<()>>>,
+    current: Mutex<Option<RefreshToken>>,
+    persisted: Mutex<Option<(AccountId, RefreshToken)>>,
+    restore: Mutex<AppResult<()>>,
     pub restored_tokens: Mutex<Vec<RefreshToken>>,
     pub sign_out_called: AtomicBool,
 }
@@ -81,6 +76,8 @@ impl Default for FakeAuth {
     fn default() -> Self {
         Self {
             sign_in: Mutex::new(None),
+            current: Mutex::new(None),
+            persisted: Mutex::new(None),
             restore: Mutex::new(Err(AppError::AuthRequired)),
             restored_tokens: Mutex::new(Vec::new()),
             sign_out_called: AtomicBool::new(false),
@@ -89,20 +86,36 @@ impl Default for FakeAuth {
 }
 
 impl FakeAuth {
-    pub fn with_sign_in(self, result: AppResult<AuthSession>) -> Self {
+    pub fn with_sign_in(self, result: AppResult<()>, current: RefreshToken) -> Self {
         *self.sign_in.lock().unwrap() = Some(result);
+        *self.current.lock().unwrap() = Some(current);
         self
     }
 
-    pub fn with_restore(self, result: AppResult<AuthSession>) -> Self {
+    /// Simulates a rotation performed while `/me` ran.
+    pub fn with_current_token(self, token: RefreshToken) -> Self {
+        *self.current.lock().unwrap() = Some(token);
+        self
+    }
+
+    pub fn with_restore(self, result: AppResult<()>) -> Self {
         *self.restore.lock().unwrap() = result;
         self
+    }
+
+    pub fn persisted_token(&self, account_id: &AccountId) -> Option<RefreshToken> {
+        self.persisted
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(persisted_for, _)| persisted_for == account_id)
+            .map(|(_, token)| token.clone())
     }
 }
 
 #[async_trait]
 impl AuthGateway for FakeAuth {
-    async fn sign_in(&self) -> AppResult<AuthSession> {
+    async fn sign_in(&self) -> AppResult<()> {
         self.sign_in
             .lock()
             .unwrap()
@@ -110,12 +123,23 @@ impl AuthGateway for FakeAuth {
             .unwrap_or_else(|| Err(AppError::Other("no fake sign-in configured".to_string())))
     }
 
-    async fn restore(&self, refresh_token: &RefreshToken) -> AppResult<AuthSession> {
+    async fn restore(&self, refresh_token: &RefreshToken) -> AppResult<()> {
         self.restored_tokens
             .lock()
             .unwrap()
             .push(refresh_token.clone());
         self.restore.lock().unwrap().clone()
+    }
+
+    async fn persist_refresh_token(&self, account_id: &AccountId) -> AppResult<()> {
+        let token = self
+            .current
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(AppError::AuthRequired)?;
+        *self.persisted.lock().unwrap() = Some((account_id.clone(), token));
+        Ok(())
     }
 
     async fn sign_out(&self) -> AppResult<()> {
@@ -127,7 +151,7 @@ impl AuthGateway for FakeAuth {
 #[derive(Default)]
 pub struct FakeSecrets {
     tokens: Mutex<HashMap<AccountId, RefreshToken>>,
-    pub delete_error: Mutex<Option<AppError>>,
+    pub clear_error: Mutex<Option<AppError>>,
 }
 
 impl FakeSecrets {
@@ -159,9 +183,9 @@ impl SecretStore for FakeSecrets {
         Ok(self.tokens.lock().unwrap().get(account_id).cloned())
     }
 
-    async fn delete_refresh_token(&self, account_id: &AccountId) -> AppResult<()> {
-        self.tokens.lock().unwrap().remove(account_id);
-        if let Some(err) = self.delete_error.lock().unwrap().clone() {
+    async fn clear_refresh_tokens(&self) -> AppResult<()> {
+        self.tokens.lock().unwrap().clear();
+        if let Some(err) = self.clear_error.lock().unwrap().clone() {
             return Err(err);
         }
         Ok(())
@@ -171,11 +195,17 @@ impl SecretStore for FakeSecrets {
 #[derive(Default)]
 pub struct FakeAccounts {
     account: Mutex<Option<Account>>,
+    load_error: Mutex<Option<AppError>>,
 }
 
 impl FakeAccounts {
     pub fn with_account(self, account: Account) -> Self {
         *self.account.lock().unwrap() = Some(account);
+        self
+    }
+
+    pub fn with_load_error(self, error: AppError) -> Self {
+        *self.load_error.lock().unwrap() = Some(error);
         self
     }
 
@@ -187,6 +217,9 @@ impl FakeAccounts {
 #[async_trait]
 impl AccountStore for FakeAccounts {
     async fn load(&self) -> AppResult<Option<Account>> {
+        if let Some(error) = self.load_error.lock().unwrap().clone() {
+            return Err(error);
+        }
         Ok(self.get())
     }
 
@@ -331,7 +364,9 @@ impl ManualTimer {
     }
 
     pub fn release(&self) {
-        self.wake.notify_waiters();
+        // `notify_one` stores a permit when the sleeper has not registered yet,
+        // so a release racing with the start signal cannot be lost.
+        self.wake.notify_one();
     }
 }
 
@@ -345,6 +380,16 @@ impl Timer for ManualTimer {
             started.notify_one();
             wake.notified().await;
         })
+    }
+}
+
+/// Timer that completes instantly; for retry tests that must not sleep.
+#[derive(Default)]
+pub struct NoWaitTimer;
+
+impl Timer for NoWaitTimer {
+    fn sleep(&self, _duration: std::time::Duration) -> TaskFuture {
+        Box::pin(async {})
     }
 }
 
@@ -383,8 +428,9 @@ impl SharedSink {
     }
 }
 
+#[async_trait]
 impl DownloadSink for SharedSink {
-    fn write_chunk(&mut self, chunk: &[u8]) -> AppResult<()> {
+    async fn write_chunk(&mut self, chunk: &[u8]) -> AppResult<()> {
         let mut sink = self.0.lock().unwrap();
         if let Some(err) = sink.write_error.clone() {
             return Err(err);
@@ -393,12 +439,12 @@ impl DownloadSink for SharedSink {
         Ok(())
     }
 
-    fn finish(&mut self) -> AppResult<()> {
+    async fn finish(&mut self) -> AppResult<()> {
         self.0.lock().unwrap().finished = true;
         Ok(())
     }
 
-    fn abort(&mut self) {
+    async fn abort(&mut self) {
         self.0.lock().unwrap().aborted = true;
     }
 }
@@ -629,7 +675,6 @@ impl GraphGateway for FakeGraph {
 
     async fn download(
         &self,
-        _drive_id: &DriveId,
         item_id: &ItemId,
         sink: &mut dyn DownloadSink,
         cancel: &CancelToken,
@@ -665,7 +710,7 @@ impl GraphGateway for FakeGraph {
             if cancel.is_cancelled() {
                 return Err(AppError::Cancelled);
             }
-            sink.write_chunk(chunk)?;
+            sink.write_chunk(chunk).await?;
             written += chunk.len() as u64;
             if let Some((after, token)) = &cancel_after
                 && index + 1 == *after
@@ -684,24 +729,21 @@ impl GraphGateway for FakeGraph {
 
     async fn upload_small(
         &self,
-        _drive_id: &DriveId,
         _parent_id: &ItemId,
         name: &ItemName,
-        data: Vec<u8>,
+        data: bytes::Bytes,
     ) -> AppResult<DriveItem> {
         self.upload_small_calls
             .lock()
             .unwrap()
-            .push((name.clone(), data));
+            .push((name.clone(), data.to_vec()));
         Ok(self.upload_small_item.clone())
     }
 
     async fn create_upload_session(
         &self,
-        _drive_id: &DriveId,
         _parent_id: &ItemId,
         _name: &ItemName,
-        _total_bytes: u64,
     ) -> AppResult<UploadSession> {
         self.sessions_created.fetch_add(1, Ordering::SeqCst);
         Ok(UploadSession::new(format!(
@@ -715,7 +757,7 @@ impl GraphGateway for FakeGraph {
         _session: &UploadSession,
         offset: u64,
         _total: u64,
-        data: &[u8],
+        data: bytes::Bytes,
     ) -> AppResult<ChunkOutcome> {
         self.chunk_data
             .lock()
@@ -750,12 +792,7 @@ impl GraphGateway for FakeGraph {
         Ok(())
     }
 
-    async fn create_folder(
-        &self,
-        _drive_id: &DriveId,
-        parent_id: &ItemId,
-        name: &ItemName,
-    ) -> AppResult<DriveItem> {
+    async fn create_folder(&self, parent_id: &ItemId, name: &ItemName) -> AppResult<DriveItem> {
         self.folder_calls
             .lock()
             .unwrap()
@@ -766,6 +803,27 @@ impl GraphGateway for FakeGraph {
 
 pub fn page_token(raw: &str) -> PageToken {
     PageToken::new(raw).unwrap()
+}
+
+/// Builds `AppServices` for queue tests with fake auth/secret/account ports.
+pub fn test_services(
+    graph: Arc<FakeGraph>,
+    local: Arc<FakeLocalFiles>,
+    events: Arc<FakeEvents>,
+    clock: Arc<ManualClock>,
+    timer: Arc<ManualTimer>,
+) -> AppServices {
+    AppServices::new(AppDependencies {
+        auth: Arc::new(FakeAuth::default()),
+        graph,
+        secrets: Arc::new(FakeSecrets::default()),
+        accounts: Arc::new(FakeAccounts::default()),
+        events,
+        local_files: local,
+        clock,
+        spawner: Arc::new(TokioSpawner),
+        timer,
+    })
 }
 
 pub fn local_path(path: &str) -> rundrive_domain::LocalPath {

@@ -1,8 +1,6 @@
 //! Persisted, non-secret user settings owned by the UI.
 //!
-//! The Microsoft client id is intentionally **not** part of this port: it can only
-//! be configured by hand in `config.toml` or through `RUNDRIVE_CLIENT_ID`, and the
-//! GUI never reads or writes it.
+//! Microsoft sign-in is compiled into the app, so it is not part of this port.
 
 use async_trait::async_trait;
 

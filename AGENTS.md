@@ -11,6 +11,7 @@ Read these first:
 - `docs/gpui-kit-integration.md` — verified GPUI Kit 0.13 bootstrap/components/tray notes
 - `docs/VERIFICATION.md` — manual Wayland/live-account verification checklist
 - `docs/PROGRESS.md` — current status and next step
+- `docs/HISTORY.md` — archived phase/TDD log (read only when you need history)
 
 ## Non-negotiable stack choices
 
@@ -20,6 +21,8 @@ Read these first:
 - Do **not** add the official `gpui` 0.3.0 crate separately; it creates duplicate GPUI types.
 - Wayland only: disable default features on `gpui-kit` and enable only `gpui-pre`, `component`, `assets`.
 - No X11 feature, no autostart.
+- In-app updates use `self_update` plus the static GitHub `latest.json` manifest
+  (no GitHub API, no credentials); this is an accepted post-MVP feature.
 - Microsoft Graph **v1.0 only**. Never call beta endpoints.
 - Desktop OAuth is a public client. Never ship or request a client secret.
 - Single account, personal account only, for this MVP.
@@ -49,20 +52,25 @@ crates/app             composition root and main()
 
 ```bash
 cargo fmt --all
-cargo check --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo check --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked
+cargo test --workspace --all-targets --locked
 cargo run -p rundrive
 ```
 
-Wayland check:
+Wayland check (the same assertion CI runs):
 
 ```bash
 echo "$XDG_SESSION_TYPE"   # expected: wayland
-cargo tree -e features | grep -E 'gpui-pre-linux|x11|wayland'
+tree="$(cargo tree -e features -i gpui-pre-linux --locked)"
+grep -q 'gpui-pre-linux feature "wayland"' <<<"$tree"
+! grep -q 'gpui-pre-linux feature "x11"' <<<"$tree"
 ```
 
-The app should build without `libxkbcommon-x11`.
+The app should build without `libxkbcommon-x11`. Note that `gpui-pre` itself may
+carry a placeholder `x11` *config* feature through dev-dependency unification;
+the backend decision lives on `gpui-pre-linux`.
 
 ## Code style
 

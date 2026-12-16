@@ -1,9 +1,9 @@
 //! `config.toml`-backed implementation of the application `SettingsStore` port.
 //!
-//! Only the `theme` key is owned here. `client_id`, `tenant`, comments, and any
-//! unknown keys are configured by hand and must survive a settings save, so the
-//! file is edited as a format-preserving TOML document rather than re-serialized
-//! from scratch. The refresh token stays in Secret Service.
+//! Only the `theme` key is owned here. Comments and unknown keys must survive a
+//! settings save, so the file is edited as a format-preserving TOML document
+//! rather than re-serialized from scratch. The refresh token stays in Secret
+//! Service; sign-in is built into the binary.
 
 use std::path::{Path, PathBuf};
 
@@ -28,9 +28,9 @@ impl TomlSettingsStore {
 
     fn read_document(&self) -> AppResult<DocumentMut> {
         match std::fs::read_to_string(&self.path) {
-            Ok(raw) => raw
-                .parse::<DocumentMut>()
-                .map_err(|error| AppError::Other(format!("could not parse config.toml: {error}"))),
+            Ok(raw) => raw.parse::<DocumentMut>().map_err(|error| {
+                AppError::Protocol(format!("could not parse config.toml: {error}"))
+            }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(DocumentMut::new()),
             Err(error) => Err(AppError::Io(format!(
                 "could not read {}: {error}",

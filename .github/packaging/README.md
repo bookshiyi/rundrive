@@ -16,7 +16,8 @@ CI 和发布相关的脚本、静态资源。运行时业务代码不依赖这�
 
 - artifact 与归档名统一使用 target triple，例如
   `rundrive-x86_64-unknown-linux-gnu.tar.gz`，发布时不再重命名。
-- release workflow 只调用脚本，不内联打包逻辑。
+- 发布构建/打包逻辑放在脚本里；workflow 另外内联生成 `SHA256SUMS`、
+  构建来源证明，并调用 GitHub Release action。
 - 每个 `v*` Release 额外上传 `latest.json`；客户端通过
   `https://github.com/bookshiyi/rundrive/releases/latest/download/latest.json`
   检查更新，不调用 GitHub API，也不需要身份验证。
@@ -24,7 +25,7 @@ CI 和发布相关的脚本、静态资源。运行时业务代码不依赖这�
 
 使用这些文件的 workflow：
 
-- `.github/workflows/integrity.yml`：fmt + clippy + test + Wayland feature 检查
+- `.github/workflows/integrity.yml`：fmt + clippy + doc + test + Wayland feature 检查
 - `.github/workflows/build.yml`：多平台矩阵（Linux 门禁，Windows/macOS 冒烟）
   与 Linux release 打包
 - `.github/workflows/ci.yml`：分支/PR 验证

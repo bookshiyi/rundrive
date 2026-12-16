@@ -7,34 +7,19 @@ Use this after the automated suite passes. The automated tests do not need a Mic
 - Linux desktop running Wayland (`echo "$XDG_SESSION_TYPE"` → `wayland`).
 - A working Vulkan or OpenGL driver.
 - `xdg-desktop-portal` and a file-chooser portal backend.
-- A Secret Service provider (GNOME Keyring, KWallet, oo7, etc.).
-- A Microsoft Entra app registration:
-  - supported account type: Personal Microsoft accounts only;
-  - redirect URI: `http://localhost/callback` under Mobile and desktop applications;
-  - delegated permissions: `Files.ReadWrite`, `offline_access`, `User.Read`;
-  - no client secret.
-  See `docs/microsoft-app-registration.md`.
-
-Set the client id:
-
-```bash
-export RUNDRIVE_CLIENT_ID="your-application-client-id"
-```
-
-or put it in `~/.config/rundrive/config.toml`:
-
-```toml
-client_id = "your-application-client-id"
-tenant = "consumers"
-```
+- A Secret Service provider (GNOME Keyring, KWallet, etc.); RunDrive talks to it
+  through `oo7`.
+- A personal Microsoft account for the live flow. No Microsoft developer setup
+  is required; the public client registration is compiled into the binary.
 
 ## Build and automated checks
 
 ```bash
 cargo fmt --all -- --check
-cargo check --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo check --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked
+cargo test --workspace --all-targets --locked   # includes the crate-boundary tests
 ```
 
 Expected: all pass. The Secret Service live test remains ignored unless explicitly run.
@@ -146,4 +131,4 @@ alive, and clicking the `Quit` menu item exited the process cleanly.
 
 ## Record results
 
-Append the date, app commit/version, account type, and observed results to `docs/PROGRESS.md` or `docs/UI_PROGRESS.md`. Do not paste tokens, authorization codes, or full download URLs.
+Append the date, app commit/version, account type, and observed results to `docs/PROGRESS.md`. Do not paste tokens, authorization codes, or full download URLs.

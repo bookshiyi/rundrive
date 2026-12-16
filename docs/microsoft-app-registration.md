@@ -1,5 +1,8 @@
 # Microsoft app registration for RunDrive
 
+This is maintainer documentation for the registration that ships with RunDrive.
+End users do not register an app or configure a client id.
+
 RunDrive uses **Microsoft Graph v1.0** with delegated permissions and a public desktop client. It does **not** need a client secret.
 
 ## 1. Prerequisite: an Entra tenant
@@ -62,20 +65,9 @@ If a tutorial tells you to create a client secret for a desktop app, it is wrong
 
 ## 6. Configure RunDrive
 
-RunDrive reads the client id in this order:
-
-1. `RUNDRIVE_CLIENT_ID` environment variable;
-2. `client_id` in the config file;
-3. a built-in public client id, if the build provides one.
-
-For local development:
-
-```bash
-export RUNDRIVE_CLIENT_ID="your-application-client-id"
-cargo run -p rundrive
-```
-
-Open-source users can either use the project's public client id or register their own app and set `RUNDRIVE_CLIENT_ID`.
+The client id and tenant are compiled into the binary from `config/app.toml`.
+There is no runtime environment or user-config override: a packaged build uses
+this registration and nothing else.
 
 ## 7. Runtime endpoints
 

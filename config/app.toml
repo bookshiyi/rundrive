@@ -1,0 +1,8 @@
+# RunDrive application registration.
+#
+# This file is compiled into the binary with include_str!. It is not read from
+# the user's config directory at runtime and cannot be changed after packaging.
+# A desktop public client has no secret; the client id itself is not sensitive.
+
+client_id = "a8ae117e-169d-4d96-a77a-e9dfffb46a84"
+tenant = "consumers"

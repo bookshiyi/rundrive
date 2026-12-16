@@ -10,7 +10,13 @@ use crate::models::{
     ChunkOutcome, DownloadRequest, SIMPLE_UPLOAD_LIMIT, UPLOAD_CHUNK_SIZE, UploadRequest,
     UploadResult, UploadSession,
 };
-use crate::ports::{Clock, DownloadSink, EventSink, GraphGateway, LocalFileStore, UploadSource};
+use crate::ports::{
+    Clock, DownloadSink, EventSink, GraphGateway, LocalFileStore, Timer, UploadSource,
+};
+
+/// A rate-limited upload chunk is retried in place, so a single Graph throttle
+/// does not throw away every byte already committed to the session.
+const MAX_CHUNK_BUSY_RETRIES: u8 = 3;
 
 /// Downloads one remote file into a local target.
 pub struct DownloadFile {
@@ -72,19 +78,14 @@ impl DownloadFile {
                 last_emitted_at: Instant::now(),
             };
             self.graph
-                .download(
-                    &request.drive_id,
-                    &request.item_id,
-                    &mut progress,
-                    &request.cancel,
-                )
+                .download(&request.item_id, &mut progress, &request.cancel)
                 .await
         };
 
         match result {
             Ok(_) => {
-                if let Err(error) = sink.finish() {
-                    sink.abort();
+                if let Err(error) = sink.finish().await {
+                    sink.abort().await;
                     self.mark_failed(&mut transfer, &error);
                     return Err(error);
                 }
@@ -96,7 +97,7 @@ impl DownloadFile {
                 Ok(transfer)
             }
             Err(error) => {
-                sink.abort();
+                sink.abort().await;
                 if error.is_cancelled() {
                     if transfer.state() == TransferState::Running {
                         transfer.cancel()?;
@@ -150,12 +151,13 @@ impl ProgressSink<'_> {
     }
 }
 
+#[async_trait::async_trait]
 impl DownloadSink for ProgressSink<'_> {
-    fn write_chunk(&mut self, chunk: &[u8]) -> AppResult<()> {
+    async fn write_chunk(&mut self, chunk: &[u8]) -> AppResult<()> {
         if self.cancel.is_cancelled() {
             return Err(AppError::Cancelled);
         }
-        self.inner.write_chunk(chunk)?;
+        self.inner.write_chunk(chunk).await?;
         // Downloads use the bytes actually streamed; the listing can be stale.
         self.transfer.advance_saturating(chunk.len() as u64)?;
         if self.should_emit() {
@@ -168,12 +170,12 @@ impl DownloadSink for ProgressSink<'_> {
         Ok(())
     }
 
-    fn finish(&mut self) -> AppResult<()> {
-        self.inner.finish()
+    async fn finish(&mut self) -> AppResult<()> {
+        self.inner.finish().await
     }
 
-    fn abort(&mut self) {
-        self.inner.abort();
+    async fn abort(&mut self) {
+        self.inner.abort().await;
     }
 }
 
@@ -183,6 +185,7 @@ pub struct UploadFile {
     graph: Arc<dyn GraphGateway>,
     local_files: Arc<dyn LocalFileStore>,
     events: Arc<dyn EventSink>,
+    timer: Arc<dyn Timer>,
 }
 
 impl UploadFile {
@@ -190,11 +193,13 @@ impl UploadFile {
         graph: Arc<dyn GraphGateway>,
         local_files: Arc<dyn LocalFileStore>,
         events: Arc<dyn EventSink>,
+        timer: Arc<dyn Timer>,
     ) -> Self {
         Self {
             graph,
             local_files,
             events,
+            timer,
         }
     }
 
@@ -277,7 +282,7 @@ impl UploadFile {
 
         match self
             .graph
-            .upload_small(&request.drive_id, &request.parent_id, &request.name, data)
+            .upload_small(&request.parent_id, &request.name, data.into())
             .await
         {
             Ok(item) => {
@@ -304,7 +309,7 @@ impl UploadFile {
         let total = transfer.bytes_total();
         let mut session = match self
             .graph
-            .create_upload_session(&request.drive_id, &request.parent_id, &request.name, total)
+            .create_upload_session(&request.parent_id, &request.name)
             .await
         {
             Ok(session) => session,
@@ -316,7 +321,20 @@ impl UploadFile {
 
         let mut offset = 0u64;
         let mut restarted = false;
+        let mut rewinds = 0u8;
+        // One chunk per iteration for a healthy session, plus one full replay
+        // after a restart. A server that keeps asking for the same or an
+        // ever-earlier range must fail instead of spinning forever.
+        let max_iterations = (total / UPLOAD_CHUNK_SIZE as u64)
+            .saturating_mul(2)
+            .saturating_add(32);
+        let mut iterations = 0u64;
         loop {
+            iterations += 1;
+            if iterations > max_iterations {
+                self.cancel_session(&session).await;
+                return self.protocol_failure(transfer, "upload session made no progress");
+            }
             if request.cancel.is_cancelled() {
                 self.cancel_session(&session).await;
                 transfer.cancel()?;
@@ -360,9 +378,9 @@ impl UploadFile {
                 );
             }
 
+            let chunk_len = chunk.len() as u64;
             let outcome = self
-                .graph
-                .upload_chunk(&session, offset, total, &chunk)
+                .upload_chunk_with_retry(&session, offset, total, chunk.into(), &request.cancel)
                 .await;
             let outcome = match outcome {
                 Ok(outcome) => outcome,
@@ -371,12 +389,7 @@ impl UploadFile {
                     self.cancel_session(&session).await;
                     match self
                         .graph
-                        .create_upload_session(
-                            &request.drive_id,
-                            &request.parent_id,
-                            &request.name,
-                            total,
-                        )
+                        .create_upload_session(&request.parent_id, &request.name)
                         .await
                     {
                         Ok(new_session) => session = new_session,
@@ -404,7 +417,14 @@ impl UploadFile {
                 }
                 Err(error) => {
                     self.cancel_session(&session).await;
-                    self.mark_failed(transfer, &error);
+                    if error.is_cancelled() {
+                        if transfer.state() == TransferState::Running {
+                            transfer.cancel()?;
+                            self.emit(transfer);
+                        }
+                    } else {
+                        self.mark_failed(transfer, &error);
+                    }
                     return Err(error);
                 }
             };
@@ -421,7 +441,7 @@ impl UploadFile {
                 ChunkOutcome::InProgress { next_offset } => {
                     let next = match next_offset {
                         Some(next) => next,
-                        None => offset + chunk.len() as u64,
+                        None => offset + chunk_len,
                     };
                     // `next == offset` means the server made no progress and
                     // retrying the same range forever would loop.
@@ -432,6 +452,16 @@ impl UploadFile {
                             "upload session reported an invalid next offset",
                         );
                     }
+                    if next < offset {
+                        rewinds += 1;
+                        if rewinds > 4 {
+                            self.cancel_session(&session).await;
+                            return self.protocol_failure(
+                                transfer,
+                                "upload session kept rewinding progress",
+                            );
+                        }
+                    }
                     offset = next;
                     if let Err(error) = transfer.set_progress(next) {
                         let error: AppError = error.into();
@@ -441,6 +471,64 @@ impl UploadFile {
                     }
                     self.emit(transfer);
                 }
+            }
+        }
+    }
+
+    /// Sends one chunk, retrying the same range while Graph reports `Busy`.
+    ///
+    /// The session is preserved, so a throttle after several committed chunks
+    /// cannot cause the whole file to be uploaded again. Once the bounded
+    /// retries are exhausted the error is surfaced to the queue, which pauses
+    /// all transfers and applies the normal rate-limit policy.
+    async fn upload_chunk_with_retry(
+        &self,
+        session: &UploadSession,
+        offset: u64,
+        total: u64,
+        data: bytes::Bytes,
+        cancel: &crate::models::CancelToken,
+    ) -> AppResult<ChunkOutcome> {
+        let mut retries = 0u8;
+        loop {
+            // A retry pause is a cancellation point: never send the chunk again
+            // after the user has cancelled the transfer.
+            if cancel.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
+            match self
+                .graph
+                .upload_chunk(session, offset, total, data.clone())
+                .await
+            {
+                Err(AppError::Busy { retry_after_secs }) if retries < MAX_CHUNK_BUSY_RETRIES => {
+                    let pause_secs = retry_after_secs
+                        .unwrap_or(crate::transfer_queue::DEFAULT_RATE_LIMIT_PAUSE_SECS);
+                    if pause_secs > crate::transfer_queue::MAX_RATE_LIMIT_PAUSE_SECS {
+                        // A pause beyond the queue's own cap: let the queue
+                        // apply its policy instead of retrying before the
+                        // server's window.
+                        return Err(AppError::Busy { retry_after_secs });
+                    }
+                    retries += 1;
+                    tracing::info!(
+                        retry = retries,
+                        pause_secs,
+                        "rate limited while uploading a chunk; retrying in place"
+                    );
+                    // Sleep in short steps so cancellation is observed within
+                    // a second instead of after a long Retry-After pause.
+                    let mut remaining = pause_secs;
+                    while remaining > 0 {
+                        if cancel.is_cancelled() {
+                            return Err(AppError::Cancelled);
+                        }
+                        let step = remaining.min(1);
+                        self.timer.sleep(Duration::from_secs(step)).await;
+                        remaining -= step;
+                    }
+                }
+                other => return other,
             }
         }
     }
@@ -476,8 +564,7 @@ impl UploadFile {
 
 /// Generates short, unique transfer ids for the transfer queue.
 ///
-/// Clones share the same counter, so holding a factory (or calling
-/// `AppServices::transfer_ids`) never resets the sequence.
+/// Clones share the same counter, so the sequence never resets.
 #[derive(Clone)]
 pub struct TransferIdFactory {
     clock: Arc<dyn Clock>,
@@ -493,18 +580,22 @@ impl TransferIdFactory {
     }
 
     pub fn next(&self, prefix: &str) -> TransferId {
-        let prefix = if prefix.is_empty() {
-            "transfer"
-        } else {
-            prefix
-        };
+        // The prefix is caller-supplied; sanitize it so the generated id always
+        // fits the domain limit instead of silently falling back to a different
+        // id when a long or malformed prefix is passed.
+        let mut prefix: String = prefix
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+            .take(32)
+            .collect();
+        if prefix.is_empty() {
+            prefix.push_str("transfer");
+        }
         let sequence = self.counter.fetch_add(1, Ordering::Relaxed);
         let raw = format!(
             "{prefix}-{}-{sequence}",
             self.clock.now().timestamp_millis()
         );
-        TransferId::new(raw).unwrap_or_else(|_| {
-            TransferId::new(format!("transfer-{sequence}")).expect("id is valid")
-        })
+        TransferId::new(raw).expect("generated transfer id is within the domain limits")
     }
 }

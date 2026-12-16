@@ -30,7 +30,9 @@ impl LocalFileStore for LocalFiles {
         path: &Path,
         transfer_id: &TransferId,
     ) -> AppResult<Box<dyn DownloadSink>> {
-        PartialFile::create(path, transfer_id).map(|sink| Box::new(sink) as Box<dyn DownloadSink>)
+        PartialFile::create(path, transfer_id)
+            .await
+            .map(|sink| Box::new(sink) as Box<dyn DownloadSink>)
     }
 }
 

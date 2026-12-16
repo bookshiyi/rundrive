@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use rundrive_domain::{DriveId, DriveItem, ItemId, ItemName};
+use rundrive_domain::{DriveItem, ItemId, ItemName};
 
 use crate::AppResult;
 use crate::ports::GraphGateway;
@@ -14,13 +14,8 @@ impl CreateFolder {
         Self { graph }
     }
 
-    pub async fn execute(
-        &self,
-        drive_id: DriveId,
-        parent_id: ItemId,
-        name: ItemName,
-    ) -> AppResult<DriveItem> {
+    pub async fn execute(&self, parent_id: ItemId, name: ItemName) -> AppResult<DriveItem> {
         name.validate_for_upload()?;
-        self.graph.create_folder(&drive_id, &parent_id, &name).await
+        self.graph.create_folder(&parent_id, &name).await
     }
 }
