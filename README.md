@@ -62,28 +62,51 @@ X11 is not supported and is not compiled in.
 Packaged builds check the public GitHub release manifest at startup and show an
 update entry in the sidebar and Settings when a newer version exists.
 `Download and update` verifies the archive's SHA-256, replaces the running
-binary, and restarts RunDrive. The check uses the static
-`.../releases/latest/download/latest.json` URL, so it needs no GitHub account,
-token, or API quota.
+binary, and restarts RunDrive. Both manifests are static JSON files served from
+GitHub Releases, so checks need no GitHub account, token, or API quota:
+
+- **Stable** follows `.../releases/latest/download/latest.json`.
+- **Nightly** follows the rolling `nightly` pre-release at
+  `.../releases/download/nightly/latest.json`.
+
+Settings has an **Update channel** selector for Stable or Nightly. Saving a
+channel switch clears the stale update and immediately checks the target
+channel, so Nightly → Stable can install a lower version. Nightly builds inject
+a version like `0.1.0-nightly.20261219.42`, which also determines the default
+channel when no preference is saved.
 
 Development builds skip automatic checks; set `RUNDRIVE_UPDATE_DEV=1` and
 optionally `RUNDRIVE_UPDATE_MANIFEST=<url>` to exercise the flow locally.
 
 ## CI, packaging, and releases
 
-GitHub Actions (`.github/workflows/`) treats Linux/Wayland as the only gating
-platform:
+GitHub Actions (`.github/workflows/`) supports Linux/Wayland only (x86_64 and
+aarch64):
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| `integrity.yml` | called by CI/release | `fmt --check`, Wayland-only feature check, `clippy -D warnings`, `doc` with denied warnings, `test --workspace --all-targets` |
-| `build.yml` | called by CI/release | multi-platform matrix: Linux x86_64/aarch64 gating, Windows/macOS experimental; release builds produce `rundrive-<target>.tar.gz` |
-| `ci.yml` | every branch/PR | integrity + multi-platform debug build |
-| `release.yml` | `v*` tags | integrity + tag/version check + release build/packaging + checksums + `latest.json` + GitHub Release |
+| `integrity.yml` | called by CI/release | packaging-script tests, `fmt --check`, Wayland-only feature check, `clippy -D warnings`, `doc` with denied warnings, `test --workspace --all-targets` |
+| `build.yml` | called by CI/release | Linux x86_64/aarch64 matrix; release builds package every format |
+| `ci.yml` | every branch/PR | integrity and debug builds run in parallel |
+| `release.yml` | `v*` tags | tag/version check + release builds/packaging + checksums + `latest.json` + GitHub Release + AUR publish |
+| `nightly.yml` | daily schedule / manual | rebuilds main when it has new commits, injects a nightly version, publishes rolling `nightly` Release + `latest.json` |
 
-Windows and macOS are compile-only smoke jobs for now: they live in the same
-`build.yml` matrix with `experimental: true`, so a failure there is reported but
-never gates a merge or a release.
+Release artifacts for both architectures:
+
+- `rundrive-<target>.tar.gz` — portable archive (also used by in-app updates);
+- `rundrive_<version>_<arch>.deb` — Debian/Ubuntu;
+- `rundrive-<version>-1.<arch>.rpm` — Fedora/RHEL/openSUSE;
+- `rundrive-<version>-1-<arch>.pkg.tar.zst` — Arch Linux;
+- `rundrive-<version>-<arch>.AppImage` — AppImage;
+- `SHA256SUMS`, `latest.json`, and SLSA build provenance.
+
+Arch Linux users can also install the `rundrive-bin` package from the AUR. The
+release workflow publishes it automatically when the repository secrets
+`AUR_USERNAME`, `AUR_EMAIL`, and `AUR_SSH_PRIVATE_KEY` are configured.
+
+Nightly builds are rolling pre-releases at the fixed `nightly` tag. They contain
+only the x86_64/aarch64 tar.gz archives used by the in-app updater, `SHA256SUMS`,
+and `latest.json`.
 
 Cut a release by bumping `[workspace.package] version` in `Cargo.toml` and
 pushing a matching tag:
@@ -93,10 +116,10 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-Archives are named after the target triple, for example
+Tarballs are named after the target triple, for example
 `rundrive-x86_64-unknown-linux-gnu.tar.gz`, and contain the binary, a
-`.desktop` file, `INSTALL.txt`, `README.md`, and `LICENSE`. The release also
-carries `SHA256SUMS`, `latest.json`, and SLSA build provenance:
+`.desktop` file, the application icon, `INSTALL.txt`, `README.md`, and
+`LICENSE`. Verify downloads with `SHA256SUMS` or:
 
 ```bash
 gh attestation verify rundrive-x86_64-unknown-linux-gnu.tar.gz --repo bookshiyi/rundrive

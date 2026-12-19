@@ -24,7 +24,7 @@ use gpui_kit::{
 };
 use rundrive_application::{
     AppEvent, AppServices, AppSettings, CancelToken, DownloadRequest, InstallOutcome,
-    ListChildrenRequest, TaskSpawner, UpdateProgress, UploadRequest,
+    ListChildrenRequest, TaskSpawner, UpdateChannel, UpdateProgress, UploadRequest,
 };
 use rundrive_domain::{DriveItem, ItemId, ItemName, LocalPath, TransferId};
 
@@ -98,6 +98,8 @@ pub struct UiEnvironment {
     pub version: String,
     /// Theme parsed by the composition root before the window opens.
     pub theme: ThemeChoice,
+    /// Persisted update channel; `None` follows the build's channel.
+    pub update_channel: Option<UpdateChannel>,
     /// False in development builds unless the composition root opts in; a
     /// debug binary must not replace itself by accident.
     pub updates_enabled: bool,
@@ -109,6 +111,7 @@ impl Default for UiEnvironment {
             download_dir: std::env::temp_dir(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             theme: ThemeChoice::System,
+            update_channel: None,
             updates_enabled: false,
         }
     }
@@ -171,8 +174,11 @@ impl RunDriveApp {
         ));
 
         let mut state = UiState::new();
+        let build_channel = UpdateChannel::from_version(&environment.version);
+        let update_channel = environment.update_channel.unwrap_or(build_channel);
         state.apply(UiAction::Settings(SettingsAction::Loaded {
             theme: environment.theme,
+            update_channel,
         }));
 
         Self {
@@ -545,6 +551,11 @@ mod tests {
                 window.try_find("theme-dark").is_some(),
                 "settings keeps the theme controls"
             );
+            assert!(
+                window.try_find("update-channel-stable").is_some()
+                    && window.try_find("update-channel-nightly").is_some(),
+                "settings exposes the stable/nightly update channel selector"
+            );
         });
     }
 
@@ -575,6 +586,7 @@ mod tests {
         state.apply(UiAction::ShowScreen(Screen::Settings));
         state.apply(UiAction::Settings(SettingsAction::SaveSucceeded {
             theme: ThemeChoice::System,
+            update_channel: UpdateChannel::Stable,
         }));
         let (_view, cx) =
             cx.add_window_view(|window, cx| RunDriveApp::with_state(state, window, cx));

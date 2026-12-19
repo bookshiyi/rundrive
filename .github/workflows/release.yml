@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 jobs:
-  # 发版前先跑和 CI 相同的完整检查；失败则不会进入构建/发布。
+  # 发版前先跑和 CI 相同的完整检查；构建并行进行，发布前统一门禁。
   integrity:
     name: integrity (linux-x86_64)
     uses: ./.github/workflows/integrity.yml
@@ -25,10 +25,9 @@ jobs:
       - uses: actions/checkout@v7
       - run: bash .github/packaging/release/check-version.sh
 
-  # 只发布 Linux（Wayland）归档：x86_64 + aarch64。
+  # 只发布 Linux（Wayland）：x86_64 + aarch64。
   build:
     name: build
-    needs: [integrity, verify-version]
     uses: ./.github/workflows/build.yml
     with:
       profile: release
@@ -36,7 +35,7 @@ jobs:
 
   publish:
     name: publish release
-    needs: build
+    needs: [integrity, verify-version, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -49,7 +48,7 @@ jobs:
       # published-release check), so it needs the checked-out tree.
       - uses: actions/checkout@v7
 
-      - name: Download archives
+      - name: Download artifacts
         uses: actions/download-artifact@v8
         with:
           path: dist
@@ -59,17 +58,17 @@ jobs:
         shell: bash
         run: |
           cd dist
-          sha256sum *.tar.gz > SHA256SUMS
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS' ! -name 'latest.json' \
+            -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS
           cat SHA256SUMS
 
       # 客户端更新读取的静态清单；包含每个归档的 SHA-256，随 Release 一起上传。
       - name: Generate update manifest
         shell: bash
-        run: >-
-          python3 .github/packaging/release/gen_manifest.py
-          dist
-          "${{ github.ref_name }}"
-          "bookshiyi/rundrive"
+        run: |
+          version="$(bash .github/packaging/release/check-version.sh --print)"
+          python3 .github/packaging/release/gen_manifest.py \
+            dist "$version" "${{ github.ref_name }}" "bookshiyi/rundrive"
 
       # 官方 action：为每个发布产物生成 SLSA 构建来源证明，
       # 用户可用 `gh attestation verify <file> --repo bookshiyi/rundrive` 校验。
@@ -84,11 +83,17 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}
           body: |
-            Linux (Wayland) builds for x86_64 and aarch64.
+            Linux (Wayland) builds for x86_64 and aarch64:
 
-            Download the archive for your architecture, extract it, and read
-            `INSTALL.txt`. Windows and macOS are not supported yet; they are
-            compile-only smoke checks in CI.
+            - portable `.tar.gz` (also used by in-app updates)
+            - Debian/Ubuntu `.deb`
+            - Fedora/RHEL/openSUSE `.rpm`
+            - Arch Linux `.pkg.tar.zst`
+            - `AppImage`
+
+            Verify downloads with `SHA256SUMS` or
+            `gh attestation verify <file> --repo bookshiyi/rundrive`.
+            Arch Linux users can also install the `rundrive-bin` package from the AUR.
           files: dist/*
           generate_release_notes: true
           fail_on_unmatched_files: true
@@ -99,3 +104,61 @@ jobs:
       - name: Verify published update manifest
         shell: bash
         run: bash .github/packaging/release/verify-published.sh
+
+  # 推送 AUR 前需要 GitHub Release 资产已经可下载（PKGBUILD 的 source URL）。
+  aur:
+    name: publish AUR package
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      # 仓库 Secret（Settings → Secrets and variables → Actions）：
+      #   AUR_USERNAME         AUR 用户名（同时用作 git 提交作者名）
+      #   AUR_EMAIL            git 提交作者邮箱
+      #   AUR_SSH_PRIVATE_KEY  已登记到 AUR 账号的 SSH 私钥（含 BEGIN/END 行）
+      # 只把 secrets 注入到这一个步骤，避免暴露给 checkout/download-artifact。
+      - name: Publish to AUR
+        shell: bash
+        env:
+          AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+          AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${AUR_SSH_PRIVATE_KEY:-}" ]; then
+            echo "::notice::AUR_SSH_PRIVATE_KEY is not configured; skipping AUR publish"
+            exit 0
+          fi
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/aur_key
+          chmod 600 ~/.ssh/aur_key
+          ssh-keyscan -t ed25519,rsa aur.archlinux.org > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<'EOF'
+          Host aur.archlinux.org
+            IdentityFile ~/.ssh/aur_key
+            IdentitiesOnly yes
+            User aur
+          EOF
+          chmod 600 ~/.ssh/config
+
+          version="$(bash .github/packaging/release/check-version.sh --print)"
+          staging="$RUNNER_TEMP/aur-src"
+          rm -rf "$staging"
+          python3 .github/packaging/aur/gen_pkgbuild.py \
+            dist "$version" "$staging" "bookshiyi/rundrive"
+          export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=yes"
+          bash .github/packaging/aur/publish.sh \
+            "$staging" "rundrive-bin" "$version"

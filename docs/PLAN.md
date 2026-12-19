@@ -1,7 +1,7 @@
 # RunDrive — Architecture & MVP Plan
 
 Status: implemented (MVP); architecture converged 2026-12-15
-Last updated: 2026-12-15
+Last updated: 2026-12-19
 
 ## 1. Product decisions
 
@@ -465,8 +465,9 @@ Future, not in this MVP:
 - autostart;
 - Windows/macOS.
 
-Shipped after the MVP: in-app updates from a static GitHub release manifest
-(`self_update`, SHA-256 verification, binary replacement, restart). See
-`docs/PROGRESS.md`.
+Shipped after the MVP: in-app updates from static GitHub release manifests on
+Stable and Nightly channels (`self_update`, SHA-256 verification, exact-version
+install, binary replacement, restart), with a persisted channel selector in
+Settings. See `docs/PROGRESS.md`.
 
 The clean architecture leaves room for these via new application services and infrastructure implementations, without rewriting the UI or domain.

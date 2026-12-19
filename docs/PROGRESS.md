@@ -1,8 +1,10 @@
 # RunDrive — progress
 
-Status: MVP implemented; architecture governance pass applied 2026-12-15.
+Status: MVP implemented; architecture governance pass applied 2026-12-15;
+Linux-only packaging, AUR pipeline, nightly builds, and update channels added
+2026-12-19.
 No tagged release has been published yet.
-Last updated: 2026-12-15
+Last updated: 2026-12-19
 
 This is the current status. The phase-by-phase TDD/change log is archived in
 `docs/HISTORY.md`.
@@ -22,6 +24,8 @@ This is the current status. The phase-by-phase TDD/change log is archived in
 - [x] Post-MVP: in-app updates from the static GitHub release manifest
 - [x] Architecture review: dead code/状态清理、模块拆分、门面收敛、文档去漂移
 - [x] Governance 2026-12-15: single event path, single-drive contract, error-surface convergence, architecture fitness tests, release-pipeline fixes
+- [x] Release 2026-12-19: removed Windows/macOS CI jobs, parallelized CI/release gates, added tar.gz/deb/rpm/Arch/AppImage packaging, and added AUR `rundrive-bin` publishing (`AUR_USERNAME`/`AUR_EMAIL`/`AUR_SSH_PRIVATE_KEY`)
+- [x] Updates 2026-12-19: stable/nightly manifests with `self_update`, rolling `nightly` build/release workflow, and a persisted Stable/Nightly channel selector in Settings
 
 ## What ships
 
@@ -38,12 +42,20 @@ This is the current status. The phase-by-phase TDD/change log is archived in
 - Transfer queue: 3 concurrent jobs, manual pause, `Retry-After` pause,
   bounded busy auto-retry, cancel/retry/clear-finished. A rate-limited upload
   chunk is retried in place, so the session and its committed bytes survive.
-- Settings: theme only. The Microsoft registration is compiled into the binary
+- Settings: theme and update channel. The Microsoft registration is compiled into the binary
   from `config/app.toml`; users do not configure a client id.
 - Tray (`ksni`): show/focus and quit. Missing StatusNotifier host falls back to
   closing the window and quitting.
-- In-app updates: static `latest.json`, SHA-256 verification, binary
-  replacement, restart. No GitHub API, no credentials.
+- In-app updates: static `latest.json` (stable + rolling `nightly` channel),
+  SHA-256 verification, exact-version install, binary replacement, restart. No
+  GitHub API, no credentials. Settings lets the user switch between Stable and
+  Nightly; switching checks the target channel and can install a lower version.
+- Nightly builds: daily gate on new `main` commits, injected
+  `X.Y.Z-nightly.YYYYMMDD.RUN` version, rolling `nightly` pre-release with tar.gz
+  archives and `latest.json`.
+- Linux-only release pipeline: x86_64 + aarch64 tar.gz, `.deb`, `.rpm`, Arch
+  `.pkg.tar.zst`, and AppImage; optional AUR `rundrive-bin` publish using the
+  repository secrets `AUR_USERNAME`, `AUR_EMAIL`, and `AUR_SSH_PRIVATE_KEY`.
 
 ## Workspace
 
@@ -75,14 +87,14 @@ cargo fmt --all -- --check                              # exit 0
 cargo check --workspace --all-targets --locked          # Finished
 cargo clippy --workspace --all-targets --locked -D warnings  # Finished
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked  # Finished
-cargo test --workspace --all-targets --locked           # 270 passed, 0 failed, 1 ignored
+cargo test --workspace --all-targets --locked           # 284 passed, 0 failed, 1 ignored
 cargo build -p rundrive --locked                        # Finished
 ldd target/debug/rundrive | grep -i x11                  # no output
 ```
 
 Test breakdown: app 10 (3 unit + 7 architecture), application 55 (3 unit +
 18 queue + 34 use-case), domain 23 (9 unit + 14 integration), infrastructure
-94 passed + 1 ignored, ui 88 (38 unit + 50 reducer).
+104 passed + 1 ignored, ui 92 (39 unit + 53 reducer).
 
 Wayland:
 
@@ -125,6 +137,19 @@ keyring daemon via
   install remains a manual check. No tag has been pushed, so the release
   workflow (checkout, packaging, manifest, digest verification) has not run
   end-to-end yet.
+- AUR publishing uses the configured `AUR_USERNAME`, `AUR_EMAIL`, and
+  `AUR_SSH_PRIVATE_KEY` repository secrets; it skips with a notice when the
+  private key is empty. Host keys are scanned at publish time because no
+  `known_hosts` secret is configured.
+- AppImage bundles the binary, desktop file, and icon, but relies on the host
+  Wayland/Vulkan/fontconfig stack (the same runtime dependencies as the
+  packages); no bundled libraries are added.
+- The `nightly.yml` schedule/manual workflow and channel-switch install path
+  are covered by script/reducer tests (marker/gate, versioned manifest assets,
+  archives-only packaging, manifest verification, state reducers) and local
+  manifests, but no real `nightly` release or tagged stable release has been
+  published yet. Nightly builds only provide tar.gz archives for the in-app
+  updater, not deb/rpm/Arch packages.
 - `cargo-deny` (advisories, licenses, duplicate versions) and `cargo-machete`
   (unused dependencies) are not wired into CI. Dependency hygiene is currently
   enforced by review plus the architecture test's explicit allowlists.
@@ -153,8 +178,17 @@ fn queue_status(&self) -> TransferQueueStatus;
 fn next_transfer_id(&self, prefix: &str) -> TransferId;
 
 // updates and settings (optional ports)
-async fn check_for_update(&self) -> AppResult<Option<UpdateInfo>>;
-async fn install_update(&self, progress: UpdateProgress) -> AppResult<InstallOutcome>;
+async fn check_for_update(
+    &self,
+    channel: UpdateChannel,
+    manual: bool,
+) -> AppResult<Option<UpdateInfo>>;
+async fn install_update(
+    &self,
+    channel: UpdateChannel,
+    version: &str,
+    progress: UpdateProgress,
+) -> AppResult<InstallOutcome>;
 fn restart_for_update(&self) -> AppResult<()>;
 fn load_settings(&self) -> AppResult<AppSettings>;
 fn save_settings(&self, settings: &AppSettings) -> AppResult<()>;
@@ -263,6 +297,43 @@ load-more retry, chunk retry, error surfaces, and stricter error classification.
   flags, the unreachable table empty-hint, and the dead theme-apply branch.
 - Docs: PLAN now matches the code; HISTORY is chronological only; README no
   longer claims a published release; build dependencies match CI.
+
+## Release pipeline 2026-12-19
+
+- `build.yml` matrix is Linux-only: `x86_64-unknown-linux-gnu` and
+  `aarch64-unknown-linux-gnu`; Windows/macOS experimental jobs were deleted.
+- CI runs integrity and both debug builds in parallel; the release workflow runs
+  integrity, tag verification, and release builds in parallel, then gates
+  publishing on all three.
+- `linux/package.sh` produces the portable tar.gz plus `.deb`, `.rpm`, Arch
+  `.pkg.tar.zst`, and AppImage for each architecture. `linux/install-tools.sh`
+  installs pinned nfpm 2.49.2 and appimagetool 1.9.1 with SHA-256 checks.
+- `aur/gen_pkgbuild.py` generates `PKGBUILD` and `.SRCINFO` for `rundrive-bin`
+  from the tar.gz hashes; `aur/publish.sh` pushes them to AUR. The `aur` job
+  maps `AUR_USERNAME`, `AUR_EMAIL`, and `AUR_SSH_PRIVATE_KEY` secrets and skips
+  cleanly when the key is not configured.
+- Packaging script tests live in `.github/packaging/tests/test_packaging.py`
+  and run in `integrity.yml`.
+
+## Update channels and nightly (2026-12-19)
+
+- `UpdateChannel` (Stable/Nightly) is an application model; `UpdateGateway`
+  takes the channel and a `manual` flag for checks, and installs the exact
+  version the user confirmed. `RUNDRIVE_BUILD_VERSION` injects nightly versions
+  and determines the default build channel.
+- `GitHubUpdater` resolves stable vs nightly manifests, rejects a manifest from
+  the wrong channel, and prompts cross-channel switches on manual checks even
+  when the target version is lower.
+- Settings persists `update_channel` in `config.toml` alongside `theme`;
+  changing and saving it clears stale update info, checks the target channel
+  immediately, and blocks channel changes while an update is active.
+- `nightly.yml` runs daily (and on manual dispatch), gates on new `main`
+  commits via a marker in the `nightly` Release body, builds archives-only,
+  publishes/verifies the rolling `nightly` Release, then marks the commit.
+- Tests: 12 packaging-script tests (manifest generation/verification, PKGBUILD,
+  nightly marker/gate/version guards, archives-only packaging), application
+  channel parsing/version tests, infrastructure channel/manifest/switch tests,
+  TOML settings channel tests, and UI settings/update channel reducer tests.
 
 ## Next step
 

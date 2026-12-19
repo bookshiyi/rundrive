@@ -2,6 +2,8 @@
 // Settings
 // ---------------------------------------------------------------------------
 
+use rundrive_application::UpdateChannel;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ThemeChoice {
     #[default]
@@ -46,17 +48,21 @@ pub enum SettingsAction {
     /// Initial load from the persisted settings store.
     Loaded {
         theme: ThemeChoice,
+        update_channel: UpdateChannel,
     },
     ThemeChanged(ThemeChoice),
+    UpdateChannelChanged(UpdateChannel),
     SaveRequested,
-    /// The save finished for `theme`; the user may already have picked another.
+    /// The save finished for `theme` and `update_channel`; the user may already
+    /// have picked another value.
     SaveSucceeded {
         theme: ThemeChoice,
+        update_channel: UpdateChannel,
     },
     SaveFailed(String),
 }
 
-/// Settings the GUI may change: the theme, nothing else.
+/// Settings the GUI may change: theme and update channel.
 ///
 /// Sign-in configuration lives outside the GUI, so nothing here reads, edits, or
 /// displays it.
@@ -64,6 +70,8 @@ pub enum SettingsAction {
 pub struct SettingsState {
     theme: ThemeChoice,
     saved_theme: ThemeChoice,
+    update_channel: UpdateChannel,
+    saved_update_channel: UpdateChannel,
     save_error: Option<String>,
     note: Option<String>,
 }
@@ -73,6 +81,8 @@ impl Default for SettingsState {
         Self {
             theme: ThemeChoice::System,
             saved_theme: ThemeChoice::System,
+            update_channel: UpdateChannel::Stable,
+            saved_update_channel: UpdateChannel::Stable,
             save_error: None,
             note: None,
         }
@@ -88,8 +98,16 @@ impl SettingsState {
         self.theme
     }
 
+    pub fn update_channel(&self) -> UpdateChannel {
+        self.update_channel
+    }
+
+    pub fn saved_update_channel(&self) -> UpdateChannel {
+        self.saved_update_channel
+    }
+
     pub fn is_dirty(&self) -> bool {
-        self.theme != self.saved_theme
+        self.theme != self.saved_theme || self.update_channel != self.saved_update_channel
     }
 
     pub fn save_error(&self) -> Option<&str> {
@@ -102,22 +120,35 @@ impl SettingsState {
 
     pub fn apply(&mut self, action: SettingsAction) {
         match action {
-            SettingsAction::Loaded { theme } => {
+            SettingsAction::Loaded {
+                theme,
+                update_channel,
+            } => {
                 self.theme = theme;
                 self.saved_theme = theme;
+                self.update_channel = update_channel;
+                self.saved_update_channel = update_channel;
                 self.save_error = None;
             }
             SettingsAction::ThemeChanged(theme) => {
                 self.theme = theme;
                 self.note = None;
             }
+            SettingsAction::UpdateChannelChanged(update_channel) => {
+                self.update_channel = update_channel;
+                self.note = None;
+            }
             SettingsAction::SaveRequested => {
                 self.save_error = None;
             }
-            SettingsAction::SaveSucceeded { theme } => {
-                // The user may have changed the theme while the save ran; only
+            SettingsAction::SaveSucceeded {
+                theme,
+                update_channel,
+            } => {
+                // The user may have changed values while the save ran; only
                 // record what was actually written and re-derive the dirty flag.
                 self.saved_theme = theme;
+                self.saved_update_channel = update_channel;
                 self.save_error = None;
                 self.note = Some("Settings saved.".to_string());
             }

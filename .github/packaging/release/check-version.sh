@@ -28,6 +28,11 @@ if [ -z "$version" ]; then
     exit 1
 fi
 
+if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "::error::Cargo.toml version ($version) must be a plain X.Y.Z release version"
+    exit 1
+fi
+
 if [ "${1:-}" = "--print" ]; then
     echo "$version"
     exit 0

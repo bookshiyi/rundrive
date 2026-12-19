@@ -4,6 +4,7 @@ Name=RunDrive
 GenericName=Cloud File Browser
 Comment=A Linux client that works with Microsoft OneDrive
 Exec=rundrive
+Icon=rundrive
 Terminal=false
 Categories=Network;
 Keywords=OneDrive;cloud;files;browse;

@@ -6,8 +6,8 @@ use rundrive_domain::{
 
 use crate::AppResult;
 use crate::models::{
-    DownloadRequest, InstallOutcome, ListChildrenRequest, TransferQueueStatus, UpdateInfo,
-    UploadRequest,
+    DownloadRequest, InstallOutcome, ListChildrenRequest, TransferQueueStatus, UpdateChannel,
+    UpdateInfo, UploadRequest,
 };
 use crate::ports::{
     AccountStore, AuthGateway, Clock, EventSink, GraphGateway, LocalFileStore, SecretStore,
@@ -198,12 +198,21 @@ impl AppServices {
         ))
     }
 
-    pub async fn check_for_update(&self) -> AppResult<Option<UpdateInfo>> {
-        self.updater()?.check().await
+    pub async fn check_for_update(
+        &self,
+        channel: UpdateChannel,
+        manual: bool,
+    ) -> AppResult<Option<UpdateInfo>> {
+        self.updater()?.check(channel, manual).await
     }
 
-    pub async fn install_update(&self, progress: UpdateProgress) -> AppResult<InstallOutcome> {
-        self.updater()?.install(progress).await
+    pub async fn install_update(
+        &self,
+        channel: UpdateChannel,
+        version: &str,
+        progress: UpdateProgress,
+    ) -> AppResult<InstallOutcome> {
+        self.updater()?.install(channel, version, progress).await
     }
 
     pub fn restart_for_update(&self) -> AppResult<()> {

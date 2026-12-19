@@ -528,6 +528,18 @@ mod tests {
     }
 
     #[test]
+    fn changing_the_update_channel_clears_a_stale_release() {
+        let mut state = UiState::new();
+        state.apply(UiAction::Update(UpdateAction::Available(update_info())));
+        assert!(state.update().info().is_some());
+
+        state.apply(UiAction::Update(UpdateAction::ChannelChanged));
+        assert_eq!(state.update().status(), &UpdateStatus::Idle);
+        assert!(state.update().info().is_none());
+        assert!(state.update().can_check());
+    }
+
+    #[test]
     fn active_transfers_block_an_update_but_failed_ones_do_not() {
         fn transfer(id: &str) -> Transfer {
             Transfer::new(

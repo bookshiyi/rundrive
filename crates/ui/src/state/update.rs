@@ -38,6 +38,9 @@ pub enum UpdateAction {
     },
     Installed,
     InstallFailed(String),
+    /// The selected channel changed; stale results from the old channel are
+    /// discarded before the new channel is checked.
+    ChannelChanged,
 }
 
 /// Pure update view model: the known release, the current step, and whether a
@@ -131,6 +134,13 @@ impl UpdateState {
             }
             UpdateAction::InstallFailed(message) => {
                 self.status = UpdateStatus::InstallFailed(message);
+            }
+            UpdateAction::ChannelChanged => {
+                if !self.is_busy() {
+                    self.info = None;
+                    self.status = UpdateStatus::Idle;
+                    self.manual = false;
+                }
             }
         }
     }

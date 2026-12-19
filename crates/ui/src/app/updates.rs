@@ -41,6 +41,9 @@ impl RunDriveApp {
             return;
         }
 
+        // Always check the channel that is actually saved/effective; pending
+        // selector changes only take effect after Save settings succeeds.
+        let channel = self.state.settings().saved_update_channel();
         self.state
             .apply(UiAction::Update(UpdateAction::CheckStarted { manual }));
         cx.notify();
@@ -49,7 +52,7 @@ impl RunDriveApp {
             if !manual {
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
-            match services.check_for_update().await {
+            match services.check_for_update(channel, manual).await {
                 Ok(Some(info)) => vec![UiAction::Update(UpdateAction::Available(info))],
                 Ok(None) => vec![UiAction::Update(UpdateAction::UpToDate)],
                 Err(error) => vec![UiAction::Update(UpdateAction::CheckFailed(
@@ -86,6 +89,14 @@ impl RunDriveApp {
             return;
         };
 
+        // The cached UpdateInfo came from the saved channel's manifest.
+        let channel = self.state.settings().saved_update_channel();
+        let version = self
+            .state
+            .update()
+            .info()
+            .map(|info| info.version().to_string())
+            .unwrap_or_default();
         self.state
             .apply(UiAction::Update(UpdateAction::InstallStarted));
         cx.notify();
@@ -99,7 +110,7 @@ impl RunDriveApp {
             }));
         });
         spawner.spawn(Box::pin(async move {
-            let action = match services.install_update(progress).await {
+            let action = match services.install_update(channel, &version, progress).await {
                 Ok(InstallOutcome::Installed) => UpdateAction::Installed,
                 Ok(InstallOutcome::UpToDate) => UpdateAction::UpToDate,
                 Err(error) => UpdateAction::InstallFailed(error.to_string()),

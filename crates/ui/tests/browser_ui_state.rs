@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use chrono::{TimeZone, Utc};
-use rundrive_application::TransferQueueStatus;
+use rundrive_application::{TransferQueueStatus, UpdateChannel};
 use rundrive_domain::{
     Account, AccountId, Drive, DriveItem, DriveQuota, ItemId, ItemName, LocalPath, PageToken,
     Transfer, TransferDirection, TransferId, TransferState,
@@ -964,6 +964,7 @@ fn settings_load_adopts_the_persisted_theme() {
 
     settings.apply(SettingsAction::Loaded {
         theme: ThemeChoice::Dark,
+        update_channel: UpdateChannel::Stable,
     });
 
     assert_eq!(settings.theme(), ThemeChoice::Dark);
@@ -976,6 +977,7 @@ fn changing_the_theme_marks_settings_dirty_and_savable() {
     let mut settings = SettingsState::new();
     settings.apply(SettingsAction::Loaded {
         theme: ThemeChoice::System,
+        update_channel: UpdateChannel::Stable,
     });
     assert!(!settings.is_dirty());
 
@@ -988,6 +990,7 @@ fn changing_the_theme_marks_settings_dirty_and_savable() {
     assert!(settings.save_error().is_none());
     settings.apply(SettingsAction::SaveSucceeded {
         theme: ThemeChoice::Light,
+        update_channel: UpdateChannel::Stable,
     });
 
     assert!(!settings.is_dirty());
@@ -999,6 +1002,7 @@ fn reverting_a_theme_change_clears_the_dirty_flag() {
     let mut settings = SettingsState::new();
     settings.apply(SettingsAction::Loaded {
         theme: ThemeChoice::Dark,
+        update_channel: UpdateChannel::Stable,
     });
 
     settings.apply(SettingsAction::ThemeChanged(ThemeChoice::Light));
@@ -1013,6 +1017,7 @@ fn a_failed_save_keeps_the_pending_theme_and_reports_the_error() {
     let mut settings = SettingsState::new();
     settings.apply(SettingsAction::Loaded {
         theme: ThemeChoice::System,
+        update_channel: UpdateChannel::Stable,
     });
     settings.apply(SettingsAction::ThemeChanged(ThemeChoice::Dark));
 
@@ -1028,6 +1033,7 @@ fn a_successful_save_clears_the_previous_error_and_note() {
     let mut settings = SettingsState::new();
     settings.apply(SettingsAction::Loaded {
         theme: ThemeChoice::System,
+        update_channel: UpdateChannel::Stable,
     });
     settings.apply(SettingsAction::ThemeChanged(ThemeChoice::Dark));
     settings.apply(SettingsAction::SaveFailed("disk full".to_string()));
@@ -1035,6 +1041,7 @@ fn a_successful_save_clears_the_previous_error_and_note() {
 
     settings.apply(SettingsAction::SaveSucceeded {
         theme: ThemeChoice::Dark,
+        update_channel: UpdateChannel::Stable,
     });
 
     assert_eq!(
@@ -1054,11 +1061,13 @@ fn theme_choices_cycle_through_their_labels() {
     let mut settings = SettingsState::new();
     settings.apply(SettingsAction::Loaded {
         theme: ThemeChoice::System,
+        update_channel: UpdateChannel::Stable,
     });
     settings.apply(SettingsAction::ThemeChanged(ThemeChoice::Dark));
     assert_eq!(settings.theme(), ThemeChoice::Dark);
     settings.apply(SettingsAction::SaveSucceeded {
         theme: ThemeChoice::Dark,
+        update_channel: UpdateChannel::Stable,
     });
     assert!(!settings.is_dirty());
 }
@@ -1068,6 +1077,7 @@ fn a_save_that_finishes_after_another_theme_change_keeps_the_newer_choice_dirty(
     let mut settings = SettingsState::new();
     settings.apply(SettingsAction::Loaded {
         theme: ThemeChoice::System,
+        update_channel: UpdateChannel::Stable,
     });
 
     // User picks Dark and saves, then switches to Light before the save returns.
@@ -1076,6 +1086,7 @@ fn a_save_that_finishes_after_another_theme_change_keeps_the_newer_choice_dirty(
     settings.apply(SettingsAction::ThemeChanged(ThemeChoice::Light));
     settings.apply(SettingsAction::SaveSucceeded {
         theme: ThemeChoice::Dark,
+        update_channel: UpdateChannel::Stable,
     });
 
     assert_eq!(settings.theme(), ThemeChoice::Light);
@@ -1090,6 +1101,7 @@ fn a_late_save_does_not_revert_the_choice_in_the_other_order() {
     let mut settings = SettingsState::new();
     settings.apply(SettingsAction::Loaded {
         theme: ThemeChoice::System,
+        update_channel: UpdateChannel::Stable,
     });
 
     settings.apply(SettingsAction::ThemeChanged(ThemeChoice::Light));
@@ -1097,10 +1109,65 @@ fn a_late_save_does_not_revert_the_choice_in_the_other_order() {
     settings.apply(SettingsAction::ThemeChanged(ThemeChoice::Dark));
     settings.apply(SettingsAction::SaveSucceeded {
         theme: ThemeChoice::Light,
+        update_channel: UpdateChannel::Stable,
     });
 
     assert_eq!(settings.theme(), ThemeChoice::Dark);
     assert!(settings.is_dirty());
+}
+
+#[test]
+fn settings_load_adopts_the_persisted_update_channel() {
+    let mut settings = SettingsState::new();
+    settings.apply(SettingsAction::Loaded {
+        theme: ThemeChoice::System,
+        update_channel: UpdateChannel::Nightly,
+    });
+    assert_eq!(settings.update_channel(), UpdateChannel::Nightly);
+    assert_eq!(settings.saved_update_channel(), UpdateChannel::Nightly);
+    assert!(!settings.is_dirty());
+}
+
+#[test]
+fn changing_the_update_channel_marks_settings_dirty_until_saved() {
+    let mut settings = SettingsState::new();
+    settings.apply(SettingsAction::Loaded {
+        theme: ThemeChoice::System,
+        update_channel: UpdateChannel::Stable,
+    });
+
+    settings.apply(SettingsAction::UpdateChannelChanged(UpdateChannel::Nightly));
+    assert_eq!(settings.update_channel(), UpdateChannel::Nightly);
+    assert_eq!(
+        settings.saved_update_channel(),
+        UpdateChannel::Stable,
+        "a pending selector change must not become the effective channel before saving"
+    );
+    assert!(settings.is_dirty());
+    assert!(settings.note().is_none());
+
+    settings.apply(SettingsAction::SaveRequested);
+    settings.apply(SettingsAction::SaveSucceeded {
+        theme: ThemeChoice::System,
+        update_channel: UpdateChannel::Nightly,
+    });
+    assert!(!settings.is_dirty());
+    assert_eq!(settings.saved_update_channel(), UpdateChannel::Nightly);
+    assert_eq!(settings.note(), Some("Settings saved."));
+}
+
+#[test]
+fn a_failed_channel_save_keeps_the_pending_choice_dirty() {
+    let mut settings = SettingsState::new();
+    settings.apply(SettingsAction::Loaded {
+        theme: ThemeChoice::System,
+        update_channel: UpdateChannel::Stable,
+    });
+    settings.apply(SettingsAction::UpdateChannelChanged(UpdateChannel::Nightly));
+    settings.apply(SettingsAction::SaveFailed("disk full".to_string()));
+    assert_eq!(settings.update_channel(), UpdateChannel::Nightly);
+    assert!(settings.is_dirty());
+    assert_eq!(settings.save_error(), Some("disk full"));
 }
 
 #[test]

@@ -29,7 +29,7 @@ use rundrive_infrastructure::runtime::{BackendRuntime, TokioTimer};
 use rundrive_infrastructure::settings::TomlSettingsStore;
 use rundrive_infrastructure::stores::{JsonAccountStore, SecretServiceStore};
 use rundrive_infrastructure::token::TokenManager;
-use rundrive_infrastructure::update::GitHubUpdater;
+use rundrive_infrastructure::update::{GitHubUpdater, app_version, updates_enabled};
 use rundrive_ui::{RunDriveApp, ThemeChoice, UiEnvironment};
 use tray::TrayAction;
 
@@ -94,8 +94,9 @@ fn main() {
 
     let environment = UiEnvironment {
         download_dir: download_directory(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: app_version().to_string(),
         theme,
+        update_channel: initial_settings.update_channel,
         updates_enabled: updates_enabled(),
     };
 
@@ -188,16 +189,6 @@ fn main() {
                 .detach();
             }
         });
-}
-
-/// Release builds may update themselves; a debug build only does so when the
-/// developer explicitly opts in.
-fn updates_enabled() -> bool {
-    !cfg!(debug_assertions)
-        || matches!(
-            std::env::var("RUNDRIVE_UPDATE_DEV").as_deref(),
-            Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes") | Ok("on")
-        )
 }
 
 fn download_directory() -> PathBuf {
