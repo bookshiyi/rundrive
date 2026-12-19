@@ -4,22 +4,26 @@ CI 和发布相关的脚本、静态资源。运行时业务代码不依赖这�
 
 | 路径 | 用途 |
 | --- | --- |
+| `metadata.py` | Linux 打包共享元数据：目标架构、依赖、文件布局、tar 文件清单 |
 | `linux/package.sh` | 把一个 Linux 二进制打成 tar.gz、deb、rpm、Arch 包和 AppImage |
+| `linux/prepare_linux_package.py` | 由 `metadata.py` 生成 nfpm 配置/pkgroot 与 AppImage AppDir |
 | `linux/install-tools.sh` | 下载固定版本的 nfpm 与 appimagetool（带 SHA-256 校验） |
 | `linux/rundrive.desktop` | XDG 桌面入口（`Exec=rundrive`，`Icon=rundrive`） |
 | `linux/rundrive.png` / `.svg` | 256×256 PNG 打包图标与 SVG 源文件（打包脚本使用 PNG） |
 | `linux/INSTALL.txt` | 归档内的安装/配置/依赖说明 |
 | `aur/gen_pkgbuild.py` | 由两个 Linux tar.gz 生成 `rundrive-bin` 的 `PKGBUILD` 和 `.SRCINFO` |
 | `aur/publish.sh` | 提交并推送 `PKGBUILD`/`.SRCINFO` 到 AUR |
+| `aur/setup-ssh.sh` | 根据 `AUR_SSH_PRIVATE_KEY` 配置 AUR SSH key/known_hosts/config |
 | `release/check-version.sh` | 读取 workspace 版本；校验 tag 与该版本一致 |
 | `release/gen_manifest.py` | 由两个 Linux tar.gz 生成 `latest.json`（稳定版/Nightly 共用，含 SHA-256） |
 | `release/verify_manifest.py` | 验发布后的 `latest.json` 版本、digest 和资产可达性 |
 | `release/verify-published.sh` | 用客户端实际访问的稳定 URL 轮询验证发布结果 |
+| `release/verify-url.sh` | 稳定版/Nightly 共用的清单发布轮询验证脚本 |
 | `nightly/marker.sh` | Nightly Release body 里“已成功构建”标记的读写 |
 | `nightly/resolve-nightly.sh` | 判断 main 是否有新提交并计算 nightly 版本号 |
 | `nightly/publish-nightly.sh` | 创建/替换滚动 `nightly` 预发布 Release |
 | `nightly/mark-nightly.sh` | 线上回验成功后写入构建提交标记 |
-| `tests/test_packaging.py` | 打包清单/PKGBUILD 生成脚本的单元测试 |
+| `tests/test_packaging.py` | 打包元数据/清单/PKGBUILD/Nightly/AUR/Tooling 脚本测试 |
 
 ## Linux 产物
 
@@ -62,10 +66,11 @@ CI 和发布相关的脚本、静态资源。运行时业务代码不依赖这�
 | `AUR_USERNAME` | AUR 用户名；也用作 git 提交作者名 |
 | `AUR_EMAIL` | git 提交作者邮箱 |
 | `AUR_SSH_PRIVATE_KEY` | 已添加到 AUR 账号的 SSH 私钥（完整 PEM/OpenSSH 内容） |
+| `AUR_KNOWN_HOSTS` | 可选：`ssh-keyscan aur.archlinux.org` 输出；未设置时发布步骤临时扫描 |
 
 如果 `AUR_SSH_PRIVATE_KEY` 为空，job 会跳过并输出 notice，不影响 GitHub
-Release。SSH 主机指纹在发布时用 `ssh-keyscan aur.archlinux.org` 写入
-`known_hosts`。
+Release。SSH 主机指纹优先使用可选的 `AUR_KNOWN_HOSTS` secret；未设置时在发布
+时用 `ssh-keyscan aur.archlinux.org` 写入 `known_hosts`。
 
 使用这些文件的 workflow：
 

@@ -135,15 +135,7 @@ jobs:
           VERSION: ${{ needs.gate.outputs.version }}
         run: |
           url="https://github.com/${REPO}/releases/download/nightly/latest.json"
-          for attempt in 1 2 3 4 5 6 7 8 9 10; do
-            if python3 .github/packaging/release/verify_manifest.py "$url" "$VERSION" nightly; then
-              exit 0
-            fi
-            echo "nightly manifest not ready (attempt ${attempt}/10), retrying…"
-            sleep 3
-          done
-          echo "::error::published nightly manifest did not become available"
-          exit 1
+          bash .github/packaging/release/verify-url.sh "$url" "$VERSION" nightly
 
       - name: Mark nightly commit
         shell: bash

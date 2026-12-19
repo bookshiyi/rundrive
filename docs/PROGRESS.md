@@ -87,14 +87,15 @@ cargo fmt --all -- --check                              # exit 0
 cargo check --workspace --all-targets --locked          # Finished
 cargo clippy --workspace --all-targets --locked -D warnings  # Finished
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked  # Finished
-cargo test --workspace --all-targets --locked           # 284 passed, 0 failed, 1 ignored
+cargo test --workspace --all-targets --locked           # 287 passed, 0 failed, 1 ignored
+python3 -m unittest discover -s .github/packaging/tests -v  # 21 passed
 cargo build -p rundrive --locked                        # Finished
 ldd target/debug/rundrive | grep -i x11                  # no output
 ```
 
 Test breakdown: app 10 (3 unit + 7 architecture), application 55 (3 unit +
 18 queue + 34 use-case), domain 23 (9 unit + 14 integration), infrastructure
-104 passed + 1 ignored, ui 92 (39 unit + 53 reducer).
+104 passed + 1 ignored, ui 95 (41 unit + 54 reducer); packaging scripts 21.
 
 Wayland:
 
@@ -139,8 +140,8 @@ keyring daemon via
   end-to-end yet.
 - AUR publishing uses the configured `AUR_USERNAME`, `AUR_EMAIL`, and
   `AUR_SSH_PRIVATE_KEY` repository secrets; it skips with a notice when the
-  private key is empty. Host keys are scanned at publish time because no
-  `known_hosts` secret is configured.
+  private key is empty. Optional `AUR_KNOWN_HOSTS` pins the host key; otherwise
+  `ssh-keyscan` runs at publish time.
 - AppImage bundles the binary, desktop file, and icon, but relies on the host
   Wayland/Vulkan/fontconfig stack (the same runtime dependencies as the
   packages); no bundled libraries are added.
@@ -330,10 +331,35 @@ load-more retry, chunk retry, error surfaces, and stricter error classification.
 - `nightly.yml` runs daily (and on manual dispatch), gates on new `main`
   commits via a marker in the `nightly` Release body, builds archives-only,
   publishes/verifies the rolling `nightly` Release, then marks the commit.
-- Tests: 12 packaging-script tests (manifest generation/verification, PKGBUILD,
-  nightly marker/gate/version guards, archives-only packaging), application
-  channel parsing/version tests, infrastructure channel/manifest/switch tests,
-  TOML settings channel tests, and UI settings/update channel reducer tests.
+- Tests: 21 packaging-script tests (shared metadata, manifest generation and
+  verification, PKGBUILD, nightly marker/gate/version guards, AUR publish/SSH,
+  install-tools checksums, archives-only and full package layouts, Nightly
+  release upload/retention), application channel parsing/version tests,
+  infrastructure channel/manifest/switch tests, TOML settings channel tests,
+  and UI settings/update channel/generation reducer tests.
+
+## Structural review fixes (2026-12-19)
+
+- Update results now carry `UpdateChannel`; `UpdateInfo` owns the channel and
+  `UpdateState` tracks a check generation. Stale results and results from a
+  different channel are ignored, and `ChannelChanged` invalidates an in-flight
+  check.
+- `update_channel = None` again means “follow the build channel”: the UI stores
+  no explicit override when the selected channel equals the build channel.
+- Packaging metadata is centralized in `.github/packaging/metadata.py` for
+  targets, dependencies, file layout and tarball file lists; nfpm config,
+  AppImage layout, PKGBUILD and manifest scripts consume the same source.
+- Nightly releases use versioned assets, keep the previous version as a grace
+  period, and share `release/verify-url.sh` for post-publish verification.
+- HTTP `User-Agent` uses the injected build version; `UpdateChannel::label`
+  was removed from the application model in favor of UI labels; manifest
+  overrides always validate the channel.
+- Packaging/release scripts now have 21 tests covering full package layout with
+  fake tools, AUR publish paths, SSH setup, install-tools checksum failure,
+  Nightly new/existing release flows and manifest verification.
+- Docs (`VERIFICATION.md`, `PLAN.md`, README, AGENTS, packaging README and
+  GOAL) were synchronized with the new channels, Nightly, packaging and AUR
+  behavior.
 
 ## Next step
 

@@ -34,6 +34,10 @@ impl RunDriveApp {
         };
         let theme = self.state.settings().theme();
         let update_channel = self.state.settings().update_channel();
+        let update_channel_preference = self
+            .state
+            .settings()
+            .channel_preference(self.environment.build_channel);
         let channel_changed = update_channel != self.state.settings().saved_update_channel();
         if channel_changed && self.state.update().is_busy() {
             self.state
@@ -53,7 +57,7 @@ impl RunDriveApp {
         spawner.spawn(Box::pin(async move {
             let settings = AppSettings {
                 theme: Some(theme.as_str().to_string()),
-                update_channel: Some(update_channel),
+                update_channel: update_channel_preference,
             };
             let action = match services.save_settings(&settings) {
                 Ok(()) => UiAction::Settings(SettingsAction::SaveSucceeded {

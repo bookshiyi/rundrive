@@ -293,7 +293,7 @@ pub fn action_for_event(event: &AppEvent) -> Option<UiAction> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rundrive_application::UpdateInfo;
+    use rundrive_application::{UpdateChannel, UpdateInfo};
     use rundrive_domain::{AccountId, DriveQuota, ItemId, ItemName, TransferDirection, TransferId};
 
     fn account() -> Account {
@@ -427,24 +427,39 @@ mod tests {
         assert!(!state.browser().has_drive());
     }
 
-    fn update_info() -> UpdateInfo {
+    fn update_info_for(channel: UpdateChannel) -> UpdateInfo {
         UpdateInfo::new(
+            channel,
             "0.2.0",
             Some("2026-12-14T00:00:00Z".to_string()),
             Some("https://github.com/bookshiyi/rundrive/releases/tag/v0.2.0".to_string()),
         )
     }
 
+    fn update_info() -> UpdateInfo {
+        update_info_for(UpdateChannel::Stable)
+    }
+
+    fn start_check(state: &mut UiState, manual: bool) -> u64 {
+        let channel = state.update().channel();
+        state.apply(UiAction::Update(UpdateAction::CheckStarted {
+            manual,
+            channel,
+        }));
+        state.update().generation()
+    }
+
     #[test]
     fn an_available_update_is_installed_in_place() {
         let mut state = UiState::new();
-        state.apply(UiAction::Update(UpdateAction::CheckStarted {
-            manual: true,
-        }));
+        let generation = start_check(&mut state, true);
         assert_eq!(state.update().status(), &UpdateStatus::Checking);
         assert!(!state.update().can_check());
 
-        state.apply(UiAction::Update(UpdateAction::Available(update_info())));
+        state.apply(UiAction::Update(UpdateAction::Available {
+            generation,
+            info: update_info(),
+        }));
         assert_eq!(state.update().status(), &UpdateStatus::Available);
         assert!(state.update().can_install());
 
@@ -475,20 +490,18 @@ mod tests {
     #[test]
     fn automatic_check_failures_stay_silent_but_manual_ones_show() {
         let mut state = UiState::new();
-        state.apply(UiAction::Update(UpdateAction::CheckStarted {
-            manual: false,
+        let generation = start_check(&mut state, false);
+        state.apply(UiAction::Update(UpdateAction::CheckFailed {
+            generation,
+            message: "offline".to_string(),
         }));
-        state.apply(UiAction::Update(UpdateAction::CheckFailed(
-            "offline".to_string(),
-        )));
         assert_eq!(state.update().status(), &UpdateStatus::Idle);
 
-        state.apply(UiAction::Update(UpdateAction::CheckStarted {
-            manual: true,
+        let generation = start_check(&mut state, true);
+        state.apply(UiAction::Update(UpdateAction::CheckFailed {
+            generation,
+            message: "offline".to_string(),
         }));
-        state.apply(UiAction::Update(UpdateAction::CheckFailed(
-            "offline".to_string(),
-        )));
         assert_eq!(
             state.update().status(),
             &UpdateStatus::CheckFailed("offline".to_string())
@@ -499,14 +512,13 @@ mod tests {
     #[test]
     fn a_manual_up_to_date_check_is_reported() {
         let mut state = UiState::new();
-        state.apply(UiAction::Update(UpdateAction::CheckStarted {
-            manual: false,
+        let generation = start_check(&mut state, false);
+        state.apply(UiAction::Update(UpdateAction::Available {
+            generation,
+            info: update_info(),
         }));
-        state.apply(UiAction::Update(UpdateAction::Available(update_info())));
-        state.apply(UiAction::Update(UpdateAction::CheckStarted {
-            manual: true,
-        }));
-        state.apply(UiAction::Update(UpdateAction::UpToDate));
+        let generation = start_check(&mut state, true);
+        state.apply(UiAction::Update(UpdateAction::UpToDate { generation }));
         assert_eq!(state.update().status(), &UpdateStatus::UpToDate);
         assert!(state.update().info().is_none());
         assert!(!state.update().can_install());
@@ -515,7 +527,10 @@ mod tests {
     #[test]
     fn install_failure_keeps_the_release_visible_for_a_retry() {
         let mut state = UiState::new();
-        state.apply(UiAction::Update(UpdateAction::Available(update_info())));
+        state.apply(UiAction::Update(UpdateAction::Available {
+            generation: state.update().generation(),
+            info: update_info(),
+        }));
         state.apply(UiAction::Update(UpdateAction::InstallStarted));
         state.apply(UiAction::Update(UpdateAction::InstallFailed(
             "not writable".to_string(),
@@ -530,13 +545,62 @@ mod tests {
     #[test]
     fn changing_the_update_channel_clears_a_stale_release() {
         let mut state = UiState::new();
-        state.apply(UiAction::Update(UpdateAction::Available(update_info())));
+        state.apply(UiAction::Update(UpdateAction::Available {
+            generation: state.update().generation(),
+            info: update_info(),
+        }));
         assert!(state.update().info().is_some());
 
-        state.apply(UiAction::Update(UpdateAction::ChannelChanged));
+        state.apply(UiAction::Update(UpdateAction::ChannelChanged(
+            UpdateChannel::Nightly,
+        )));
         assert_eq!(state.update().status(), &UpdateStatus::Idle);
         assert!(state.update().info().is_none());
+        assert_eq!(state.update().channel(), UpdateChannel::Nightly);
         assert!(state.update().can_check());
+    }
+
+    #[test]
+    fn channel_change_during_a_check_invalidates_the_old_result() {
+        let mut state = UiState::new();
+        let old_generation = start_check(&mut state, true);
+        assert!(state.update().is_busy());
+
+        state.apply(UiAction::Update(UpdateAction::ChannelChanged(
+            UpdateChannel::Nightly,
+        )));
+        assert_eq!(state.update().status(), &UpdateStatus::Idle);
+        assert!(state.update().can_check());
+
+        state.apply(UiAction::Update(UpdateAction::Available {
+            generation: old_generation,
+            info: update_info_for(UpdateChannel::Stable),
+        }));
+        assert_eq!(state.update().status(), &UpdateStatus::Idle);
+        assert!(state.update().info().is_none());
+
+        let generation = start_check(&mut state, true);
+        state.apply(UiAction::Update(UpdateAction::Available {
+            generation,
+            info: update_info_for(UpdateChannel::Nightly),
+        }));
+        assert_eq!(state.update().status(), &UpdateStatus::Available);
+        assert_eq!(
+            state.update().info().map(|info| info.channel()),
+            Some(UpdateChannel::Nightly)
+        );
+    }
+
+    #[test]
+    fn a_result_from_the_wrong_channel_is_ignored() {
+        let mut state = UiState::new();
+        let generation = start_check(&mut state, true);
+        state.apply(UiAction::Update(UpdateAction::Available {
+            generation,
+            info: update_info_for(UpdateChannel::Nightly),
+        }));
+        assert_eq!(state.update().status(), &UpdateStatus::Checking);
+        assert!(state.update().info().is_none());
     }
 
     #[test]

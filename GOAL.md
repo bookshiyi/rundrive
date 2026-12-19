@@ -3,7 +3,7 @@
 Status: implementation, automated verification, and user acceptance passed;
 no tagged release has been published yet
 Owner: bookshiyi
-Last updated: 2026-12-15
+Last updated: 2026-12-19
 
 ## One-line goal
 
@@ -75,6 +75,10 @@ Ship a Wayland-only Linux desktop client for a **single personal Microsoft OneDr
   active-count and load-more fixes, in-place chunk retry, explicit partial-file
   state, one error surface, release-pipeline fixes, and architecture fitness
   tests.
+- 2026-12-19: Linux-only CI with multi-format packaging, AUR publishing,
+  Stable/Nightly in-app update channels, rolling Nightly workflow, shared
+  packaging metadata, generation-guarded update checks, and expanded script
+  tests. Real tagged/Nightly/AUR releases remain to be exercised.
 
 ## Explicit non-goals for this MVP
 

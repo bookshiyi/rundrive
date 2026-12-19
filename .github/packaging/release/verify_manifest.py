@@ -7,8 +7,12 @@ import hashlib
 import json
 import sys
 import urllib.request
+from pathlib import Path
 
-TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import metadata  # noqa: E402
+
+TARGETS = metadata.UPDATE_TARGETS
 
 
 def sha256_url(url: str) -> str:

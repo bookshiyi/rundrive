@@ -42,6 +42,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 notes="$work/notes.md"
 placeholder="$work/placeholder.md"
+previous_version=""
 
 cat > "$notes" <<EOF
 main 分支的每日构建（${date}）。
@@ -87,6 +88,7 @@ case "$code" in
                 'import json, sys; print(json.load(open(sys.argv[1]))["releases"][0]["version"])' \
                 "$current_dir/latest.json")" \
                 || die "cannot read the current nightly manifest version"
+            previous_version="$current_version"
             if [ "$current_version" != "$version" ]; then
                 newest="$(printf '%s\n%s\n' "$current_version" "$version" | sort -V | tail -n1)"
                 if [ "$newest" != "$version" ]; then
@@ -136,7 +138,8 @@ gh release edit "$tag" \
     --prerelease \
     --latest=false
 
-# 只清理不在本次发布集合里的旧版本化资产；即使清理失败也不影响新 manifest。
+# 清理旧版本化资产，但保留当前版本和上一版本（宽限期），避免刚拿到旧
+# manifest 的客户端下载中断。
 keep_file="$work/keep.txt"
 for file in "$dist"/*; do
     basename "$file"
@@ -145,9 +148,15 @@ gh release view "$tag" --json assets --jq '.assets[].name' > "$work/remote-asset
     || true
 while IFS= read -r old_asset; do
     [ -n "$old_asset" ] || continue
-    if ! grep -Fxq "$old_asset" "$keep_file"; then
-        echo "removing old nightly asset: $old_asset" >&2
-        gh release delete-asset "$tag" "$old_asset" --yes >/dev/null 2>&1 || true
+    if grep -Fxq "$old_asset" "$keep_file"; then
+        continue
+    fi
+    if [ -n "$previous_version" ] && [[ "$old_asset" == "rundrive-${previous_version}-"* ]]; then
+        continue
+    fi
+    echo "removing old nightly asset: $old_asset" >&2
+    if ! gh release delete-asset "$tag" "$old_asset" --yes >/dev/null 2>&1; then
+        echo "::warning::could not remove old nightly asset: $old_asset" >&2
     fi
 done < "$work/remote-assets.txt"
 

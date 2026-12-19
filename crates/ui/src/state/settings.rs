@@ -106,6 +106,12 @@ impl SettingsState {
         self.saved_update_channel
     }
 
+    /// Persisted preference: `None` follows the installed binary's build
+    /// channel; only a non-default choice is stored explicitly.
+    pub fn channel_preference(&self, build_channel: UpdateChannel) -> Option<UpdateChannel> {
+        (self.update_channel != build_channel).then_some(self.update_channel)
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.theme != self.saved_theme || self.update_channel != self.saved_update_channel
     }

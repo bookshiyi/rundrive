@@ -21,6 +21,13 @@ use crate::components::format::format_bytes;
 use crate::state::{ThemeChoice, UpdateStatus};
 use rundrive_application::UpdateChannel;
 
+fn channel_label(channel: UpdateChannel) -> &'static str {
+    match channel {
+        UpdateChannel::Stable => "Stable",
+        UpdateChannel::Nightly => "Nightly",
+    }
+}
+
 pub fn render(
     app: &mut RunDriveApp,
     _window: &mut Window,
@@ -44,10 +51,14 @@ pub fn render(
     let version = app.environment().version.clone();
     let update_channel = app.state().settings().update_channel();
     let saved_update_channel = app.state().settings().saved_update_channel();
-    let build_channel = UpdateChannel::from_version(&version);
-    let switching_channel = saved_update_channel != build_channel;
+    let build_channel = app.environment().build_channel;
     let update_status = app.state().update().status().clone();
     let update_info = app.state().update().info().cloned();
+    let available_channel = update_info
+        .as_ref()
+        .map(|info| info.channel())
+        .unwrap_or(saved_update_channel);
+    let switching_channel = available_channel != build_channel;
     let can_check = app.state().update().can_check();
     let can_install = app.state().update().can_install();
 
@@ -55,7 +66,7 @@ pub fn render(
     for choice in [UpdateChannel::Stable, UpdateChannel::Nightly] {
         let active = choice == update_channel;
         let button = Button::new(format!("update-channel-{}", choice.key()))
-            .label(choice.label())
+            .label(channel_label(choice))
             .compact()
             .disabled(!can_check);
         let button = if active {
@@ -89,7 +100,7 @@ pub fn render(
         UpdateStatus::Idle => {
             format!(
                 "RunDrive {version} is installed. Update channel: {}. Updates are checked at startup.",
-                saved_update_channel.label()
+                channel_label(saved_update_channel)
             )
         }
         UpdateStatus::Checking => "Checking for updates…".to_string(),
@@ -99,7 +110,7 @@ pub fn render(
                 if switching_channel {
                     format!(
                         "{} version {} is available. Switching channels will install it.",
-                        saved_update_channel.label(),
+                        channel_label(info.channel()),
                         info.version()
                     )
                 } else {
@@ -109,7 +120,7 @@ pub fn render(
             .unwrap_or_else(|| "An update is available.".to_string()),
         UpdateStatus::UpToDate => format!(
             "You are up to date on the {} channel.",
-            saved_update_channel.label()
+            channel_label(saved_update_channel)
         ),
         UpdateStatus::Downloading { downloaded, total } => match total {
             Some(total) if *total > 0 => format!(

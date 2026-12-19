@@ -11,28 +11,19 @@ import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import metadata  # noqa: E402
+
 PKGNAME = "rundrive-bin"
 REPO = "bookshiyi/rundrive"
 TARGETS = {
     "x86_64": "x86_64-unknown-linux-gnu",
     "aarch64": "aarch64-unknown-linux-gnu",
 }
-DESCRIPTION = "RunDrive is a Linux client that works with Microsoft OneDrive."
-URL = "https://github.com/bookshiyi/rundrive"
-DEPENDS = (
-    "glibc",
-    "gcc-libs",
-    "wayland",
-    "libxkbcommon",
-    "fontconfig",
-    "freetype2",
-    "vulkan-icd-loader",
-    "xdg-desktop-portal",
-)
-OPTDEPENDS = (
-    "xdg-desktop-portal-gtk: portal backend for GNOME",
-    "xdg-desktop-portal-kde: portal backend for KDE",
-)
+DESCRIPTION = metadata.DESCRIPTION
+URL = metadata.HOMEPAGE
+DEPENDS = metadata.PACKAGE_DEPENDS["archlinux"]
+OPTDEPENDS = metadata.AUR_OPTDEPENDS
 
 
 def sha256(path: Path) -> str:

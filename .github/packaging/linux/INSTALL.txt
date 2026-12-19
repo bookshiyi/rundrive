@@ -8,7 +8,7 @@ Recommended packages
 --------------------
 Prefer your distribution package when one is provided:
   * Debian/Ubuntu: `sudo apt install ./rundrive_<version>_<arch>.deb`
-  * Fedora/RHEL/openSUSE: `sudo dnf install ./rundrive-<version>-1.<arch>.rpm`
+  * Fedora/RHEL: `sudo dnf install ./rundrive-<version>-1.<arch>.rpm`
   * Arch Linux: `sudo pacman -U ./rundrive-<version>-1-<arch>.pkg.tar.zst`
     or install `rundrive-bin` from the AUR.
   * AppImage: `chmod +x rundrive-<version>-<arch>.AppImage` and run it

@@ -105,7 +105,7 @@ impl RunDriveApp {
             && channel != previous_saved_channel
         {
             self.state
-                .apply(UiAction::Update(UpdateAction::ChannelChanged));
+                .apply(UiAction::Update(UpdateAction::ChannelChanged(channel)));
             self.start_update_check(true, cx);
         }
 

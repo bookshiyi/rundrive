@@ -75,8 +75,10 @@ channel, so Nightly → Stable can install a lower version. Nightly builds injec
 a version like `0.1.0-nightly.20261219.42`, which also determines the default
 channel when no preference is saved.
 
-Development builds skip automatic checks; set `RUNDRIVE_UPDATE_DEV=1` and
-optionally `RUNDRIVE_UPDATE_MANIFEST=<url>` to exercise the flow locally.
+Debug builds disable all update checks (including manual checks) unless
+`RUNDRIVE_UPDATE_DEV=1` is set; that opt-in also accepts
+`RUNDRIVE_UPDATE_MANIFEST=<url>` for local testing. Release builds ignore the
+manifest override.
 
 ## CI, packaging, and releases
 
@@ -95,7 +97,7 @@ Release artifacts for both architectures:
 
 - `rundrive-<target>.tar.gz` — portable archive (also used by in-app updates);
 - `rundrive_<version>_<arch>.deb` — Debian/Ubuntu;
-- `rundrive-<version>-1.<arch>.rpm` — Fedora/RHEL/openSUSE;
+- `rundrive-<version>-1.<arch>.rpm` — Fedora/RHEL;
 - `rundrive-<version>-1-<arch>.pkg.tar.zst` — Arch Linux;
 - `rundrive-<version>-<arch>.AppImage` — AppImage;
 - `SHA256SUMS`, `latest.json`, and SLSA build provenance.
@@ -128,6 +130,7 @@ gh attestation verify rundrive-x86_64-unknown-linux-gnu.tar.gz --repo bookshiyi/
 The local equivalent of the gating checks:
 
 ```bash
+python3 -m unittest discover -s .github/packaging/tests -v
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked

@@ -59,38 +59,24 @@ fn env_flag(name: &str) -> bool {
     )
 }
 
-struct ResolvedManifest {
-    url: String,
-    /// True for the runtime override used by tests/local development; channel
-    /// validation is skipped so one mock manifest can exercise both channels.
-    is_dev_override: bool,
-}
-
 fn clean(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
 }
 
-fn resolve_manifest(
+fn resolve_manifest_url(
     channel: UpdateChannel,
     runtime_override: Option<&str>,
     compile_time_override: Option<&str>,
     allow_runtime_override: bool,
-) -> ResolvedManifest {
+) -> String {
     if allow_runtime_override && let Some(url) = clean(runtime_override) {
-        return ResolvedManifest {
-            url: url.to_string(),
-            is_dev_override: true,
-        };
+        return url.to_string();
     }
-    let url = match channel {
+    match channel {
         UpdateChannel::Stable => clean(compile_time_override)
             .unwrap_or(DEFAULT_STABLE_MANIFEST_URL)
             .to_string(),
         UpdateChannel::Nightly => DEFAULT_NIGHTLY_MANIFEST_URL.to_string(),
-    };
-    ResolvedManifest {
-        url,
-        is_dev_override: false,
     }
 }
 
@@ -98,12 +84,12 @@ fn resolve_manifest(
 ///
 /// Runtime `RUNDRIVE_UPDATE_MANIFEST` is accepted only in debug builds; a
 /// shipped release build must never be redirectable through its environment.
-fn manifest_for_channel(channel: UpdateChannel) -> ResolvedManifest {
+fn manifest_for_channel(channel: UpdateChannel) -> String {
     let allow_runtime_override = cfg!(debug_assertions);
     let runtime = allow_runtime_override
         .then(|| std::env::var("RUNDRIVE_UPDATE_MANIFEST").ok())
         .flatten();
-    resolve_manifest(
+    resolve_manifest_url(
         channel,
         runtime.as_deref(),
         option_env!("RUNDRIVE_UPDATE_MANIFEST"),
@@ -167,12 +153,9 @@ impl GitHubUpdater {
         self
     }
 
-    fn manifest_for(&self, channel: UpdateChannel) -> ResolvedManifest {
+    fn manifest_for(&self, channel: UpdateChannel) -> String {
         match self.manifest_override.as_ref() {
-            Some(url) => ResolvedManifest {
-                url: url.clone(),
-                is_dev_override: false,
-            },
+            Some(url) => url.clone(),
             None => manifest_for_channel(channel),
         }
     }
@@ -204,9 +187,9 @@ impl GitHubUpdater {
         channel: UpdateChannel,
         manual: bool,
     ) -> AppResult<Option<UpdateInfo>> {
-        let manifest = self.manifest_for(channel);
+        let manifest_url = self.manifest_for(channel);
         let updater = self
-            .builder(&manifest.url, CHECK_TIMEOUT)
+            .builder(&manifest_url, CHECK_TIMEOUT)
             .build()
             .map_err(describe_error)?;
 
@@ -219,10 +202,10 @@ impl GitHubUpdater {
         })?;
         let version = release.version();
 
-        if !manifest.is_dev_override && UpdateChannel::from_version(version) != channel {
+        if UpdateChannel::from_version(version) != channel {
             return Err(AppError::Protocol(format!(
                 "The update manifest returned version {version}, which does not belong to the {} channel.",
-                channel.label()
+                channel.key()
             )));
         }
 
@@ -232,6 +215,7 @@ impl GitHubUpdater {
         }
 
         Ok(Some(UpdateInfo::new(
+            channel,
             version.to_string(),
             (!release.date().is_empty()).then(|| release.date().to_string()),
             release.release_notes_url().map(str::to_string),
@@ -244,8 +228,8 @@ impl GitHubUpdater {
         version: &str,
         progress: UpdateProgress,
     ) -> AppResult<InstallOutcome> {
-        let manifest = self.manifest_for(channel);
-        let mut builder = self.builder(&manifest.url, DOWNLOAD_TIMEOUT);
+        let manifest_url = self.manifest_for(channel);
+        let mut builder = self.builder(&manifest_url, DOWNLOAD_TIMEOUT);
         // Install exactly the release the user confirmed; channel switches may
         // target a lower version than the installed build.
         builder.release_tag(version);
@@ -382,44 +366,43 @@ mod tests {
 
     #[test]
     fn each_channel_has_its_own_manifest() {
-        let stable = resolve_manifest(UpdateChannel::Stable, None, None, true);
-        assert_eq!(stable.url, DEFAULT_STABLE_MANIFEST_URL);
-        assert!(!stable.is_dev_override);
-
-        let nightly = resolve_manifest(UpdateChannel::Nightly, None, None, true);
-        assert_eq!(nightly.url, DEFAULT_NIGHTLY_MANIFEST_URL);
-        assert!(!nightly.is_dev_override);
-
-        let mock = resolve_manifest(
-            UpdateChannel::Stable,
-            Some("  http://localhost/manifest.json  "),
-            None,
-            true,
+        assert_eq!(
+            resolve_manifest_url(UpdateChannel::Stable, None, None, true),
+            DEFAULT_STABLE_MANIFEST_URL
         );
-        assert_eq!(mock.url, "http://localhost/manifest.json");
-        assert!(mock.is_dev_override);
+        assert_eq!(
+            resolve_manifest_url(UpdateChannel::Nightly, None, None, true),
+            DEFAULT_NIGHTLY_MANIFEST_URL
+        );
+        assert_eq!(
+            resolve_manifest_url(
+                UpdateChannel::Stable,
+                Some("  http://localhost/manifest.json  "),
+                None,
+                true
+            ),
+            "http://localhost/manifest.json"
+        );
     }
 
     #[test]
     fn runtime_override_is_only_used_when_allowed() {
         assert_eq!(
-            resolve_manifest(
+            resolve_manifest_url(
                 UpdateChannel::Stable,
                 Some("http://localhost/manifest.json"),
                 None,
                 true
-            )
-            .url,
+            ),
             "http://localhost/manifest.json"
         );
         assert_eq!(
-            resolve_manifest(
+            resolve_manifest_url(
                 UpdateChannel::Stable,
                 Some("http://localhost/manifest.json"),
                 None,
                 false
-            )
-            .url,
+            ),
             DEFAULT_STABLE_MANIFEST_URL
         );
     }
@@ -427,29 +410,27 @@ mod tests {
     #[test]
     fn compile_time_manifest_is_used_before_the_default() {
         assert_eq!(
-            resolve_manifest(
+            resolve_manifest_url(
                 UpdateChannel::Stable,
                 None,
                 Some("https://example.test/latest.json"),
                 false
-            )
-            .url,
+            ),
             "https://example.test/latest.json"
         );
         // Nightly always uses the fixed rolling tag unless a dev runtime
         // override is active.
         assert_eq!(
-            resolve_manifest(
+            resolve_manifest_url(
                 UpdateChannel::Nightly,
                 None,
                 Some("https://example.test/latest.json"),
                 false
-            )
-            .url,
+            ),
             DEFAULT_NIGHTLY_MANIFEST_URL
         );
         assert_eq!(
-            resolve_manifest(UpdateChannel::Stable, Some("   "), None, true).url,
+            resolve_manifest_url(UpdateChannel::Stable, Some("   "), None, true),
             DEFAULT_STABLE_MANIFEST_URL
         );
     }

@@ -1157,6 +1157,31 @@ fn changing_the_update_channel_marks_settings_dirty_until_saved() {
 }
 
 #[test]
+fn channel_preference_stays_follow_build_when_matching_the_build_channel() {
+    let mut settings = SettingsState::new();
+    settings.apply(SettingsAction::Loaded {
+        theme: ThemeChoice::System,
+        update_channel: UpdateChannel::Nightly,
+    });
+    assert_eq!(
+        settings.channel_preference(UpdateChannel::Nightly),
+        None,
+        "the build channel itself is stored as follow-build, not as an explicit override"
+    );
+    assert_eq!(
+        settings.channel_preference(UpdateChannel::Stable),
+        Some(UpdateChannel::Nightly)
+    );
+
+    settings.apply(SettingsAction::UpdateChannelChanged(UpdateChannel::Stable));
+    assert_eq!(
+        settings.channel_preference(UpdateChannel::Nightly),
+        Some(UpdateChannel::Stable)
+    );
+    assert_eq!(settings.channel_preference(UpdateChannel::Stable), None);
+}
+
+#[test]
 fn a_failed_channel_save_keeps_the_pending_choice_dirty() {
     let mut settings = SettingsState::new();
     settings.apply(SettingsAction::Loaded {

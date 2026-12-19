@@ -23,13 +23,6 @@ impl UpdateChannel {
         }
     }
 
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Stable => "Stable",
-            Self::Nightly => "Nightly",
-        }
-    }
-
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "stable" => Some(Self::Stable),
@@ -53,9 +46,10 @@ impl UpdateChannel {
     }
 }
 
-/// A newer release advertised by the update manifest.
+/// A newer release advertised by an update channel's manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateInfo {
+    channel: UpdateChannel,
     version: String,
     date: Option<String>,
     notes_url: Option<String>,
@@ -63,15 +57,21 @@ pub struct UpdateInfo {
 
 impl UpdateInfo {
     pub fn new(
+        channel: UpdateChannel,
         version: impl Into<String>,
         date: Option<String>,
         notes_url: Option<String>,
     ) -> Self {
         Self {
+            channel,
             version: version.into(),
             date,
             notes_url,
         }
+    }
+
+    pub fn channel(&self) -> UpdateChannel {
+        self.channel
     }
 
     pub fn version(&self) -> &str {

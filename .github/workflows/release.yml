@@ -87,7 +87,7 @@ jobs:
 
             - portable `.tar.gz` (also used by in-app updates)
             - Debian/Ubuntu `.deb`
-            - Fedora/RHEL/openSUSE `.rpm`
+            - Fedora/RHEL `.rpm`
             - Arch Linux `.pkg.tar.zst`
             - `AppImage`
 
@@ -135,24 +135,14 @@ jobs:
           AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
           AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_KNOWN_HOSTS: ${{ secrets.AUR_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
           if [ -z "${AUR_SSH_PRIVATE_KEY:-}" ]; then
             echo "::notice::AUR_SSH_PRIVATE_KEY is not configured; skipping AUR publish"
             exit 0
           fi
-          install -d -m 700 ~/.ssh
-          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/aur_key
-          chmod 600 ~/.ssh/aur_key
-          ssh-keyscan -t ed25519,rsa aur.archlinux.org > ~/.ssh/known_hosts
-          chmod 644 ~/.ssh/known_hosts
-          cat > ~/.ssh/config <<'EOF'
-          Host aur.archlinux.org
-            IdentityFile ~/.ssh/aur_key
-            IdentitiesOnly yes
-            User aur
-          EOF
-          chmod 600 ~/.ssh/config
+          bash .github/packaging/aur/setup-ssh.sh
 
           version="$(bash .github/packaging/release/check-version.sh --print)"
           staging="$RUNNER_TEMP/aur-src"
