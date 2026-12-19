@@ -24,7 +24,7 @@ use gpui_kit::{
 };
 use rundrive_application::{
     AppEvent, AppServices, AppSettings, CancelToken, DownloadRequest, InstallOutcome,
-    ListChildrenRequest, TaskSpawner, UpdateProgress, UploadRequest,
+    ListChildrenRequest, TaskSpawner, UpdateChannel, UpdateProgress, UploadRequest,
 };
 use rundrive_domain::{DriveItem, ItemId, ItemName, LocalPath, TransferId};
 
@@ -98,6 +98,10 @@ pub struct UiEnvironment {
     pub version: String,
     /// Theme parsed by the composition root before the window opens.
     pub theme: ThemeChoice,
+    /// Channel this binary was built for (Nightly versions carry `-nightly.`).
+    pub build_channel: UpdateChannel,
+    /// Persisted update channel; `None` follows the build's channel.
+    pub update_channel: Option<UpdateChannel>,
     /// False in development builds unless the composition root opts in; a
     /// debug binary must not replace itself by accident.
     pub updates_enabled: bool,
@@ -109,6 +113,8 @@ impl Default for UiEnvironment {
             download_dir: std::env::temp_dir(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             theme: ThemeChoice::System,
+            build_channel: UpdateChannel::Stable,
+            update_channel: None,
             updates_enabled: false,
         }
     }
@@ -171,9 +177,16 @@ impl RunDriveApp {
         ));
 
         let mut state = UiState::new();
+        let update_channel = environment
+            .update_channel
+            .unwrap_or(environment.build_channel);
         state.apply(UiAction::Settings(SettingsAction::Loaded {
             theme: environment.theme,
+            update_channel,
         }));
+        state.apply(UiAction::Update(UpdateAction::ChannelChanged(
+            update_channel,
+        )));
 
         Self {
             state,
@@ -356,13 +369,15 @@ mod tests {
     fn the_settings_screen_renders_an_available_update(cx: &mut gpui_kit::TestAppContext) {
         cx.update(init);
         let mut state = signed_in_state();
-        state.apply(UiAction::Update(UpdateAction::Available(
-            rundrive_application::UpdateInfo::new(
+        state.apply(UiAction::Update(UpdateAction::Available {
+            generation: state.update().generation(),
+            info: rundrive_application::UpdateInfo::new(
+                UpdateChannel::Stable,
                 "9.9.9",
                 Some("2026-12-14T00:00:00Z".to_string()),
                 Some("https://github.com/bookshiyi/rundrive/releases/tag/v9.9.9".to_string()),
             ),
-        )));
+        }));
         state.apply(UiAction::ShowScreen(Screen::Settings));
 
         let (view, cx) =
@@ -545,6 +560,11 @@ mod tests {
                 window.try_find("theme-dark").is_some(),
                 "settings keeps the theme controls"
             );
+            assert!(
+                window.try_find("update-channel-stable").is_some()
+                    && window.try_find("update-channel-nightly").is_some(),
+                "settings exposes the stable/nightly update channel selector"
+            );
         });
     }
 
@@ -575,6 +595,7 @@ mod tests {
         state.apply(UiAction::ShowScreen(Screen::Settings));
         state.apply(UiAction::Settings(SettingsAction::SaveSucceeded {
             theme: ThemeChoice::System,
+            update_channel: UpdateChannel::Stable,
         }));
         let (_view, cx) =
             cx.add_window_view(|window, cx| RunDriveApp::with_state(state, window, cx));

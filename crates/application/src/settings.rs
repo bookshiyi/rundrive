@@ -5,6 +5,7 @@
 use async_trait::async_trait;
 
 use crate::AppResult;
+use crate::models::UpdateChannel;
 
 /// Non-secret settings the app persists.
 ///
@@ -14,6 +15,8 @@ use crate::AppResult;
 pub struct AppSettings {
     /// `system`, `light`, or `dark`.
     pub theme: Option<String>,
+    /// User-selected update channel; `None` follows the build's channel.
+    pub update_channel: Option<UpdateChannel>,
 }
 
 /// Small config port so the UI stays free of file IO.

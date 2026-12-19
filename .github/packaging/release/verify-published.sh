@@ -9,13 +9,4 @@ version="${tag#v}"
 url="https://github.com/bookshiyi/rundrive/releases/latest/download/latest.json"
 
 # GitHub needs a moment to serve the just-published release assets.
-for attempt in 1 2 3 4 5 6 7 8 9 10; do
-    if python3 .github/packaging/release/verify_manifest.py "$url" "$version"; then
-        exit 0
-    fi
-    echo "manifest not ready (attempt ${attempt}/10), retrying…"
-    sleep 3
-done
-
-echo "::error::published update manifest did not become available"
-exit 1
+bash .github/packaging/release/verify-url.sh "$url" "$version" "$tag"

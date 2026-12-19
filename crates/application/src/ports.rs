@@ -115,8 +115,21 @@ pub type UpdateProgress = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
 /// never uses the GitHub API, so checking for updates needs no credentials.
 #[async_trait]
 pub trait UpdateGateway: Send + Sync {
-    async fn check(&self) -> AppResult<Option<crate::models::UpdateInfo>>;
-    async fn install(&self, progress: UpdateProgress) -> AppResult<crate::models::InstallOutcome>;
+    /// `manual` also surfaces cross-channel switches whose target version is
+    /// lower than the installed build (for example nightly → stable).
+    async fn check(
+        &self,
+        channel: crate::models::UpdateChannel,
+        manual: bool,
+    ) -> AppResult<Option<crate::models::UpdateInfo>>;
+    /// Installs the exact version shown to the user from `channel`'s manifest,
+    /// so channel switches can downgrade or reinstall the same base version.
+    async fn install(
+        &self,
+        channel: crate::models::UpdateChannel,
+        version: &str,
+        progress: UpdateProgress,
+    ) -> AppResult<crate::models::InstallOutcome>;
     /// Relaunches the updated binary. On success this does not return.
     fn restart(&self) -> AppResult<()>;
 }

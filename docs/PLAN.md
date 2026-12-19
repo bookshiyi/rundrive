@@ -1,7 +1,7 @@
 # RunDrive — Architecture & MVP Plan
 
 Status: implemented (MVP); architecture converged 2026-12-15
-Last updated: 2026-12-15
+Last updated: 2026-12-19
 
 ## 1. Product decisions
 
@@ -195,7 +195,9 @@ trait Clock { fn now(&self) -> DateTime<Utc>; }
 
 Additional ports: `LocalFileStore` (download sinks / upload sources),
 `TaskSpawner` and `Timer` (executor/timer injection for the queue), and
-`UpdateGateway` (in-app updates).
+`UpdateGateway` (in-app updates with an explicit `UpdateChannel` and exact
+version). `UpdateInfo` owns its source channel; UI check results carry a
+generation so stale async results are discarded.
 
 `AppEvent` carries only asynchronous transfer facts (`TransferUpdated`,
 `TransferQueueChanged`). Sign-in, restore, drive load, and sign-out return their
@@ -307,7 +309,7 @@ Use one `reqwest::Client` with:
 - connection pooling;
 - a 30 s connect timeout and a 60 s read/idle timeout, with **no total
   request timeout** so a long download can stream for hours;
-- `User-Agent: RunDrive/<version>`.
+- `User-Agent: RunDrive/<build-version>` (Nightly builds use the injected version).
 
 All HTTP work runs on a dedicated Tokio runtime in a background thread. GPUI has its own executors and is not a Tokio reactor. Bridge through channels.
 
@@ -338,8 +340,8 @@ data:   ~/.local/share/rundrive
 logs:   ~/.local/state/rundrive/logs
 ```
 
-`config.toml` under the XDG config directory only stores UI settings such as the
-theme.
+`config.toml` under the XDG config directory only stores UI settings:
+`theme` and an optional `update_channel` override (absence follows the build channel).
 
 The Microsoft registration is source configuration in `config/app.toml`,
 compiled into the binary with `include_str!`; it is never read from the user's
@@ -447,6 +449,10 @@ Development is test-driven: write a failing test first, implement the smallest c
 - Async tests: `#[tokio::test]`.
 - Optional manual integration test against a real personal OneDrive account,
   ignored by default. Never commit tokens.
+- Packaging/release scripts are covered by `.github/packaging/tests/test_packaging.py`
+  with stubbed `nfpm`/`appimagetool`/`gh`/`git`/`curl` (manifest generation and
+  verification, shared metadata, PKGBUILD/AUR setup, Nightly gate/markers and
+  rolling release retention).
 - Current red→green detail lives in `docs/HISTORY.md`; status and gaps live in
   `docs/PROGRESS.md`.
 
@@ -465,8 +471,9 @@ Future, not in this MVP:
 - autostart;
 - Windows/macOS.
 
-Shipped after the MVP: in-app updates from a static GitHub release manifest
-(`self_update`, SHA-256 verification, binary replacement, restart). See
-`docs/PROGRESS.md`.
+Shipped after the MVP: in-app updates from static GitHub release manifests on
+Stable and Nightly channels (`self_update`, SHA-256 verification, exact-version
+install, binary replacement, restart), with a persisted channel selector in
+Settings. See `docs/PROGRESS.md`.
 
 The clean architecture leaves room for these via new application services and infrastructure implementations, without rewriting the UI or domain.

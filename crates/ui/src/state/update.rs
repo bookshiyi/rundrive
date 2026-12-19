@@ -1,4 +1,4 @@
-use rundrive_application::UpdateInfo;
+use rundrive_application::{UpdateChannel, UpdateInfo};
 
 // ---------------------------------------------------------------------------
 // In-app updates
@@ -27,10 +27,21 @@ pub enum UpdateAction {
     /// failures are silent so a flaky network never blocks the app.
     CheckStarted {
         manual: bool,
+        channel: UpdateChannel,
     },
-    Available(UpdateInfo),
-    UpToDate,
-    CheckFailed(String),
+    /// Async check results carry the generation that started them; results from
+    /// a superseded check or channel are ignored.
+    Available {
+        generation: u64,
+        info: UpdateInfo,
+    },
+    UpToDate {
+        generation: u64,
+    },
+    CheckFailed {
+        generation: u64,
+        message: String,
+    },
     InstallStarted,
     Progress {
         downloaded: u64,
@@ -38,15 +49,32 @@ pub enum UpdateAction {
     },
     Installed,
     InstallFailed(String),
+    /// The effective channel changed; stale results from the old channel are
+    /// discarded and in-flight checks are invalidated.
+    ChannelChanged(UpdateChannel),
 }
 
-/// Pure update view model: the known release, the current step, and whether a
-/// failure came from a manual check.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Pure update view model: the effective channel, known release, current step,
+/// and generation used to reject stale async check results.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateState {
     status: UpdateStatus,
     info: Option<UpdateInfo>,
     manual: bool,
+    channel: UpdateChannel,
+    generation: u64,
+}
+
+impl Default for UpdateState {
+    fn default() -> Self {
+        Self {
+            status: UpdateStatus::Idle,
+            info: None,
+            manual: false,
+            channel: UpdateChannel::Stable,
+            generation: 0,
+        }
+    }
 }
 
 impl UpdateState {
@@ -60,6 +88,14 @@ impl UpdateState {
 
     pub fn info(&self) -> Option<&UpdateInfo> {
         self.info.as_ref()
+    }
+
+    pub fn channel(&self) -> UpdateChannel {
+        self.channel
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn is_busy(&self) -> bool {
@@ -88,18 +124,24 @@ impl UpdateState {
 
     pub fn apply(&mut self, action: UpdateAction) {
         match action {
-            UpdateAction::CheckStarted { manual } => {
+            UpdateAction::CheckStarted { manual, channel } => {
+                self.channel = channel;
+                self.generation = self.generation.wrapping_add(1);
                 self.manual = manual;
                 self.status = UpdateStatus::Checking;
             }
-            UpdateAction::Available(info) => {
+            UpdateAction::Available { generation, info } => {
+                if generation != self.generation || info.channel() != self.channel {
+                    return;
+                }
                 self.info = Some(info);
                 self.status = UpdateStatus::Available;
                 self.manual = false;
             }
-            UpdateAction::UpToDate => {
-                // A previous "available" release is stale once the manifest no
-                // longer lists it as newer.
+            UpdateAction::UpToDate { generation } => {
+                if generation != self.generation {
+                    return;
+                }
                 self.info = None;
                 self.status = if self.manual {
                     UpdateStatus::UpToDate
@@ -108,7 +150,13 @@ impl UpdateState {
                 };
                 self.manual = false;
             }
-            UpdateAction::CheckFailed(message) => {
+            UpdateAction::CheckFailed {
+                generation,
+                message,
+            } => {
+                if generation != self.generation {
+                    return;
+                }
                 self.status = if self.manual {
                     UpdateStatus::CheckFailed(message)
                 } else {
@@ -131,6 +179,16 @@ impl UpdateState {
             }
             UpdateAction::InstallFailed(message) => {
                 self.status = UpdateStatus::InstallFailed(message);
+            }
+            UpdateAction::ChannelChanged(channel) => {
+                if self.is_installing() {
+                    return;
+                }
+                self.channel = channel;
+                self.generation = self.generation.wrapping_add(1);
+                self.info = None;
+                self.status = UpdateStatus::Idle;
+                self.manual = false;
             }
         }
     }

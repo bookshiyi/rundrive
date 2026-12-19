@@ -16,8 +16,8 @@ pub type AppResult<T> = Result<T, rundrive_domain::AppError>;
 pub use events::AppEvent;
 pub use models::{
     CancelToken, ChunkOutcome, DownloadRequest, InstallOutcome, ListChildrenRequest,
-    SIMPLE_UPLOAD_LIMIT, TransferQueueStatus, UPLOAD_CHUNK_SIZE, UpdateInfo, UploadRequest,
-    UploadResult, UploadSession,
+    SIMPLE_UPLOAD_LIMIT, TransferQueueStatus, UPLOAD_CHUNK_SIZE, UpdateChannel, UpdateInfo,
+    UploadRequest, UploadResult, UploadSession,
 };
 pub use ports::{
     AccountStore, AuthGateway, Clock, DownloadSink, EventSink, GraphGateway, LocalFileStore,

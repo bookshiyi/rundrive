@@ -2,8 +2,7 @@ name: Build
 
 on:
   # 被 ci.yml（debug）和 release.yml（release + 打包）复用。
-  # 各平台在矩阵里展开：目前只有 Linux（Wayland）是门禁平台，
-  # Windows/macOS 标记为 experimental，失败只提示、不拦流程。
+  # 只支持 Linux (Wayland)：x86_64 与 aarch64。
   workflow_call:
     inputs:
       profile:
@@ -11,10 +10,20 @@ on:
         required: true
         type: string
       package:
-        description: "release 构建后打 Linux tar.gz 并上传 artifact"
+        description: "release 构建后打包 Linux 格式并上传 artifact"
         required: false
         type: boolean
         default: false
+      archives_only:
+        description: "只打 tar.gz（Nightly 自更新用），跳过 deb/rpm/Arch/AppImage"
+        required: false
+        type: boolean
+        default: false
+      version:
+        description: "构建期注入的版本号（Nightly 用）；留空时使用 Cargo.toml。"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -36,24 +45,11 @@ jobs:
           - os: ubuntu-latest
             name: linux-x86_64
             target: x86_64-unknown-linux-gnu
-            experimental: false
           - os: ubuntu-24.04-arm
             name: linux-aarch64
             target: aarch64-unknown-linux-gnu
-            experimental: false
-          - os: macos-latest
-            name: macos-aarch64
-            target: aarch64-apple-darwin
-            experimental: true
-          - os: windows-latest
-            name: windows-x86_64
-            target: x86_64-pc-windows-msvc
-            experimental: true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
-    # RunDrive 目前是 Wayland-only 产品，Windows/macOS 只是编译冒烟，
-    # 允许失败但不影响 Linux 门禁和发布。
-    continue-on-error: ${{ matrix.experimental }}
 
     steps:
       - uses: actions/checkout@v7
@@ -65,7 +61,6 @@ jobs:
       # Linux 用 lld 链接，比默认 GNU ld 快；放在 rust-cache 之前，
       # 让 RUSTFLAGS 进入缓存键。
       - name: Configure Linux linker
-        if: runner.os == 'Linux'
         run: echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
 
       - uses: Swatinem/rust-cache@v2
@@ -81,28 +76,27 @@ jobs:
       # 新 runner 镜像可能不带 apt 索引，先更新，否则所有包都会
       # 报 "Unable to locate package"。
       - name: Update apt lists
-        if: runner.os == 'Linux'
         run: sudo apt-get update
 
       # Wayland-only：故意不装 libxkbcommon-x11-dev / libx11-dev。
       # 如果这里开始需要 X11 头文件，说明 feature 配置退化了。
       - name: Install Linux dependencies
-        if: runner.os == 'Linux'
         uses: awalsh128/cache-apt-pkgs-action@v2
         with:
           packages: >-
             clang libclang-dev cmake pkg-config lld
             libwayland-dev libxkbcommon-dev
             libfontconfig1-dev libfreetype-dev
-            libvulkan-dev
-          # 换了 Ubuntu 大版本要递增：缓存键只含包列表/版本号（非 x86 还带架构），
-          # 不区分发行版，否则可能复用旧发行版的 .deb。
-          version: 2.0
+            libvulkan-dev squashfs-tools
+          # 换了 Ubuntu 大版本或包列表就递增。
+          version: 2.1
 
       # 普通 CI 用 debug（不带 --target，复用原生 target 缓存）；
       # 发布构建用 release + 显式 target。
       - name: Build
         shell: bash
+        env:
+          RUNDRIVE_BUILD_VERSION: ${{ inputs.version }}
         run: |
           if [ "${{ inputs.profile }}" = "release" ]; then
             cargo build --release --locked --target ${{ matrix.target }} -p rundrive
@@ -110,17 +104,28 @@ jobs:
             cargo build --all-targets --locked
           fi
 
-      # 只有 Linux 归档会作为发布资产；Windows/macOS 暂不打包。
-      - name: Package
-        if: inputs.package && inputs.profile == 'release' && runner.os == 'Linux'
+      - name: Install packaging tools
+        if: inputs.package && inputs.profile == 'release' && !inputs.archives_only
         shell: bash
         run: |
+          bash .github/packaging/linux/install-tools.sh "$RUNNER_TEMP/tools"
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+
+      - name: Package Linux formats
+        if: inputs.package && inputs.profile == 'release'
+        shell: bash
+        env:
+          RUNDRIVE_ARCHIVES_ONLY: ${{ inputs.archives_only && '1' || '0' }}
+        run: |
+          if [ "$RUNDRIVE_ARCHIVES_ONLY" != "1" ]; then
+            export PATH="$RUNNER_TEMP/tools:$PATH"
+          fi
           bash .github/packaging/linux/package.sh \
             "${{ matrix.target }}" \
             "target/${{ matrix.target }}/release/rundrive"
 
       - uses: actions/upload-artifact@v7
-        if: inputs.package && inputs.profile == 'release' && runner.os == 'Linux'
+        if: inputs.package && inputs.profile == 'release'
         with:
           name: rundrive-${{ matrix.target }}
           path: dist/*

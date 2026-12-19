@@ -5,9 +5,51 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use chrono::{DateTime, Utc};
 use rundrive_domain::{DriveItem, ItemId, ItemName, LocalPath, PageToken, Transfer, TransferId};
 
-/// A newer release advertised by the update manifest.
+/// Which update channel the user follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum UpdateChannel {
+    /// Official tagged releases only.
+    #[default]
+    Stable,
+    /// Rolling daily builds from the main branch.
+    Nightly,
+}
+
+impl UpdateChannel {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Nightly => "nightly",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "stable" => Some(Self::Stable),
+            "nightly" => Some(Self::Nightly),
+            _ => None,
+        }
+    }
+
+    /// Derives the build channel from the binary version.
+    ///
+    /// Nightly builds inject a `-nightly.YYYYMMDD.RUN` pre-release segment, so
+    /// the version string is the single source of truth for the channel.
+    pub fn from_version(version: &str) -> Self {
+        let without_build = version.split('+').next().unwrap_or(version);
+        let prerelease = without_build.split_once('-').map(|(_, rest)| rest);
+        if prerelease.is_some_and(|pre| pre.starts_with("nightly.")) {
+            Self::Nightly
+        } else {
+            Self::Stable
+        }
+    }
+}
+
+/// A newer release advertised by an update channel's manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateInfo {
+    channel: UpdateChannel,
     version: String,
     date: Option<String>,
     notes_url: Option<String>,
@@ -15,15 +57,21 @@ pub struct UpdateInfo {
 
 impl UpdateInfo {
     pub fn new(
+        channel: UpdateChannel,
         version: impl Into<String>,
         date: Option<String>,
         notes_url: Option<String>,
     ) -> Self {
         Self {
+            channel,
             version: version.into(),
             date,
             notes_url,
         }
+    }
+
+    pub fn channel(&self) -> UpdateChannel {
+        self.channel
     }
 
     pub fn version(&self) -> &str {
@@ -166,6 +214,35 @@ pub const UPLOAD_CHUNK_SIZE: usize = 10 * 1024 * 1024;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_channel_keys_round_trip() {
+        for channel in [UpdateChannel::Stable, UpdateChannel::Nightly] {
+            assert_eq!(UpdateChannel::parse(channel.key()), Some(channel));
+        }
+        assert_eq!(
+            UpdateChannel::parse(" Nightly\n"),
+            Some(UpdateChannel::Nightly)
+        );
+        assert_eq!(UpdateChannel::parse("beta"), None);
+    }
+
+    #[test]
+    fn build_channel_is_derived_from_the_version() {
+        assert_eq!(UpdateChannel::from_version("0.1.0"), UpdateChannel::Stable);
+        assert_eq!(
+            UpdateChannel::from_version("0.1.0-nightly.20261219.42"),
+            UpdateChannel::Nightly
+        );
+        assert_eq!(
+            UpdateChannel::from_version("0.1.0-beta-nightly.1"),
+            UpdateChannel::Stable
+        );
+        assert_eq!(
+            UpdateChannel::from_version("0.1.0+meta-nightly.1"),
+            UpdateChannel::Stable
+        );
+    }
 
     #[test]
     fn upload_chunk_size_is_a_multiple_of_320_kib() {
