@@ -77,7 +77,7 @@ tempfile = "3.23.0"
 wiremock = "0.6.5"
 
 # UI: Longbridge GPUI Kit on the Wayland-only gpui-pre engine.
-gpui-kit = { version = "0.13.0", default-features = false, features = [
+gpui-kit = { version = "1.0.0", default-features = false, features = [
     "gpui-pre",
     "component",
     "assets",
