@@ -2,12 +2,14 @@
 
 ## What this project is
 
-RunDrive is a Wayland-only Linux desktop client for a **single personal Microsoft OneDrive account**. The MVP is a **remote file browser with on-demand upload/download** (Plan C). It is not a full sync client yet.
+RunDrive is a Wayland-only Linux desktop client for a **single personal Microsoft OneDrive account**. Phase 1 (Plan C: remote browser + on-demand upload/download) is shipped. Phase 2 adds an **independent, safe OneDrive sync engine** in this workspace; S0 (read-only mirror) is implemented and tested; the next slice is a minimal UI/trigger (S0.5). The engine must not wrap `rclone` or `abraunegg/onedrive`.
 
 Read these first:
 
-- `GOAL.md` — definition of done and non-goals
+- `GOAL.md` — definition of done, phases, and non-goals
 - `docs/PLAN.md` — architecture, stack, API details
+- `docs/SYNC_PLAN.md` — sync engine architecture, state schema, safety rules, S0–S3
+- `docs/SYNC_ENGINE_RESEARCH.md` — upstream projects, licenses, Graph delta/Socket.IO facts
 - `docs/gpui-kit-integration.md` — verified GPUI Kit 1.x bootstrap/components/tray notes
 - `docs/VERIFICATION.md` — manual Wayland/live-account verification checklist
 - `docs/PROGRESS.md` — current status and next step
@@ -40,13 +42,23 @@ crates/app             composition root and main()
 - `app` is the only crate that wires concrete implementations.
 - Keep Graph JSON DTOs inside `infrastructure::graph`.
 - Keep GPUI/gpui-kit inside `ui`.
+- The sync engine is a subsystem, not a new crate yet: pure models in
+  `domain::sync`, ports/planner/engine in `application::sync`, SQLite/Graph
+  adapters in `infrastructure::sync`, UI state in `ui`. Split it into a separate
+  `rundrive-sync` crate only when it must be reused outside RunDrive.
 - Prefer official/mature crates over hand-rolled implementations:
   - `oauth2` for OAuth, `reqwest` for HTTP
   - `oo7` or `keyring` for Secret Service
   - `ksni` for the tray
+  - `rusqlite` for the sync state database; `std::fs::FileTimes` for mtime;
+    `blake3` for the local content identity; `cap-std` for contained local IO
+  - `notify` for file watching in S3; `rust_socketio` for Graph Socket.IO in S3
   - GPUI Kit components for UI
   - GPUI's own file dialogs and notifications
-- Do not add a full sync engine, delta cursor, FUSE, SQLite state DB, or multi-account support to this MVP.
+- Do not add FUSE, selective sync, Files On-Demand, or multi-account support
+  while the sync core is being built. Those are later product phases.
+- Do not copy GPL-3.0 code from upstream OneDrive clients into this MIT project.
+  Study their designs and write the implementation here.
 
 ## Build and test commands
 
@@ -72,6 +84,39 @@ grep -q 'gpui_platform_linux feature "wayland"' <<<"$tree"
 The app should build without `libxkbcommon-x11`; the backend decision lives on
 `gpui_platform_linux`.
 
+## Sync engine rules
+
+- The user's real OneDrive holds personal data. Automated tests use fake Graph
+  responses (`wiremock`) and `tempfile` directories. Live-account tests are
+  opt-in, read-only by default, and must never log contents, tokens,
+  authorization codes, or pre-authenticated URLs.
+- Default safety rule: **never delete local user data because of a remote
+  deletion**. S0 records the tombstone and keeps the local file. Later phases
+  move items to a quarantine/trash first.
+- Before overwriting an existing local file, compare path, size, full-precision
+  mtime, and the stored BLAKE3. If it changed locally, preserve it as a
+  conflict/backup copy first.
+- One SQLite writer connection; WAL mode; every page/step is a transaction.
+  Never hold the database lock across an HTTP request.
+- The state database is bound to one account, root, and canonical local path in
+  `meta`; a change clears rows/cursor but never touches local files. The
+  database is protected by an exclusive `flock` for the process lifetime.
+- Sign-out increments a run generation and waits on the run gate; a sync run
+  that started before sign-out must not apply a page or commit after it.
+- Local sync IO goes through `cap-std` `Dir` handles rooted at the canonical
+  sync root; never write a remote-derived path with a bare `std::fs` call.
+- A sync root must be an empty directory or carry the `.rundrive-sync:root`
+  marker. Never mirror into `/`, `$HOME`, or an existing populated directory.
+- The planner is a pure function over a bounded snapshot. Every step carries the
+  row versions it was planned from and commits conditionally; a mismatch writes
+  nothing and the next plan decides.
+- Treat `@odata.nextLink` and `@odata.deltaLink` as opaque and validate their
+  host before sending a bearer token. Handle `410 Gone` by clearing the cursor
+  and doing a full rescan; never treat “not seen” as “deleted” during the first
+  enumeration.
+- Track items by Graph item id, not by path. Folder renames do not return their
+  descendants in delta, so paths are derived from the current parent chain.
+
 ## Code style
 
 - Rust 2024 edition; use the latest stable toolchain (gpui-kit 1.x requires Rust 1.100+).
@@ -86,12 +131,14 @@ The app should build without `libxkbcommon-x11`; the backend decision lives on
 
 For every non-trivial piece of logic, write a failing test first, then the smallest implementation that passes, then refactor. Do not mark a feature done with “tests later”.
 
-- Domain: unit tests for value objects, validation, state transitions, pagination tokens, path/name rules.
-- Application: use-case tests with in-memory fake ports; cover success, cancellation, auth-expired, and error paths.
-- Infrastructure: contract tests with `wiremock` (or `httpmock`) for Graph requests, pagination, 401→refresh, 429/`Retry-After`, upload session create/chunk/cancel, and 404 session restart.
-- Filesystem: `tempfile` tests for `.partial` writes and atomic rename.
+- Domain: unit tests for value objects, validation, state transitions, pagination tokens, path/name rules; sync path derivation, revisions, and planner decisions.
+- Application: use-case tests with in-memory fake ports; cover success, cancellation, auth-expired, and error paths; sync tests cover delta paging, 410 resync, cursor persistence, remote deletion safety, and local overwrite backups.
+- Infrastructure: contract tests with `wiremock` (or `httpmock`) for Graph requests, pagination, 401→refresh, 429/`Retry-After`, upload session create/chunk/cancel, 404 session restart, and delta pages/nextLink/deltaLink/410.
+- Filesystem: `tempfile` tests for `.partial` writes, atomic rename, and sync downloads that preserve an existing local file.
+- SQLite: `tempfile` database tests for schema migration, upsert/tombstone, path derivation, pending queries, and conditional marks.
 - UI: test view-model/state reduction where possible; add a GPUI Kit smoke test for app startup. Do not try to pixel-test the UI.
 - Packaging/release scripts: test manifest generation/verification, PKGBUILD/update scripts, Nightly gate/markers, and package layouts with stubbed external tools in `.github/packaging/tests/test_packaging.py`.
+- Sync planner: table-driven cases for each local/cloud/synced state cell, enumeration tests for item relations, and seeded random convergence tests.
 - Async tests: use `#[tokio::test]`.
 - No live Microsoft account is required for the test suite. Keep live integration tests opt-in and ignored by default.
 
@@ -99,7 +146,7 @@ If you inherit code without tests, add the missing tests before extending it. A 
 
 ## Working process
 
-1. Read `docs/PROGRESS.md` and pick the next unchecked item.
+1. Read `docs/SYNC_PLAN.md` and `docs/PROGRESS.md` and pick the next unchecked item.
 2. Write the failing test(s) for the slice.
 3. Implement the smallest vertical slice; keep the app compiling.
 4. Run fmt, check, clippy, and relevant tests.
@@ -113,4 +160,8 @@ If you inherit code without tests, add the missing tests before extending it. A 
 - Description: “RunDrive is a Linux client that works with Microsoft OneDrive.”
 - Store refresh tokens only in the OS keyring/Secret Service.
 - Use least-privilege scopes: `Files.ReadWrite offline_access User.Read`.
+- The sync engine must never log file contents, tokens, authorization codes, or
+  pre-authenticated URLs. Real-account sync tests are opt-in and read-only until
+  the user explicitly approves a write test.
+- Do not copy GPL-3.0 code from upstream OneDrive clients into this MIT project.
 - Do not position the app as a backup/system-data tool.

@@ -1,56 +1,32 @@
-# GOAL: RunDrive MVP
+# GOAL: RunDrive
 
-Status: implementation, automated verification, and user acceptance passed;
-no tagged release has been published yet
+Status: MVP shipped; sync engine S0 implemented and tested; S0.5 UI trigger is next
 Owner: bookshiyi
-Last updated: 2026-12-19
+Last updated: 2026-12-23
 
 ## One-line goal
 
-Ship a Wayland-only Linux desktop client for a **single personal Microsoft OneDrive account** that can browse the remote drive and upload/download files on demand, with a clean, long-term-maintainable architecture.
+Ship a Wayland-only Linux desktop client for a **single personal Microsoft OneDrive
+account** that browses the remote drive, transfers files on demand, and keeps a
+local folder in sync through a **safe, independently developed Rust sync engine**.
 
-## MVP scope (Plan C)
+## Phase 1 — MVP (Plan C), shipped
+
+The original MVP is complete and remains the product baseline:
 
 - Personal OneDrive only (`consumers` authority, `Files.ReadWrite offline_access User.Read`).
 - Single account.
-- Remote file browser:
-  - root folder, folder navigation, breadcrumb
-  - paginated children listing
-  - refresh, loading and error states
-  - file/folder metadata (name, size, modified time)
-- On-demand download:
-  - choose destination via system file dialog
-  - progress, cancel, retry
-  - write to `.partial` then atomically rename
-- On-demand upload:
-  - choose one or more local files via system file dialog
-  - upload into the current remote folder
-  - simple upload for small files, resumable upload session for large files
-  - progress, cancel, retry
-  - create folder (nice-to-have; include if low risk)
-- Tray icon:
-  - show/focus main window
-  - quit
-- Settings:
-  - signed-in account, sign out
-  - theme
-  - about / version
-  - no client-id information is displayed or configurable in the GUI; the
-    registration is compiled into the binary
-- Wayland only. No X11 fallback.
-- No autostart.
+- Remote file browser: root, folder navigation, breadcrumb, paginated children,
+  refresh, loading/error states, file/folder metadata.
+- On-demand download to a chosen path, `.partial` then atomic rename, progress,
+  cancel, retry.
+- On-demand upload: simple PUT for small files, resumable upload session for large
+  files, progress, cancel, retry, create folder.
+- Transfer queue: bounded concurrency, rate-limit pause, cancel/retry/clear.
+- Tray icon, settings, theme, in-app updates from the static release manifest.
+- Wayland only. No X11 fallback. No autostart.
 
-## Definition of done
-
-1. `cargo build` succeeds on the current Linux/Wayland machine.
-2. `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` pass.
-3. `cargo test --workspace` passes; non-trivial logic is covered by tests written TDD-style.
-4. App launches under Wayland and opens a window without XWayland.
-5. A personal OneDrive account can sign in through the system browser and the token survives restart.
-6. User can browse folders, download a file to a chosen path, and upload a file to the current folder.
-7. A large upload (>10 MiB) uses an upload session and survives a simulated interruption where practical.
-8. Tray icon can show/focus the window and quit the app.
-9. `docs/PROGRESS.md` reflects completed work, test coverage, and known gaps.
+MVP definition of done is recorded in `docs/PROGRESS.md` and `docs/VERIFICATION.md`.
 
 ## Verification log
 
@@ -80,34 +56,79 @@ Ship a Wayland-only Linux desktop client for a **single personal Microsoft OneDr
   packaging metadata, generation-guarded update checks, and expanded script
   tests. Real tagged/Nightly/AUR releases remain to be exercised.
 
-## Explicit non-goals for this MVP
+## Phase 2 — Independent OneDrive sync engine (current)
 
-- OneDrive for Business / SharePoint
-- shared folders / `remoteItem`
-- multiple accounts
-- full local sync engine / delta cursor / background sync
-- FUSE / virtual filesystem
-- selective sync
-- sharing links, versions, recycle bin
-- autostart
-- Windows / macOS / X11
-- beta Microsoft Graph APIs
+Build a dedicated sync subsystem on top of the existing Graph and transfer
+infrastructure. It is a first-class application service, not a fork of another
+client and not a wrapper around `rclone` or `abraunegg/onedrive`.
+
+### Scope
+
+- **S0 — read-only mirror (remote → local).** Delta cursor, local state database,
+  download new/changed files, create folders, keep local user data on remote
+  deletion. This phase is deliberately non-destructive.
+- **S1 — local uploads.** New/modified local files upload through the existing
+  simple-upload and upload-session paths. Local deletions are guarded and
+  explicitly confirmed; no silent mass deletion.
+- **S2 — bidirectional sync.** Three-version item model, pure planner, conditional
+  commits, conflict copies, folder moves/renames, crash recovery.
+- **S3 — real-time and polish.** Local file watching, Graph Socket.IO change
+  notifications with polling fallback, sync status UI, pause/resume, conflict list.
+
+### Definition of done (sync engine)
+
+1. A single configured sync root mirrors the remote drive without reading user
+   file contents into logs, tests, or third-party services.
+2. Delta pagination, `410 Gone` resync, `429 Retry-After`, network loss, and
+   process restart are covered by automated tests with fake Graph responses.
+3. A remote deletion never deletes a local file in S0; later phases require an
+   explicit, test-covered policy and a quarantine/trash step.
+4. A local file that differs from the last downloaded version is preserved before
+   an overwrite (backup/quarantine), never silently replaced.
+5. The S0 planner is a pure function with unit/table/path tests; the S2 planner
+   adds enumeration and random convergence tests. Every sync step commits
+   conditionally against the row versions it was planned from.
+6. `cargo fmt`, `cargo check`, `cargo clippy -D warnings`, `cargo doc -D warnings`,
+   and `cargo test --workspace` pass.
+7. `docs/PROGRESS.md` records each slice, its tests, and the next step.
+
+### Explicit non-goals (until the sync core is stable)
+
+- OneDrive for Business / SharePoint, shared folders / `remoteItem`.
+- Multiple accounts.
+- FUSE / virtual filesystem / Files On-Demand.
+- Selective sync.
+- Sharing links, versions, recycle bin UI.
+- Autostart.
+- Windows / macOS / X11.
+- Beta Microsoft Graph APIs.
 
 ## Product/legal constraints
 
-- App name: **RunDrive**
-- Publisher: **bookshiyi**
-- Description wording: “RunDrive is a Linux client that works with Microsoft OneDrive.”
+- App name: **RunDrive**. Publisher: **bookshiyi**.
 - Do not use Microsoft/OneDrive logos or imply official affiliation.
+- Description wording: “RunDrive is a Linux client that works with Microsoft OneDrive.”
 - Use Microsoft Graph v1.0 only. Do not call beta endpoints.
 - Desktop OAuth is a public client: **never ship a client secret**.
+- Store refresh tokens only in the OS keyring/Secret Service.
+- Use least-privilege scopes: `Files.ReadWrite offline_access User.Read`.
 - Do not use OneDrive for system backup data; this app is for the user's own files.
+- Do not copy GPL-3.0 code from `abraunegg/onedrive`, `KOneDrive`, `onedriver`,
+  Nextcloud, or Unison into this MIT project. Their designs may be studied.
+- The user's real OneDrive contains personal data. Automated tests must use fake
+  Graph responses and temporary directories; live tests are opt-in, read-only by
+  default, and never log file contents, tokens, authorization codes, or
+  pre-authenticated URLs.
 
 ## Working agreement for agents
 
-- Read `AGENTS.md` and `docs/PLAN.md` before coding.
-- Work in small vertical slices; keep the app runnable.
-- Prefer existing official APIs and mature crates over hand-rolled implementations.
+- Read `AGENTS.md`, `docs/PLAN.md`, `docs/SYNC_PLAN.md`, and `docs/PROGRESS.md`
+  before coding.
+- Work in small vertical slices; keep the app runnable and every test green.
+- Prefer official APIs, the standard library, and mature crates over hand-rolled
+  implementations.
 - Update `docs/PROGRESS.md` after each meaningful milestone.
-- If a requirement is ambiguous, choose the smallest reversible option and record it in `docs/PROGRESS.md`.
-- Do not add autostart, business accounts, FUSE, or a full sync engine to this MVP.
+- If a requirement is ambiguous, choose the smallest reversible option and record
+  it in `docs/PROGRESS.md`.
+- Do not add autostart, business accounts, FUSE, selective sync, or multi-account
+  support while the sync core is being built.

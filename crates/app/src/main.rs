@@ -16,7 +16,8 @@ use gpui_kit::{
 };
 use rundrive_application::{
     AccountStore, AppDependencies, AppEvent, AppResult, AppServices, AuthGateway, Clock,
-    SecretStore, SettingsStore, TaskSpawner, Timer, UpdateChannel,
+    SecretStore, SettingsStore, SyncEngine, SyncGateway, SyncLocalStore, TaskSpawner, Timer,
+    UpdateChannel,
 };
 use rundrive_domain::AppError;
 use rundrive_infrastructure::auth::{OAuthClient, OAuthConfig, TokenRefresher};
@@ -28,6 +29,7 @@ use rundrive_infrastructure::local_files::LocalFiles;
 use rundrive_infrastructure::runtime::{BackendRuntime, TokioTimer};
 use rundrive_infrastructure::settings::TomlSettingsStore;
 use rundrive_infrastructure::stores::{JsonAccountStore, SecretServiceStore};
+use rundrive_infrastructure::sync::{SqliteSyncStore, TokioRunGate};
 use rundrive_infrastructure::token::TokenManager;
 use rundrive_infrastructure::update::{GitHubUpdater, app_version, updates_enabled};
 use rundrive_ui::{RunDriveApp, ThemeChoice, UiEnvironment};
@@ -262,10 +264,26 @@ fn build_services_with_events(
     let auth: Arc<dyn AuthGateway> = oauth.clone();
     let refresher: Arc<dyn TokenRefresher> = oauth;
 
-    let graph = Arc::new(GraphClient::new(http, tokens, refresher, GRAPH_BASE_URL)?);
+    let graph_client = Arc::new(GraphClient::new(http, tokens, refresher, GRAPH_BASE_URL)?);
+    let graph: Arc<dyn rundrive_application::GraphGateway> = graph_client.clone();
+    let sync_gateway: Arc<dyn SyncGateway> = graph_client;
     let local_files = Arc::new(LocalFiles::new());
+    let sync_local: Arc<dyn SyncLocalStore> = local_files.clone();
+    let sync = match SqliteSyncStore::open(&paths.sync_state_file()) {
+        Ok(store) => Some(Arc::new(
+            SyncEngine::new(sync_gateway, Arc::new(store), sync_local, clock.clone())
+                .with_gate(Arc::new(TokioRunGate::new())),
+        )),
+        Err(error) => {
+            // A corrupt or future-version sync database must not prevent the
+            // file browser from starting. The engine stays disabled and can be
+            // rebuilt from the next delta run after the database is removed.
+            tracing::warn!(%error, "sync engine disabled: could not open the state database");
+            None
+        }
+    };
 
-    Ok(AppServices::new(AppDependencies {
+    let services = AppServices::new(AppDependencies {
         auth,
         graph,
         secrets,
@@ -276,7 +294,11 @@ fn build_services_with_events(
         spawner,
         timer,
     })
-    .with_updater(Arc::new(GitHubUpdater::new())))
+    .with_updater(Arc::new(GitHubUpdater::new()));
+    Ok(match sync {
+        Some(sync) => services.with_sync(sync),
+        None => services,
+    })
 }
 
 #[cfg(test)]
@@ -301,6 +323,30 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = AppPaths::with_roots(dir.path().join("config"), dir.path().join("data"));
         assert!(test_services(&paths).is_ok());
+    }
+
+    #[test]
+    fn a_broken_sync_database_does_not_brick_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_roots(dir.path().join("config"), dir.path().join("data"));
+        std::fs::create_dir_all(paths.data_dir()).unwrap();
+        std::fs::write(paths.sync_state_file(), b"not a sqlite database").unwrap();
+
+        let services = test_services(&paths).expect("the app must start without sync");
+        let error = block_on(services.run_sync_once(
+            &rundrive_domain::ItemId::new("root").unwrap(),
+            &dir.path().join("mirror"),
+        ))
+        .unwrap_err();
+        assert!(matches!(error, AppError::Unsupported(_)), "{error}");
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
     }
 
     #[test]

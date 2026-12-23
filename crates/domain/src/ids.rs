@@ -4,7 +4,7 @@ use crate::error::DomainError;
 
 const ACCOUNT_ID_MAX: usize = 128;
 const ITEM_ID_MAX: usize = 1024;
-const PAGE_TOKEN_MAX: usize = 8192;
+const PAGE_TOKEN_MAX: usize = 128 * 1024;
 const REFRESH_TOKEN_MAX: usize = 16 * 1024;
 
 pub(crate) fn validate_id(

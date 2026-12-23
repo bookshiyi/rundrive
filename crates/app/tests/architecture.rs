@@ -94,7 +94,14 @@ fn domain_stays_pure() {
     assert_only("domain", &["chrono", "thiserror"]);
     assert_absent(
         "domain",
-        &["serde", "serde_json", "reqwest", "tokio", "gpui-kit"],
+        &[
+            "serde",
+            "serde_json",
+            "reqwest",
+            "tokio",
+            "gpui-kit",
+            "rusqlite",
+        ],
     );
 }
 
@@ -112,7 +119,12 @@ fn application_depends_on_ports_not_implementations() {
     );
     assert_absent(
         "application",
-        &["rundrive-infrastructure", "rundrive-ui", "gpui-kit"],
+        &[
+            "rundrive-infrastructure",
+            "rundrive-ui",
+            "gpui-kit",
+            "rusqlite",
+        ],
     );
 }
 
@@ -145,6 +157,7 @@ fn ui_never_reaches_past_the_application_facade() {
             "oo7",
             "ksni",
             "self_update",
+            "rusqlite",
         ],
     );
 }

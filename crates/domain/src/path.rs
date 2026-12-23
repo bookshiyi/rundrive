@@ -146,10 +146,21 @@ impl LocalPath {
                 reason: "must not contain path separators".to_string(),
             });
         }
-        let mut partial = name.to_os_string();
-        partial.push(".");
-        partial.push(id);
-        partial.push(".partial");
+        // The staging name must fit NAME_MAX even when the destination name is
+        // at OneDrive's 255-character limit. The partial file is temporary; a
+        // lossy truncation of a non-UTF-8 name is safe because the destination
+        // itself is never rewritten.
+        let suffix = format!(".{id}.partial");
+        let max_base = 255usize.saturating_sub(suffix.len()).max(1);
+        let base = name.to_string_lossy();
+        let mut cut = 0;
+        for (index, character) in base.char_indices() {
+            if index + character.len_utf8() > max_base {
+                break;
+            }
+            cut = index + character.len_utf8();
+        }
+        let partial = format!("{}{suffix}", &base[..cut]);
         Ok(self.0.with_file_name(partial))
     }
 }
@@ -178,6 +189,18 @@ mod tests {
             path.partial_path_for(&first).unwrap(),
             path.partial_path_for(&second).unwrap()
         );
+    }
+
+    #[test]
+    fn a_partial_path_fits_name_max_for_a_255_character_name() {
+        let name = "x".repeat(250);
+        let path = LocalPath::new(PathBuf::from(format!("/tmp/{name}"))).unwrap();
+        let partial = path
+            .partial_path_for(&TransferId::new("rundrive-sync:1:2").unwrap())
+            .unwrap();
+        let file_name = partial.file_name().unwrap().to_string_lossy();
+        assert!(file_name.len() <= 255, "{} bytes", file_name.len());
+        assert!(file_name.ends_with(".rundrive-sync:1:2.partial"));
     }
 
     #[test]

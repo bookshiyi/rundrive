@@ -40,6 +40,9 @@ pub enum AppError {
     #[error("not found: {0}")]
     NotFound(String),
 
+    #[error("the delta cursor is no longer valid; a full rescan is required")]
+    ResyncRequired,
+
     #[error("conflict: {0}")]
     Conflict(String),
 

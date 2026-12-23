@@ -1,6 +1,6 @@
 # RunDrive — progress
 
-Status: MVP implemented; architecture governance pass applied 2026-12-15;
+Status: MVP shipped; sync engine S0 (read-only mirror) implemented and tested;
 Linux-only packaging, AUR pipeline, nightly builds, and update channels added
 2026-12-19; dependencies refreshed to GPUI Kit 1.1.0 / official GPUI 0.3.0 on
 2026-12-23.
@@ -28,6 +28,11 @@ This is the current status. The phase-by-phase TDD/change log is archived in
 - [x] Release 2026-12-19: removed Windows/macOS CI jobs, parallelized CI/release gates, added tar.gz/deb/rpm/Arch/AppImage packaging, and added AUR `rundrive-bin` publishing (`AUR_USERNAME`/`AUR_EMAIL`/`AUR_SSH_PRIVATE_KEY`)
 - [x] Updates 2026-12-19: stable/nightly manifests with `self_update`, rolling `nightly` build/release workflow, and a persisted Stable/Nightly channel selector in Settings
 - [x] Dependencies 2026-12-23: updated `gpui-kit` to 1.1.0 (official `gpui` 0.3.0), `sha2` to 0.11, tracing/toml_edit/tar patches, and aligned `oo7` with the GPUI async-std runtime
+- [x] Sync S0: pure models/planner, Graph delta, SQLite state, read-only local mirror, overwrite backups
+- [ ] Sync S0 real-account read-only rehearsal (requires explicit user approval; tests use fake Graph)
+- [ ] Sync S1: local scan + guarded uploads
+- [ ] Sync S2: bidirectional planner, conflicts, crash recovery
+- [ ] Sync S3: inotify + Graph Socket.IO notifications + sync UI
 
 ## What ships
 
@@ -58,6 +63,11 @@ This is the current status. The phase-by-phase TDD/change log is archived in
 - Linux-only release pipeline: x86_64 + aarch64 tar.gz, `.deb`, `.rpm`, Arch
   `.pkg.tar.zst`, and AppImage; optional AUR `rundrive-bin` publish using the
   repository secrets `AUR_USERNAME`, `AUR_EMAIL`, and `AUR_SSH_PRIVATE_KEY`.
+- Sync engine S0: Graph delta cursor + SQLite state, read-only remote→local
+  mirror, parent-before-child directory creation, `.partial` downloads, local
+  overwrite backups, remote deletion tombstones (no local delete), `410` rescan.
+  The engine is wired into `AppServices` but is not yet started by the UI; no
+  background sync or uploads are enabled.
 
 ## Workspace
 
@@ -89,15 +99,16 @@ cargo fmt --all -- --check                              # exit 0
 cargo check --workspace --all-targets --locked          # Finished
 cargo clippy --workspace --all-targets --locked -D warnings  # Finished
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked  # Finished
-cargo test --workspace --all-targets --locked           # 287 passed, 0 failed, 1 ignored
+cargo test --workspace --all-targets --locked           # 392 passed, 0 failed, 1 ignored
 python3 -m unittest discover -s .github/packaging/tests -v  # 21 passed
 cargo build -p rundrive --locked                        # Finished
 ldd target/debug/rundrive | grep -i x11                  # no output
 ```
 
-Test breakdown: app 10 (3 unit + 7 architecture), application 55 (3 unit +
-18 queue + 34 use-case), domain 23 (9 unit + 14 integration), infrastructure
-104 passed + 1 ignored, ui 95 (41 unit + 54 reducer); packaging scripts 21.
+Test breakdown: app 11 (4 unit + 7 architecture), application 91 (6 unit +
+33 sync + 18 queue + 34 use-case), domain 40 (26 unit + 14 integration),
+infrastructure 155 passed + 1 ignored, ui 95 (41 unit + 54 reducer); packaging
+scripts 21.
 
 Wayland:
 
@@ -180,6 +191,10 @@ fn set_paused(&self, paused: bool);
 fn queue_status(&self) -> TransferQueueStatus;
 fn next_transfer_id(&self, prefix: &str) -> TransferId;
 
+// sync (optional port; S0, not started automatically)
+async fn run_sync_once(&self, root_id: &ItemId, local_root: &Path) -> AppResult<SyncReport>;
+fn cancel_sync(&self);
+
 // updates and settings (optional ports)
 async fn check_for_update(
     &self,
@@ -197,15 +212,16 @@ fn load_settings(&self) -> AppResult<AppSettings>;
 fn save_settings(&self, settings: &AppSettings) -> AppResult<()>;
 ```
 
-`AppServices::new(AppDependencies)` is the only constructor; `with_updater` and
-`with_settings` attach the optional post-MVP ports. `sign_out` resets the queue
-(cancelling queued/running work) before clearing credentials.
+`AppServices::new(AppDependencies)` is the only constructor; `with_updater`,
+`with_settings`, and `with_sync` attach the optional post-MVP ports. `sign_out`
+holds the sync sign-out barrier (cancelling and waiting for an in-flight run),
+then resets the queue before clearing credentials.
 
 Events: `AppEvent::TransferUpdated { transfer }` upserts one row;
 `AppEvent::TransferQueueChanged` triggers an authoritative `transfers()` refresh.
 Session and drive transitions are returned directly by their use cases; there is
 no second event copy. Signing out through `AppServices::sign_out()` is the only
-supported teardown.
+supported teardown; it cancels and waits for an in-flight sync run.
 
 ## Architecture review (2026-12-14 → 15)
 
@@ -378,8 +394,186 @@ load-more retry, chunk retry, error surfaces, and stricter error classification.
   (including architecture), the 21 packaging tests, and the Wayland feature
   assertion pass locally.
 
+## Sync S0 (2026-12-17)
+
+Implemented in `domain::sync`, `application::sync`, and `infrastructure::sync`:
+
+- `DeltaToken`, `ContentHash`, `RemoteVersion`, `RemoteChange`, `DeltaPage`,
+  `SyncItem`, `PendingDir`, `PendingFile`, `MirrorStep`, `PlanFault`.
+- Pure `plan_mirror`: parent directories before files, one step per item,
+  orphan/cycle/missing-name faults, root skipped.
+- `SyncEngine::run_once`: single-flight guard (`Busy` on overlap), delta paging,
+  cursor saved per page, `410` clears the cursor and rescans once, a page without
+  a next/delta link is a protocol error, downloads are committed through
+  `.partial` only after the byte count matches the delta size, conditional marks
+  reject a row that changed during the download.
+- Local overwrite safety: a file that differs from the last downloaded path,
+  size, and full-precision mtime is renamed to `<name>.pre-sync-<timestamp>`
+  immediately before the atomic commit; a stored BLAKE3 of the committed bytes
+  catches an edit that preserves size and mtime. A failed download restores it
+  and leaves the original at its path.
+- Folder renames copy children to the new path even when their content revision
+  is unchanged (the persisted `downloaded_path` participates in planning). S0
+  leaves the old copy in place; it never moves or deletes local data.
+- Remote deletes only set a tombstone; S0 never deletes a local file.
+- A malformed delta item or paging link is skipped with a warning instead of
+  stalling every future sync.
+- A path whose parent resolves outside the sync root (for example through a
+  symlinked folder) is rejected at every component before anything is created;
+  a symlinked leaf folder is refused too.
+- Duplicate target paths (corrupt state or a malformed response) fault both
+  rows instead of letting one item overwrite another.
+- `SqliteSyncStore`: WAL, schema version 4 (v1→v2→v3→v4 migration), account/root
+  identity reset, `flock` single-process guard, upsert/tombstone, revision-preserving
+  downloaded state, conditional marks, one writer connection behind
+  `spawn_blocking`.
+- `LocalFiles` implements `SyncLocalStore` through `cap-std` `Dir` handles:
+  every sync path is relative to the canonical root and resolved with
+  `openat2(RESOLVE_BENEATH)` on Linux, closing the parent-symlink TOCTOU.
+- `ContainedPartialFile` stages and renames through the same directory handle.
+- `TokioRunGate` serializes runs; `sign_out` cancels and waits for the in-flight
+  run to leave the gate before clearing credentials.
+- `GraphClient::delta`: no `$select` (delta must return the deleted facet,
+  `parentReference`, and file hashes), `$top=200`, trusted-link check, `410`
+  maps to `AppError::ResyncRequired`.
+- `AppServices::with_sync`, `run_sync_once`, `cancel_sync`; the composition root
+  wires `SqliteSyncStore` + `SyncEngine` but does not start a background task.
+
+New tests: `application/tests/sync_engine.rs` (33), domain sync tests,
+`infrastructure/tests/graph_client.rs` (48 total, 12 delta),
+`infrastructure/tests/sync_store.rs` (21, including v0/v1/v2/v3→v4 migration, non-UTF-8 identity
+reset, `flock`, parent preservation, oversized-size skip, corrupt-row skip,
+private permissions),
+`infrastructure/tests/sync_local.rs` (10, including O_NOFOLLOW, BLAKE3, and root
+handle caching),
+`infrastructure/tests/sync_integration.rs` (6, including depth-1/depth-2 symlink
+escape, leaf-symlink replacement, in-root symlink parent, and staging-name collision).
+
+S0 limitations to address next:
+
+- The planner loads every row into memory; measure at 100k items before S1.
+- The mirror runs sequentially and is capped at 1000 steps per run.
+- Symlinked files at a destination are replaced (the link is not followed), but
+  other special files are not specially handled.
+- A malformed delta item is skipped with a log warning rather than persisted as
+  a per-item `last_error`.
+- A corrupt SQLite row is skipped with a warning; the skipped row is not repaired
+  automatically.
+- A crash between the backup rename and the atomic commit is recovered on the
+  next attempt: if the destination is missing, the newest sibling
+  `.pre-sync-*` is restored before retrying.
+- The state database is opened eagerly at startup. RunDrive's own `flock` fails
+  fast; an external SQLite writer can still delay the open by the 5 s busy
+  timeout.
+- `-wal`/`-shm` are chmod'ed 0600 best-effort on open; a sidecar created later
+  relies on the 0700 directory.
+- `cap-std` uses `openat2(RESOLVE_BENEATH)` on Linux 5.6+; older kernels fall
+  back to a userspace component walk (not atomic against a same-directory
+  racer). Existing symlink components (including in-root aliases) are refused
+  before writes, but a concurrent swap after the check remains a residual
+  race; cap-std still prevents escaping the root. Root `Dir` handles are cached
+  per process, so a later path swap cannot redirect sync IO.
+- A 404 is retried up to 3 times, then the row is tombstoned (the local file is
+  kept); a later delta upsert revives it.
+- A top-level non-array `value` is a protocol error (cursor not advanced);
+  genuinely invalid JSON still fails the page. Per-item malformed
+  `mtime`/`cTag`/`file`/`parentReference` values are tolerated/skipped.
+- The UI/trigger is still missing, so the engine is only reachable through
+  `AppServices::run_sync_once` and tests.
+- No local watcher, no Socket.IO notifications, no sync UI, no background task.
+- No uploads and no local deletion propagation yet.
+- A live-account rehearsal has not been run; all automated tests use fake Graph
+  and temporary directories.
+- Sign-out is now guarded by a held `SyncSignOutGuard`; a run started before it
+  is cancelled and cannot apply/commit after the barrier.
+
+## Sync review passes (2026-12-17)
+
+Independent read-only reviews of S0 found and we fixed:
+
+- a short/truncated body could be committed as the current revision — the
+  engine now compares the written byte count with the delta size and aborts;
+- a symlinked folder could create directories outside the root before the
+  containment check — every component is now checked with `symlink_metadata`
+  before creation, for any depth and for the leaf;
+- a locally edited file was moved aside before the network transfer — the
+  staging file is now written first, the backup is made immediately before the
+  atomic commit, and a failed commit restores it;
+- folder renames left the new directory empty — `downloaded_path` is persisted
+  and part of the pending decision;
+- a missing `parentReference` was guessed into the root and two rows could
+  share a path — a missing parent is now an orphan fault and duplicate target
+  paths fault both rows;
+- overlapping runs could race — `run_once` is single-flight and returns `Busy`;
+- a malformed delta item or paging link stalled all future syncs — malformed
+  items/links are skipped with a warning and the page continues;
+- a corrupt sync database prevented the whole app from starting — the
+  composition root now disables the engine and keeps the browser running;
+- a second process could race the same state/root — the state database now takes
+  an exclusive `flock`;
+- an account or sync-root change could reuse the old delta cursor/rows — the
+  identity is persisted in `meta` and a change clears items/cursor;
+- a non-empty directory could be mirrored by accident — a dedicated
+  `.rundrive-sync:root` marker is required;
+- a numeric-string delta size failed JSON decode — it is accepted; a
+  `deleted: false` facet no longer tombstones a live item; each delta item is
+  parsed independently and a non-array top-level `value` is treated as empty;
+- a successful response body was unbounded and a decode error could echo a
+  pre-auth URL — responses are capped at 8 MiB and decoded without the URL;
+- a 404 on a persisted delta cursor could wedge forever — it maps to
+  `ResyncRequired`;
+- a CJK name over 255 UTF-8 bytes downloaded fully then failed at rename — the
+  planner faults such names before any bytes are transferred;
+- the local root was not part of the identity — `account_id`, `root_id`, and the
+  canonical `local_root` are all in `meta`;
+- a post-commit hash failure could leave the engine's own output to be backed up
+  every run — the new copy is removed and re-downloaded;
+- `/`, `$HOME`, relative paths, and `..` roots are refused;
+- a hash/decode/trusted-link edge case could expose a pre-auth URL or read
+  through a leaf symlink — `O_NOFOLLOW` and URL-free decode errors are used;
+- v2→v4 migration missed `not_found_count` — fixed and tested with v0/v1/v2/v3
+  fixtures;
+- identity ignored a changed canonical local root — fixed and tested;
+- `$HOME` was not actually refused and IO used the raw root — canonical root is
+  now used for all operations and home/root are refused;
+- sign-out could release the gate before credentials were cleared — a held
+  `SyncSignOutGuard` now covers the whole sign-out and a generation check runs
+  before any FS/DB mutation;
+- repair downloads bypassed `max_steps` and a file replacing a synced folder
+  aborted the run — repairs share the step budget and type conflicts are
+  per-item failures;
+- a post-commit hash failure left the backup orphaned — the backup is restored
+  at the original path;
+- a non-array top-level delta `value` advanced the cursor silently — it is now
+  a protocol error;
+- malformed per-item `mtime`/`cTag`/`file`/`parentReference` are parsed
+  leniently or skipped per item;
+- `ContainedPartialFile` now fsyncs the directory after rename.
+- a remote item whose name looked like a staging file could be truncated by a
+  later download — sync staging names now contain `:` (forbidden in OneDrive
+  names) and such remote names are faulted;
+- a 404 is retried three times and then tombstoned without deleting the local
+  file; a later delta upsert revives it;
+- a same-size, same-second local edit could be overwritten without a backup —
+  mtime comparison is full precision;
+- a locally deleted file/folder was never restored — current rows are stat'ed
+  and repaired;
+- a post-commit size mismatch could be marked current — the committed file is
+  checked again and removed/restored on mismatch;
+- a `finish` failure after the backup rename had no test — restore is tested;
+- a repeated delta cursor could re-apply the same page 100k times — now a
+  protocol error;
+- malformed delta items/links and an HTTP-date `Retry-After` are handled;
+- trusted links reject userinfo, paths outside the configured Graph base, and
+  prefix lookalikes such as `/v1.0evil`;
+- the state DB (and WAL/SHM sidecars) and its directory are created private
+  (0600/0700), and mtime is set with `O_NOFOLLOW`.
+
 ## Next step
 
+S0.5: add a minimal sync surface (choose a local root, preview the planned
+steps, start one read-only pass) and run a read-only rehearsal against the real
+account only after the user explicitly approves it. Then S1 local uploads.
 Push a real `v*` tag and exercise the release/update workflow end-to-end, then
 add `cargo-deny`/`cargo-machete` once the license/duplicate policy is agreed.
 Optional post-MVP polish: per-row ETA/speed, drag-and-drop upload, a custom tray

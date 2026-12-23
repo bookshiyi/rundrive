@@ -2,19 +2,23 @@
 
 RunDrive is a Linux client that works with Microsoft OneDrive.
 
-It is a Wayland-only desktop app for a single personal Microsoft account. The
-MVP is a remote file browser with on-demand upload and download (not a full
-sync client). Built with Rust, GPUI Kit, and Microsoft Graph v1.0.
+It is a Wayland-only desktop app for a single personal Microsoft account.
+Phase 1 is a remote file browser with on-demand upload and download. Phase 2
+adds an independent OneDrive sync engine; S0 (a read-only remote→local mirror)
+is implemented and tested, but it is not yet exposed in the UI or started in the
+background. Built with Rust, GPUI Kit, and Microsoft Graph v1.0.
 
 RunDrive is an independent project by bookshiyi. It is not affiliated with or
 endorsed by Microsoft.
 
 ## Status
 
-The MVP is implemented: OAuth + Secret Service session persistence, Microsoft
+Phase 1 is implemented: OAuth + Secret Service session persistence, Microsoft
 Graph v1.0 browsing with pagination, on-demand download/upload (including
 resumable upload sessions), transfer queue, onboarding, remote browser, transfer
-panel, settings, and a StatusNotifierItem tray. The automated suite is green.
+panel, settings, and a StatusNotifierItem tray. Sync S0 adds Graph delta + a
+SQLite state database, a pure mirror planner, `.partial` downloads, local
+overwrite backups, and a safe no-local-delete rule. The automated suite is green.
 The user confirmed sign-in, browse, download/upload, large upload, create
 folder, restart restore, and sign-out on Wayland.
 
@@ -23,8 +27,10 @@ manifest are in place but have not been exercised against a real tag.
 
 Project docs:
 
-- `GOAL.md` — MVP definition of done
+- `GOAL.md` — phases, definition of done, and non-goals
 - `docs/PLAN.md` — architecture and API plan
+- `docs/SYNC_PLAN.md` — sync engine architecture, safety rules, S0–S3
+- `docs/SYNC_ENGINE_RESEARCH.md` — upstream engine survey and Graph facts
 - `docs/gpui-kit-integration.md` — GPUI Kit 1.x / Wayland notes
 - `docs/VERIFICATION.md` — manual live-account verification checklist
 - `docs/PROGRESS.md` — current status, API, and verification

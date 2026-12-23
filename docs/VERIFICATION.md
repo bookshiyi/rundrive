@@ -152,10 +152,30 @@ alive, and clicking the `Quit` menu item exited the process cleanly.
 
 - The OAuth loopback listener binds IPv4 (`127.0.0.1`) only. If the browser resolves `localhost` to `::1` and does not fall back to IPv4, the callback never arrives; dual-stack binding is intentionally out of scope for the MVP.
 - Wayland compositors may only mark the window as demanding attention on tray “Show”; forced focus is not guaranteed.
-- The MVP is a remote browser with on-demand transfers, not a background sync engine.
+- Phase 1 is a remote browser with on-demand transfers. Phase 2 adds an
+  independent sync engine; S0 (read-only mirror) is implemented but not started
+  by the UI yet.
 - Business/SharePoint, shared folders, multi-account, FUSE, autostart, and X11 are out of scope.
 - If the app is sandboxed (Flatpak), Secret Service may need the portal backend; native builds are the primary target.
 
 ## Record results
 
 Append the date, app commit/version, account type, and observed results to `docs/PROGRESS.md`. Do not paste tokens, authorization codes, or full download URLs.
+
+
+## Sync S0 read-only rehearsal (opt-in, not yet automated)
+
+Only run this after the user explicitly approves a real-account read-only test.
+
+1. Create a dedicated empty directory, never `$HOME` or an existing populated
+   folder; the engine writes `.rundrive-sync:root` there.
+2. Sign in normally and note the drive root item id.
+3. Call `AppServices::run_sync_once(root_id, sync_root)` once (future S0.5 UI
+   will expose this); do not enable any background loop.
+4. Verify the report shows only expected downloads/faults, the marker exists,
+   and a second pass downloads nothing.
+5. Edit a file locally; run again and confirm the original bytes are preserved
+   under `.pre-sync-*` before the remote copy is written.
+6. Delete a file remotely; run again and confirm the local file is **not**
+   deleted (S0 records a tombstone only).
+7. Never log file contents, tokens, authorization codes, or pre-signed URLs.

@@ -14,7 +14,7 @@ Last updated: 2026-12-19
 | Account type | Personal Microsoft OneDrive only |
 | Account count | One (MVP) |
 | MVP mode | Plan C: remote browser + on-demand upload/download |
-| Sync engine | Not in MVP; ports and boundaries kept for a future phase |
+| Sync engine | Phase 2; independent subsystem documented in `docs/SYNC_PLAN.md` |
 | Tray | Yes |
 | Autostart | No (explicit non-goal) |
 | Microsoft API | Microsoft Graph v1.0 only, no beta |
@@ -97,9 +97,10 @@ Plan C gives a useful product quickly:
 - upload files into a folder;
 - keep the architecture ready for a later sync engine.
 
-Sync is not modeled now; no empty `SyncService` placeholder exists. A future
-engine can be added as a new application service without changing the UI or the
-Graph boundary.
+Phase 2 models sync as a real subsystem: `domain::sync`, `application::sync`,
+`infrastructure::sync`, and a later UI. It is still behind ports, so the remote
+browser and the sync engine share the Graph client without sharing mutable UI
+state. See `docs/SYNC_PLAN.md`.
 
 ## 4. Clean architecture layout
 
@@ -332,11 +333,10 @@ If `oo7` integration causes trouble, fall back to `keyring` 4.x with the Linux n
 
 ### 8.5 Persistence
 
-For Plan C, a full SQLite state database is not required. Keep a small JSON
-`account.json` under XDG data with the account id and display name, and store the
-refresh token in Secret Service.
-
-Implement `AccountStore` as `JsonAccountStore` now. A future `SqliteAccountStore`/sync store can replace it without touching the UI.
+Plan C keeps a small JSON `account.json` under XDG data with the account id
+and display name, and stores the refresh token in Secret Service. Phase 2 adds
+a separate SQLite sync state database (`sync-state.sqlite3`, WAL, schema v4)
+behind the sync ports; see `docs/SYNC_PLAN.md`.
 
 Use `directories` or `xdg` to resolve:
 
@@ -464,12 +464,16 @@ Development is test-driven: write a failing test first, implement the smallest c
 
 ## 13. Non-goals / future phases
 
-Future, not in this MVP:
+Phase 2 (in progress, see `docs/SYNC_PLAN.md`):
 
-- delta-based sync engine and local state DB;
-- full local folder sync;
+- delta-based read-only mirror (S0) — implemented and tested;
+- local uploads (S1), bidirectional sync and conflicts (S2);
+- real-time notifications and sync UI (S3).
+
+Still future/not in the sync core:
+
 - selective sync;
-- FUSE virtual filesystem;
+- FUSE virtual filesystem / Files On-Demand;
 - business/SharePoint;
 - shared folders;
 - multiple accounts;
