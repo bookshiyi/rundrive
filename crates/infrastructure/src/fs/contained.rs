@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use cap_std::fs::{Dir, OpenOptions};
@@ -19,16 +20,19 @@ enum SinkState {
 /// with `openat2(RESOLVE_BENEATH)`, so a symlinked parent cannot redirect the
 /// write or the final rename outside the sync root.
 pub struct ContainedPartialFile {
-    dir: Dir,
+    dir: Arc<Dir>,
     partial: PathBuf,
     destination: PathBuf,
     state: SinkState,
 }
 
 impl ContainedPartialFile {
-    pub fn create(root: &Path, destination: &Path, transfer_id: &TransferId) -> AppResult<Self> {
-        let dir = Dir::open_ambient_dir(root, cap_std::ambient_authority())
-            .map_err(|error| AppError::Io(format!("could not open {}: {error}", root.display())))?;
+    pub fn create(
+        dir: Arc<Dir>,
+        root: &Path,
+        destination: &Path,
+        transfer_id: &TransferId,
+    ) -> AppResult<Self> {
         let relative = destination
             .strip_prefix(root)
             .map_err(|_| AppError::Protocol("a sync path escaped the local root".to_string()))?;

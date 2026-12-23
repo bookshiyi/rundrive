@@ -1651,3 +1651,43 @@ async fn a_sign_out_barrier_rejects_new_runs_until_it_drops() {
     let result = run.await.unwrap();
     assert!(matches!(result, Err(AppError::Cancelled)), "{result:?}");
 }
+
+#[tokio::test]
+async fn a_backup_from_a_crash_is_restored_before_a_retry() {
+    let (engine, gateway, _store, dir) = harness();
+    gateway.push_page(tree_page());
+    gateway.set_content(item_id("a"), b"hi");
+    engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+
+    let destination = dir.path().join("docs/a.txt");
+    tokio::fs::write(&destination, b"local edit").await.unwrap();
+    let backup = dir.path().join("docs/a.txt.pre-sync-19700101000000");
+    tokio::fs::rename(&destination, &backup).await.unwrap();
+
+    gateway.push_page(page(
+        vec![RemoteChange::Upsert(file(
+            "a",
+            Some("docs"),
+            "a.txt",
+            "c2",
+            2,
+        ))],
+        "2",
+    ));
+    gateway.fail_item(item_id("a"));
+    let report = engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+
+    assert_eq!(report.failed, 1);
+    assert_eq!(
+        tokio::fs::read(&destination).await.unwrap(),
+        b"local edit",
+        "the backup must be restored at the original path even if the retry fails"
+    );
+    assert!(!backup.exists());
+}

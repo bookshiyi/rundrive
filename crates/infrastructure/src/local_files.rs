@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
@@ -13,13 +15,34 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, SeekFrom};
 use crate::fs::contained::ContainedPartialFile;
 use crate::fs::partial::PartialFile;
 
-/// Local filesystem implementation of `LocalFileStore`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct LocalFiles;
+/// Local filesystem implementation of `LocalFileStore` and `SyncLocalStore`.
+///
+/// Sync roots are opened once as capability `Dir` handles and cached, so a
+/// later path swap cannot redirect operations to a different directory.
+#[derive(Clone, Default)]
+pub struct LocalFiles {
+    roots: Arc<Mutex<HashMap<PathBuf, Arc<cap_std::fs::Dir>>>>,
+}
 
 impl LocalFiles {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    fn root_dir(&self, root: &Path) -> AppResult<Arc<cap_std::fs::Dir>> {
+        if let Some(dir) = self.roots.lock().unwrap().get(root).cloned() {
+            return Ok(dir);
+        }
+        let dir = Arc::new(
+            cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority()).map_err(
+                |error| AppError::Io(format!("could not open {}: {error}", root.display())),
+            )?,
+        );
+        self.roots
+            .lock()
+            .unwrap()
+            .insert(root.to_path_buf(), dir.clone());
+        Ok(dir)
     }
 }
 
@@ -106,7 +129,7 @@ async fn read_up_to(reader: &mut (impl AsyncRead + Unpin), max: usize) -> AppRes
 #[async_trait]
 impl SyncLocalStore for LocalFiles {
     async fn create_dir_all(&self, root: &Path, path: &Path) -> AppResult<()> {
-        let dir = root_dir(root)?;
+        let dir = self.root_dir(root)?;
         let relative = relative_path(root, path)?;
         reject_symlink_components(&dir, relative)?;
         dir.create_dir_all(relative)
@@ -120,7 +143,7 @@ impl SyncLocalStore for LocalFiles {
     }
 
     async fn read_dir_names(&self, root: &Path, path: &Path) -> AppResult<Vec<String>> {
-        let dir = root_dir(root)?;
+        let dir = self.root_dir(root)?;
         let entries = dir
             .read_dir(relative_path(root, path)?)
             .map_err(|error| AppError::Io(format!("could not read {}: {error}", path.display())))?;
@@ -135,7 +158,7 @@ impl SyncLocalStore for LocalFiles {
 
     async fn hash_file(&self, root: &Path, path: &Path) -> AppResult<String> {
         use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
-        let dir = root_dir(root)?;
+        let dir = self.root_dir(root)?;
         reject_symlink_components(&dir, relative_path(root, path)?)?;
         let mut options = cap_std::fs::OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No);
@@ -166,7 +189,7 @@ impl SyncLocalStore for LocalFiles {
 
     async fn write_file(&self, root: &Path, path: &Path, contents: &[u8]) -> AppResult<()> {
         use std::io::Write;
-        let dir = root_dir(root)?;
+        let dir = self.root_dir(root)?;
         use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
         let mut options = cap_std::fs::OpenOptions::new();
         options
@@ -188,7 +211,7 @@ impl SyncLocalStore for LocalFiles {
     }
 
     async fn is_symlink(&self, root: &Path, path: &Path) -> AppResult<bool> {
-        let dir = root_dir(root)?;
+        let dir = self.root_dir(root)?;
         let relative = relative_path(root, path)?;
         if let Some(parent) = relative.parent() {
             reject_symlink_components(&dir, parent)?;
@@ -211,7 +234,7 @@ impl SyncLocalStore for LocalFiles {
     }
 
     async fn metadata(&self, root: &Path, path: &Path) -> AppResult<Option<LocalFileInfo>> {
-        let dir = root_dir(root)?;
+        let dir = self.root_dir(root)?;
         let relative = relative_path(root, path)?;
         if let Some(parent) = relative.parent() {
             reject_symlink_components(&dir, parent)?;
@@ -247,12 +270,13 @@ impl SyncLocalStore for LocalFiles {
         path: &Path,
         transfer_id: &TransferId,
     ) -> AppResult<Box<dyn DownloadSink>> {
-        ContainedPartialFile::create(root, path, transfer_id)
+        let dir = self.root_dir(root)?;
+        ContainedPartialFile::create(dir, root, path, transfer_id)
             .map(|sink| Box::new(sink) as Box<dyn DownloadSink>)
     }
 
     async fn rename(&self, root: &Path, from: &Path, to: &Path) -> AppResult<()> {
-        let dir = root_dir(root)?;
+        let dir = self.root_dir(root)?;
         dir.rename(relative_path(root, from)?, &dir, relative_path(root, to)?)
             .map_err(|error| {
                 AppError::Io(format!(
@@ -264,7 +288,7 @@ impl SyncLocalStore for LocalFiles {
     }
 
     async fn remove_file(&self, root: &Path, path: &Path) -> AppResult<()> {
-        let dir = root_dir(root)?;
+        let dir = self.root_dir(root)?;
         let relative = relative_path(root, path)?;
         if let Some(parent) = relative.parent() {
             reject_symlink_components(&dir, parent)?;
@@ -281,7 +305,7 @@ impl SyncLocalStore for LocalFiles {
 
     async fn set_mtime(&self, root: &Path, path: &Path, mtime: DateTime<Utc>) -> AppResult<()> {
         use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
-        let dir = root_dir(root)?;
+        let dir = self.root_dir(root)?;
         reject_symlink_components(&dir, relative_path(root, path)?)?;
         let mut options = cap_std::fs::OpenOptions::new();
         options.read(true).follow(FollowSymlinks::No);
@@ -340,11 +364,6 @@ fn reject_symlink_components(dir: &cap_std::fs::Dir, relative: &Path) -> AppResu
         }
     }
     Ok(())
-}
-
-fn root_dir(root: &Path) -> AppResult<cap_std::fs::Dir> {
-    cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())
-        .map_err(|error| AppError::Io(format!("could not open {}: {error}", root.display())))
 }
 
 fn relative_path<'a>(root: &Path, path: &'a Path) -> AppResult<&'a Path> {

@@ -525,9 +525,9 @@ tokens, URLs, or file contents.
 
 - Whether to store a materialized path for large drives; S0 loads the snapshot
   and derives paths in Rust, which should be measured at 100k items before S1.
-- Whether to restore a `.pre-sync-*` backup automatically after a crash between
-  the preserve rename and the commit; today the bytes are preserved under the
-  backup name but the original path stays empty until the next run.
+- A crash between the preserve rename and the commit is recovered by restoring
+  the newest `.pre-sync-*` sibling when the destination is missing; a full
+  startup scan for orphaned backups is still future work.
 - Older kernels without `openat2` fall back to cap-std's userspace resolver;
   it is not atomic against a same-directory racer. Current Wayland targets use
   `openat2`. Existing symlink components are refused, but a concurrent swap

@@ -410,6 +410,22 @@ impl SyncEngine {
             return Ok(());
         }
 
+        // A crash between the backup rename and the atomic commit leaves the
+        // destination missing and the user's file under `.pre-sync-*`. Restore
+        // it before retrying so a failed network transfer still leaves the
+        // original file at its path.
+        if self
+            .local
+            .metadata(local_root, &destination)
+            .await?
+            .is_none()
+            && let Some(backup) = self
+                .find_latest_backup(local_root, &file.path, &destination)
+                .await?
+        {
+            self.local.rename(local_root, &backup, &destination).await?;
+        }
+
         let transfer_id = sync_transfer_id()?;
         let mut sink = match self
             .local
@@ -627,6 +643,39 @@ impl SyncEngine {
         }
 
         Ok(())
+    }
+
+    async fn find_latest_backup(
+        &self,
+        local_root: &Path,
+        path: &[ItemName],
+        destination: &Path,
+    ) -> AppResult<Option<PathBuf>> {
+        let Some(name) = path.last() else {
+            return Ok(None);
+        };
+        let Some(parent) = destination.parent() else {
+            return Ok(None);
+        };
+        let prefix = format!("{}.pre-sync-", name.as_str());
+        let names = self.local.read_dir_names(local_root, parent).await?;
+        let latest = names
+            .into_iter()
+            .filter(|candidate| candidate.starts_with(&prefix))
+            .max();
+        let Some(latest) = latest else {
+            return Ok(None);
+        };
+        let candidate = parent.join(latest);
+        if self
+            .local
+            .metadata(local_root, &candidate)
+            .await?
+            .is_some_and(|info| info.is_dir)
+        {
+            return Ok(None);
+        }
+        Ok(Some(candidate))
     }
 
     /// Preserves a local file that differs from the last committed download.

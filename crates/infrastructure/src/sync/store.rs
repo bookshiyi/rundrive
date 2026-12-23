@@ -311,7 +311,7 @@ impl SyncStateStore for SqliteSyncStore {
     ) -> AppResult<bool> {
         let account = account_id.as_str().to_string();
         let root = root_id.as_str().to_string();
-        let local = local_root.to_string_lossy().to_string();
+        let local = encode_local_root(local_root);
         self.call(move |connection| {
             let transaction = connection.transaction().map_err(map_sql)?;
             let existing_account: Option<String> = transaction
@@ -764,6 +764,25 @@ impl RawItem {
         item.dir_ready_revision = self.dir_ready_revision;
         item.last_error = self.last_error;
         Ok(item)
+    }
+}
+
+fn encode_local_root(path: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::fmt::Write;
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        let mut encoded = String::with_capacity(4 + bytes.len() * 2);
+        encoded.push_str("hex:");
+        for byte in bytes {
+            let _ = write!(encoded, "{byte:02x}");
+        }
+        encoded
+    }
+    #[cfg(not(unix))]
+    {
+        format!("str:{}", path.to_string_lossy())
     }
 }
 

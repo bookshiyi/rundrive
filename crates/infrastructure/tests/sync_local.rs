@@ -154,3 +154,34 @@ async fn hash_file_matches_blake3_of_the_contents() {
         blake3::hash(b"hello").to_hex().to_string()
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cached_root_handle_is_not_redirected_by_a_later_symlink_swap() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let old_root = dir.path().join("old-root");
+    let outside = tempfile::tempdir().unwrap();
+
+    std::fs::create_dir_all(&root).unwrap();
+    let files = LocalFiles::new();
+    files
+        .write_file(&root, &root.join("a.txt"), b"old")
+        .await
+        .unwrap();
+    std::fs::rename(&root, &old_root).unwrap();
+    std::fs::write(outside.path().join("a.txt"), b"outside").unwrap();
+    symlink(outside.path(), &root).unwrap();
+
+    files
+        .write_file(&root, &root.join("a.txt"), b"new")
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(old_root.join("a.txt")).unwrap(), b"new");
+    assert_eq!(
+        std::fs::read(outside.path().join("a.txt")).unwrap(),
+        b"outside"
+    );
+}

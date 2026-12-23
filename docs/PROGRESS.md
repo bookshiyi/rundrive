@@ -99,15 +99,15 @@ cargo fmt --all -- --check                              # exit 0
 cargo check --workspace --all-targets --locked          # Finished
 cargo clippy --workspace --all-targets --locked -D warnings  # Finished
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked  # Finished
-cargo test --workspace --all-targets --locked           # 389 passed, 0 failed, 1 ignored
+cargo test --workspace --all-targets --locked           # 392 passed, 0 failed, 1 ignored
 python3 -m unittest discover -s .github/packaging/tests -v  # 21 passed
 cargo build -p rundrive --locked                        # Finished
 ldd target/debug/rundrive | grep -i x11                  # no output
 ```
 
-Test breakdown: app 11 (4 unit + 7 architecture), application 90 (6 unit +
-32 sync + 18 queue + 34 use-case), domain 40 (26 unit + 14 integration),
-infrastructure 153 passed + 1 ignored, ui 95 (41 unit + 54 reducer); packaging
+Test breakdown: app 11 (4 unit + 7 architecture), application 91 (6 unit +
+33 sync + 18 queue + 34 use-case), domain 40 (26 unit + 14 integration),
+infrastructure 155 passed + 1 ignored, ui 95 (41 unit + 54 reducer); packaging
 scripts 21.
 
 Wayland:
@@ -439,12 +439,13 @@ Implemented in `domain::sync`, `application::sync`, and `infrastructure::sync`:
 - `AppServices::with_sync`, `run_sync_once`, `cancel_sync`; the composition root
   wires `SqliteSyncStore` + `SyncEngine` but does not start a background task.
 
-New tests: `application/tests/sync_engine.rs` (32), domain sync tests,
+New tests: `application/tests/sync_engine.rs` (33), domain sync tests,
 `infrastructure/tests/graph_client.rs` (48 total, 12 delta),
-`infrastructure/tests/sync_store.rs` (20, including v0/v1/v2/v3→v4 migration, identity
+`infrastructure/tests/sync_store.rs` (21, including v0/v1/v2/v3→v4 migration, non-UTF-8 identity
 reset, `flock`, parent preservation, oversized-size skip, corrupt-row skip,
 private permissions),
-`infrastructure/tests/sync_local.rs` (9, including O_NOFOLLOW and BLAKE3),
+`infrastructure/tests/sync_local.rs` (10, including O_NOFOLLOW, BLAKE3, and root
+handle caching),
 `infrastructure/tests/sync_integration.rs` (6, including depth-1/depth-2 symlink
 escape, leaf-symlink replacement, in-root symlink parent, and staging-name collision).
 
@@ -458,9 +459,9 @@ S0 limitations to address next:
   a per-item `last_error`.
 - A corrupt SQLite row is skipped with a warning; the skipped row is not repaired
   automatically.
-- A crash between the backup rename and the atomic commit leaves the local copy
-  under `.pre-sync-*`; it is not lost, but the original path stays empty until
-  the next run restores/downloads it.
+- A crash between the backup rename and the atomic commit is recovered on the
+  next attempt: if the destination is missing, the newest sibling
+  `.pre-sync-*` is restored before retrying.
 - The state database is opened eagerly at startup. RunDrive's own `flock` fails
   fast; an external SQLite writer can still delay the open by the 5 s busy
   timeout.
@@ -470,7 +471,8 @@ S0 limitations to address next:
   back to a userspace component walk (not atomic against a same-directory
   racer). Existing symlink components (including in-root aliases) are refused
   before writes, but a concurrent swap after the check remains a residual
-  race; cap-std still prevents escaping the root.
+  race; cap-std still prevents escaping the root. Root `Dir` handles are cached
+  per process, so a later path swap cannot redirect sync IO.
 - A 404 is retried up to 3 times, then the row is tombstoned (the local file is
   kept); a later delta upsert revives it.
 - A top-level non-array `value` is a protocol error (cursor not advanced);

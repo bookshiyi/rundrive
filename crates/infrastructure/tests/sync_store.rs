@@ -717,3 +717,37 @@ async fn a_version_three_database_gains_not_found_count() {
         1
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_non_utf8_local_root_has_a_distinct_identity() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join(OsString::from_vec(b"root-\xff".to_vec()));
+    let second = dir.path().join(OsString::from_vec(b"root-\xfe".to_vec()));
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    let store = SqliteSyncStore::open_in_memory().unwrap();
+    let root = item_id("root");
+
+    assert!(
+        store
+            .ensure_identity(&account("account-1"), &root, &first)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .ensure_identity(&account("account-1"), &root, &first)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .ensure_identity(&account("account-1"), &root, &second)
+            .await
+            .unwrap()
+    );
+}
