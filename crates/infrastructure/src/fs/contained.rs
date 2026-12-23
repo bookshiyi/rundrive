@@ -1,0 +1,168 @@
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+use cap_std::fs::{Dir, OpenOptions};
+use rundrive_application::{AppResult, DownloadSink};
+use rundrive_domain::{AppError, LocalPath, TransferId};
+use tokio::io::AsyncWriteExt;
+use tokio::io::BufWriter;
+
+enum SinkState {
+    Open(BufWriter<tokio::fs::File>),
+    Committed,
+    Aborted,
+}
+
+/// A staging file created and renamed beneath a capability directory.
+///
+/// Every path is relative to a `cap_std::fs::Dir`; on Linux cap-std resolves it
+/// with `openat2(RESOLVE_BENEATH)`, so a symlinked parent cannot redirect the
+/// write or the final rename outside the sync root.
+pub struct ContainedPartialFile {
+    dir: Dir,
+    partial: PathBuf,
+    destination: PathBuf,
+    state: SinkState,
+}
+
+impl ContainedPartialFile {
+    pub fn create(root: &Path, destination: &Path, transfer_id: &TransferId) -> AppResult<Self> {
+        let dir = Dir::open_ambient_dir(root, cap_std::ambient_authority())
+            .map_err(|error| AppError::Io(format!("could not open {}: {error}", root.display())))?;
+        let relative = destination
+            .strip_prefix(root)
+            .map_err(|_| AppError::Protocol("a sync path escaped the local root".to_string()))?;
+        let parent = relative.parent().unwrap_or(Path::new("."));
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let mut current = PathBuf::new();
+        for component in parent.components() {
+            current.push(component.as_os_str());
+            match dir.symlink_metadata(&current) {
+                Ok(metadata) if metadata.is_symlink() => {
+                    return Err(AppError::Conflict(format!(
+                        "refusing to follow the symlink {}",
+                        current.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    break;
+                }
+                Err(error) => {
+                    return Err(AppError::Io(format!(
+                        "could not inspect {}: {error}",
+                        current.display()
+                    )));
+                }
+            }
+        }
+        dir.create_dir_all(parent).map_err(|error| {
+            AppError::Io(format!("could not create {}: {error}", parent.display()))
+        })?;
+
+        let name = LocalPath::new(destination.to_path_buf())?
+            .partial_path_for(transfer_id)?
+            .file_name()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| AppError::Protocol("a sync path had no file name".to_string()))?;
+        let partial = parent.join(name);
+
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = dir.open_with(&partial, &options).map_err(|error| {
+            AppError::Io(format!("could not create {}: {error}", partial.display()))
+        })?;
+        let file = tokio::fs::File::from_std(file.into_std());
+        Ok(Self {
+            dir,
+            partial,
+            destination: relative.to_path_buf(),
+            state: SinkState::Open(BufWriter::new(file)),
+        })
+    }
+}
+
+#[async_trait]
+impl DownloadSink for ContainedPartialFile {
+    async fn write_chunk(&mut self, chunk: &[u8]) -> AppResult<()> {
+        let SinkState::Open(writer) = &mut self.state else {
+            return Err(AppError::Io(
+                "sync download target is already closed".to_string(),
+            ));
+        };
+        writer
+            .write_all(chunk)
+            .await
+            .map_err(|error| AppError::Io(error.to_string()))
+    }
+
+    async fn finish(&mut self) -> AppResult<()> {
+        let mut writer = match std::mem::replace(&mut self.state, SinkState::Aborted) {
+            SinkState::Open(writer) => writer,
+            other => {
+                self.state = other;
+                return Err(AppError::Io(
+                    "sync download target is already closed".to_string(),
+                ));
+            }
+        };
+        let flushed = match writer.flush().await {
+            Ok(()) => writer.get_ref().sync_all().await,
+            Err(error) => Err(error),
+        };
+        drop(writer);
+        let result = match flushed {
+            Ok(()) => self
+                .dir
+                .rename(&self.partial, &self.dir, &self.destination)
+                .map_err(|error| {
+                    AppError::Io(format!(
+                        "could not commit {}: {error}",
+                        self.destination.display()
+                    ))
+                }),
+            Err(error) => Err(AppError::Io(error.to_string())),
+        };
+        if result.is_ok() {
+            let _ = self
+                .dir
+                .open(".")
+                .and_then(|directory| directory.sync_all());
+            self.state = SinkState::Committed;
+        } else {
+            let _ = self.dir.remove_file(&self.partial);
+        }
+        result
+    }
+
+    async fn abort(&mut self) {
+        if !matches!(self.state, SinkState::Open(_)) {
+            return;
+        }
+        self.state = SinkState::Aborted;
+        let _ = self.dir.remove_file(&self.partial);
+    }
+}
+
+impl Drop for ContainedPartialFile {
+    fn drop(&mut self) {
+        if matches!(self.state, SinkState::Open(_)) {
+            self.state = SinkState::Aborted;
+            let _ = self.dir.remove_file(&self.partial);
+        }
+    }
+}

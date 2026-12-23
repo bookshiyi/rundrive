@@ -67,6 +67,11 @@ impl AppPaths {
         self.data_dir.join("account.json")
     }
 
+    /// SQLite database holding delta cursors and the local sync state.
+    pub fn sync_state_file(&self) -> PathBuf {
+        self.data_dir.join("sync-state.sqlite3")
+    }
+
     pub fn ensure_directories(&self) -> Result<(), AppPathsError> {
         for dir in [&self.config_dir, &self.data_dir, &self.logs_dir] {
             std::fs::create_dir_all(dir).map_err(|error| AppPathsError::Io(error.to_string()))?;

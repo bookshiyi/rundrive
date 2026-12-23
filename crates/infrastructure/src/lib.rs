@@ -12,5 +12,6 @@ pub mod logging;
 pub mod runtime;
 pub mod settings;
 pub mod stores;
+pub mod sync;
 pub mod token;
 pub mod update;

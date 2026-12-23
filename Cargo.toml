@@ -77,6 +77,11 @@ self_update = { version = "1.4", default-features = false, features = [
 ] }
 tempfile = "3.23.0"
 wiremock = "0.6.5"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+libc = "0.2"
+blake3 = "1.8"
+cap-std = "4.0"
+cap-fs-ext = "4.0"
 
 # UI: Longbridge GPUI Kit on the Wayland-only official GPUI engine.
 gpui-kit = { version = "1.1.0", default-features = false, features = [

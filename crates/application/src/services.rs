@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 
 use rundrive_domain::{
@@ -14,6 +15,7 @@ use crate::ports::{
     TaskSpawner, Timer, UpdateGateway, UpdateProgress,
 };
 use crate::settings::{AppSettings, SettingsStore};
+use crate::sync::{SyncEngine, SyncReport};
 use crate::transfer_queue::TransferQueue;
 use crate::usecases::{
     CreateFolder, ListFolder, LoadDrive, RefreshFolder, RestoreSession, SignIn, SignOut,
@@ -50,6 +52,7 @@ pub struct AppServices {
     transfer_ids: TransferIdFactory,
     updater: Option<Arc<dyn UpdateGateway>>,
     settings: Option<Arc<dyn SettingsStore>>,
+    sync: Option<Arc<SyncEngine>>,
 }
 
 impl AppServices {
@@ -83,6 +86,7 @@ impl AppServices {
             transfer_ids,
             updater: None,
             settings: None,
+            sync: None,
         }
     }
 
@@ -96,6 +100,34 @@ impl AppServices {
     pub fn with_settings(mut self, settings: Arc<dyn SettingsStore>) -> Self {
         self.settings = Some(settings);
         self
+    }
+
+    /// Attaches the sync engine. The UI starts it explicitly; constructing the
+    /// services never touches the user's drive.
+    pub fn with_sync(mut self, sync: Arc<SyncEngine>) -> Self {
+        self.sync = Some(sync);
+        self
+    }
+
+    /// Runs one read-only mirror pass over `root_id` into `local_root`.
+    pub async fn run_sync_once(
+        &self,
+        root_id: &ItemId,
+        local_root: &Path,
+    ) -> AppResult<SyncReport> {
+        let sync = self
+            .sync
+            .as_ref()
+            .ok_or(AppError::Unsupported("the sync engine is not configured"))?;
+        let account = self.accounts.load().await?.ok_or(AppError::NotSignedIn)?;
+        sync.run_once(account.id(), root_id, local_root).await
+    }
+
+    /// Requests cancellation of the current sync pass.
+    pub fn cancel_sync(&self) {
+        if let Some(sync) = &self.sync {
+            sync.cancel();
+        }
     }
 
     pub async fn sign_in(&self) -> AppResult<Account> {
@@ -115,9 +147,12 @@ impl AppServices {
     }
 
     pub async fn sign_out(&self) -> AppResult<()> {
-        // Drop all queued/running rows before clearing credentials: queued jobs
-        // cannot start, late failures are reported as Cancelled, and nothing
-        // from the signed-out session is left visible.
+        // Hold the sign-out barrier across credential clearing: new runs see
+        // `signing_out` and reject, and the in-flight run has already left.
+        let _sync_guard = match &self.sync {
+            Some(sync) => Some(sync.begin_sign_out().await),
+            None => None,
+        };
         self.queue.reset();
         SignOut::new(
             self.auth.clone(),

@@ -6,8 +6,11 @@ use async_trait::async_trait;
 use chrono::Utc;
 use rundrive_application::{
     AppResult, CancelToken, ChunkOutcome, DownloadSink, GraphGateway, ListChildrenRequest,
+    SyncGateway,
 };
-use rundrive_domain::{AppError, ItemId, ItemName, PageToken, RefreshToken};
+use rundrive_domain::{
+    AppError, DeltaToken, ItemId, ItemName, PageToken, RefreshToken, RemoteChange, SyncItemKind,
+};
 use rundrive_infrastructure::auth::TokenRefresher;
 use rundrive_infrastructure::graph::GraphClient;
 use rundrive_infrastructure::token::TokenManager;
@@ -1102,4 +1105,331 @@ async fn a_download_redirect_failure_does_not_leak_the_pre_authenticated_url() {
 
     assert!(!error.contains("SECRET"), "the SAS secret leaked: {error}");
     assert!(!error.contains("tempauth"), "the SAS URL leaked: {error}");
+}
+
+#[tokio::test]
+async fn delta_first_page_parses_items_hashes_and_tombstones() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/root/delta"))
+        .and(query_param("$top", "200"))
+        .and(header("authorization", "Bearer access-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "value": [
+                { "id": "root", "name": "root", "folder": {}, "parentReference": {} },
+                { "id": "docs", "name": "docs", "folder": {}, "parentReference": { "id": "root" } },
+                {
+                    "id": "a",
+                    "name": "a.txt",
+                    "size": 2,
+                    "lastModifiedDateTime": "2026-12-13T12:00:00Z",
+                    "file": { "hashes": { "quickXorHash": "hash-1" } },
+                    "cTag": "ctag-1",
+                    "parentReference": { "id": "docs" }
+                },
+                { "id": "gone", "deleted": {} }
+            ],
+            "@odata.deltaLink": "https://graph.example/v1.0/me/drive/root/delta?token=1"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (client, _, _) = test_client(&server).await;
+    let page = client.delta(None).await.unwrap();
+
+    assert_eq!(page.changes().len(), 4);
+    let root = match &page.changes()[0] {
+        RemoteChange::Upsert(item) => item,
+        other => panic!("expected an upsert, got {other:?}"),
+    };
+    assert_eq!(root.id().as_str(), "root");
+    assert!(root.parent_id().is_none());
+    assert_eq!(root.kind(), SyncItemKind::Folder);
+
+    let file = match &page.changes()[2] {
+        RemoteChange::Upsert(item) => item,
+        other => panic!("expected an upsert, got {other:?}"),
+    };
+    assert_eq!(file.kind(), SyncItemKind::File);
+    assert_eq!(file.parent_id().unwrap().as_str(), "docs");
+    assert_eq!(file.version().hash().unwrap().as_str(), "hash-1");
+    assert_eq!(file.version().ctag(), Some("ctag-1"));
+    assert_eq!(file.revision(), "c:ctag-1");
+    assert!(matches!(page.changes()[3], RemoteChange::Delete { .. }));
+    assert_eq!(
+        page.delta_link().unwrap().as_str(),
+        "https://graph.example/v1.0/me/drive/root/delta?token=1"
+    );
+}
+
+#[tokio::test]
+async fn delta_follows_a_next_link_with_the_bearer_token() {
+    let server = MockServer::start().await;
+    let next = format!("{}/next-page?token=abc", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/me/drive/root/delta"))
+        .and(header("authorization", "Bearer access-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "value": [],
+            "@odata.nextLink": next
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/next-page"))
+        .and(query_param("token", "abc"))
+        .and(header("authorization", "Bearer access-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "value": [],
+            "@odata.deltaLink": format!("{}/delta?token=def", server.uri())
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (client, _, _) = test_client(&server).await;
+    let first = client.delta(None).await.unwrap();
+    let next = DeltaToken::new(first.next_link().unwrap().as_str()).unwrap();
+    assert!(first.delta_link().is_none());
+
+    let second = client.delta(Some(&next)).await.unwrap();
+    assert!(second.delta_link().is_some());
+}
+
+#[tokio::test]
+async fn delta_refuses_a_link_to_another_host_before_sending_a_token() {
+    let server = MockServer::start().await;
+    let (client, _, _) = test_client(&server).await;
+    let token = DeltaToken::new("https://evil.example/delta?token=1").unwrap();
+
+    let error = client.delta(Some(&token)).await.unwrap_err();
+    assert!(matches!(error, AppError::Protocol(_)), "{error}");
+}
+
+#[tokio::test]
+async fn delta_410_maps_to_resync_required() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/root/delta"))
+        .respond_with(ResponseTemplate::new(410).set_body_json(serde_json::json!({
+            "error": {
+                "code": "resyncChangesApplyDifferences",
+                "message": "resync required"
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (client, _, _) = test_client(&server).await;
+    let error = client.delta(None).await.unwrap_err();
+    assert!(matches!(error, AppError::ResyncRequired), "{error}");
+}
+
+#[tokio::test]
+async fn delta_skips_a_malformed_item_without_stalling_the_page() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/root/delta"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "value": [
+                { "id": "x", "folder": {} },
+                { "id": "ok", "name": "ok.txt", "size": 1, "file": {} }
+            ],
+            "@odata.deltaLink": "https://graph.example/v1.0/me/drive/root/delta?token=1"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (client, _, _) = test_client(&server).await;
+    let page = client.delta(None).await.unwrap();
+    assert_eq!(page.changes().len(), 1);
+    assert!(matches!(page.changes()[0], RemoteChange::Upsert(_)));
+    assert!(page.delta_link().is_some());
+}
+
+#[tokio::test]
+async fn delta_skips_an_item_without_an_id() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/root/delta"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "value": [{ "name": "x", "file": {} }],
+            "@odata.deltaLink": "https://graph.example/v1.0/me/drive/root/delta?token=1"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (client, _, _) = test_client(&server).await;
+    let page = client.delta(None).await.unwrap();
+    assert!(page.changes().is_empty());
+    assert!(page.delta_link().is_some());
+}
+
+#[tokio::test]
+async fn delta_refuses_a_link_with_userinfo() {
+    let server = MockServer::start().await;
+    let (client, _, _) = test_client(&server).await;
+    let link = format!(
+        "{}/delta?token=1",
+        server.uri().replace("http://", "http://user@")
+    );
+    let token = DeltaToken::new(link).unwrap();
+
+    let error = client.delta(Some(&token)).await.unwrap_err();
+    assert!(matches!(error, AppError::Protocol(_)), "{error}");
+}
+
+#[tokio::test]
+async fn delta_refuses_a_same_host_path_outside_the_base() {
+    let server = MockServer::start().await;
+    let client = client_with_http(format!("{}/v1.0", server.uri()), reqwest::Client::new()).await;
+    let token = DeltaToken::new(format!("{}/other", server.uri())).unwrap();
+
+    let error = client.delta(Some(&token)).await.unwrap_err();
+    assert!(matches!(error, AppError::Protocol(_)), "{error}");
+}
+
+#[tokio::test]
+async fn retry_after_accepts_an_http_date() {
+    let server = MockServer::start().await;
+    let retry_at = (Utc::now() + chrono::Duration::seconds(30)).to_rfc2822();
+    Mock::given(method("GET"))
+        .and(path("/me"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", retry_at.as_str()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (client, _, _) = test_client(&server).await;
+    let error = client.get_me().await.unwrap_err();
+    match error {
+        AppError::Busy {
+            retry_after_secs: Some(seconds),
+        } => assert!(seconds <= 30, "{seconds}"),
+        other => panic!("expected a dated Busy error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn delta_refuses_a_path_that_only_prefixes_the_base() {
+    let server = MockServer::start().await;
+    let client = client_with_http(format!("{}/v1.0", server.uri()), reqwest::Client::new()).await;
+    let token = DeltaToken::new(format!("{}/v1.0evil", server.uri())).unwrap();
+
+    let error = client.delta(Some(&token)).await.unwrap_err();
+    assert!(matches!(error, AppError::Protocol(_)), "{error}");
+}
+
+#[tokio::test]
+async fn delta_accepts_a_numeric_string_size() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/root/delta"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "value": [{ "id": "a", "name": "a.txt", "size": "12", "file": {} }],
+            "@odata.deltaLink": "https://graph.example/v1.0/me/drive/root/delta?token=1"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (client, _, _) = test_client(&server).await;
+    let page = client.delta(None).await.unwrap();
+    let item = match &page.changes()[0] {
+        RemoteChange::Upsert(item) => item,
+        other => panic!("expected an upsert, got {other:?}"),
+    };
+    assert_eq!(item.version().size(), 12);
+}
+
+#[tokio::test]
+async fn retry_after_ms_header_is_rounded_up() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/me"))
+        .respond_with(ResponseTemplate::new(429).insert_header("x-ms-retry-after-ms", "1500"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (client, _, _) = test_client(&server).await;
+    let error = client.get_me().await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            AppError::Busy {
+                retry_after_secs: Some(2)
+            }
+        ),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn delta_rejects_a_non_array_value() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/root/delta"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "value": "not-an-array",
+            "@odata.deltaLink": "https://graph.example/v1.0/me/drive/root/delta?token=1"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (client, _, _) = test_client(&server).await;
+    let error = client.delta(None).await.unwrap_err();
+    assert!(matches!(error, AppError::Protocol(_)), "{error}");
+}
+
+#[tokio::test]
+async fn delta_tolerates_a_malformed_mtime_and_ctag_per_item() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/me/drive/root/delta"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "value": [
+                {
+                    "id": "a",
+                    "name": "a.txt",
+                    "size": 1,
+                    "file": {},
+                    "lastModifiedDateTime": 12345,
+                    "cTag": 5
+                },
+                {
+                    "id": "b",
+                    "name": "b.txt",
+                    "size": 2,
+                    "file": {},
+                    "lastModifiedDateTime": "2026-12-13T12:00:00Z",
+                    "cTag": "c2"
+                }
+            ],
+            "@odata.deltaLink": "https://graph.example/v1.0/me/drive/root/delta?token=1"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (client, _, _) = test_client(&server).await;
+    let page = client.delta(None).await.unwrap();
+    assert_eq!(page.changes().len(), 2);
+    let first = match &page.changes()[0] {
+        RemoteChange::Upsert(item) => item,
+        other => panic!("expected an upsert, got {other:?}"),
+    };
+    assert_eq!(first.version().mtime(), chrono::DateTime::<Utc>::UNIX_EPOCH);
+    assert!(first.version().ctag().is_none());
+    let second = match &page.changes()[1] {
+        RemoteChange::Upsert(item) => item,
+        other => panic!("expected an upsert, got {other:?}"),
+    };
+    assert_eq!(second.version().ctag(), Some("c2"));
 }

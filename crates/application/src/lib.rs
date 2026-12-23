@@ -8,6 +8,7 @@ pub mod models;
 pub mod ports;
 pub mod services;
 pub mod settings;
+pub mod sync;
 pub mod transfer_queue;
 pub mod usecases;
 
@@ -25,6 +26,10 @@ pub use ports::{
 };
 pub use services::{AppDependencies, AppServices};
 pub use settings::{AppSettings, SettingsStore};
+pub use sync::{
+    LocalFileInfo, SyncEngine, SyncGateway, SyncLocalStore, SyncOptions, SyncReport, SyncRunGate,
+    SyncRunGuard, SyncStateStore,
+};
 pub use transfer_queue::{
     DEFAULT_RATE_LIMIT_PAUSE_SECS, MAX_BUSY_AUTO_RETRIES, MAX_CONCURRENT_TRANSFERS, TransferQueue,
 };

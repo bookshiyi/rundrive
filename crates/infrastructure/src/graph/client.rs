@@ -1,19 +1,22 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE, RETRY_AFTER};
 use rundrive_application::{
     AppResult, CancelToken, ChunkOutcome, DownloadSink, GraphGateway, ListChildrenRequest,
-    UploadSession,
+    SyncGateway, UploadSession,
 };
-use rundrive_domain::{AppError, Drive, DriveItem, FolderPage, ItemId, ItemName, UserProfile};
+use rundrive_domain::{
+    AppError, DeltaPage, DeltaToken, Drive, DriveItem, FolderPage, ItemId, ItemName, UserProfile,
+};
 use url::Url;
 
 use crate::auth::TokenRefresher;
 use crate::graph::dto::{
-    ChildrenDto, ChunkProgressDto, DriveDto, DriveRootDto, GraphErrorEnvelope, ItemDto,
+    ChildrenDto, ChunkProgressDto, DeltaDto, DriveDto, DriveRootDto, GraphErrorEnvelope, ItemDto,
     UploadSessionDto, UserDto,
 };
 use crate::graph::endpoints;
@@ -91,9 +94,16 @@ impl GraphClient {
     fn ensure_trusted_page_url(&self, url: &str) -> AppResult<()> {
         let page = Url::parse(url)
             .map_err(|_| AppError::Protocol("the paging link is not a valid URL".to_string()))?;
+        let base_path = self.base.path().trim_end_matches('/');
+        let path_is_under_base = base_path.is_empty()
+            || page.path() == base_path
+            || page.path().starts_with(&format!("{base_path}/"));
         let trusted = page.scheme() == self.base.scheme()
             && page.host_str() == self.base.host_str()
-            && page.port_or_known_default() == self.base.port_or_known_default();
+            && page.port_or_known_default() == self.base.port_or_known_default()
+            && page.username().is_empty()
+            && page.password().is_none()
+            && path_is_under_base;
         if trusted {
             Ok(())
         } else {
@@ -318,11 +328,74 @@ impl GraphGateway for GraphClient {
     }
 }
 
+#[async_trait]
+impl SyncGateway for GraphClient {
+    async fn delta(&self, cursor: Option<&DeltaToken>) -> AppResult<DeltaPage> {
+        let (url, first) = match cursor {
+            Some(token) => {
+                self.ensure_trusted_page_url(token.as_str())?;
+                (token.as_str().to_string(), false)
+            }
+            None => (endpoints::root_delta(self.base_url()), true),
+        };
+        let response = match self
+            .send_authorized(|| {
+                let request = self.http.get(&url);
+                if first {
+                    // Do not project the delta feed: the response must include
+                    // the `deleted` facet, `parentReference`, and file hashes.
+                    request.query(&[("$top", endpoints::CHILDREN_TOP)])
+                } else {
+                    request
+                }
+            })
+            .await
+        {
+            Ok(response) => response,
+            // A stale cursor is reported as 404 by some drive endpoints. Treat
+            // it exactly like 410 so the engine can restart from scratch.
+            Err(AppError::NotFound(_)) if !first => return Err(AppError::ResyncRequired),
+            Err(error) => return Err(error),
+        };
+        let dto: DeltaDto = decode_json(response).await?;
+        dto.into_domain()
+    }
+
+    async fn download_item(
+        &self,
+        item_id: &ItemId,
+        sink: &mut dyn DownloadSink,
+        cancel: &CancelToken,
+    ) -> AppResult<u64> {
+        <Self as GraphGateway>::download(self, item_id, sink, cancel).await
+    }
+}
+
+/// Successful Graph responses are bounded before they are buffered. Error
+/// bodies have their own, smaller cap in `graph_error_detail`.
+const RESPONSE_BODY_LIMIT: usize = 8 * 1024 * 1024;
+
 async fn decode_json<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> AppResult<T> {
-    response
-        .json::<T>()
-        .await
-        .map_err(|error| AppError::Protocol(format!("could not decode Graph response: {error}")))
+    if let Some(length) = response.content_length()
+        && length > RESPONSE_BODY_LIMIT as u64
+    {
+        return Err(AppError::Protocol(
+            "the Graph response is too large".to_string(),
+        ));
+    }
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(map_reqwest)?;
+        if body.len() + chunk.len() > RESPONSE_BODY_LIMIT {
+            return Err(AppError::Protocol(
+                "the Graph response is too large".to_string(),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body)
+        .map_err(|_| AppError::Protocol("could not decode Graph response".to_string()))
 }
 
 async fn check_status(response: reqwest::Response) -> AppResult<reqwest::Response> {
@@ -334,11 +407,25 @@ async fn check_status(response: reqwest::Response) -> AppResult<reqwest::Respons
 
 async fn error_from_response(response: reqwest::Response) -> AppError {
     let status = response.status();
-    let retry_after = response
+    let retry_after_ms = response
         .headers()
-        .get(RETRY_AFTER)
+        .get("x-ms-retry-after-ms")
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok());
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|milliseconds| milliseconds.div_ceil(1000));
+    let retry_after = retry_after_ms.or_else(|| {
+        response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| {
+                value.parse::<u64>().ok().or_else(|| {
+                    DateTime::parse_from_rfc2822(value)
+                        .ok()
+                        .map(|at| (at.with_timezone(&Utc) - Utc::now()).num_seconds().max(0) as u64)
+                })
+            })
+    });
 
     match status {
         StatusCode::UNAUTHORIZED => AppError::AuthRequired,
@@ -356,6 +443,7 @@ async fn error_from_response(response: reqwest::Response) -> AppError {
         }
         StatusCode::INSUFFICIENT_STORAGE => AppError::QuotaExceeded,
         StatusCode::FORBIDDEN => AppError::PermissionDenied(graph_error_detail(response).await),
+        StatusCode::GONE => AppError::ResyncRequired,
         StatusCode::NOT_FOUND => AppError::NotFound(graph_error_detail(response).await),
         StatusCode::CONFLICT => AppError::Conflict(graph_error_detail(response).await),
         _ => AppError::Protocol(format!(

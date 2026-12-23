@@ -32,6 +32,11 @@ url.workspace = true
 futures-util.workspace = true
 thiserror.workspace = true
 self_update.workspace = true
+rusqlite.workspace = true
+libc.workspace = true
+blake3.workspace = true
+cap-std.workspace = true
+cap-fs-ext.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

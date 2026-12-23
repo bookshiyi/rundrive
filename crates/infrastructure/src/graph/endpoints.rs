@@ -36,6 +36,10 @@ pub fn root_children(base_url: &str) -> String {
     format!("{}/me/drive/root/children", base(base_url))
 }
 
+pub fn root_delta(base_url: &str) -> String {
+    format!("{}/me/drive/root/delta", base(base_url))
+}
+
 pub fn item_children(base_url: &str, folder_id: &ItemId) -> String {
     format!(
         "{}/me/drive/items/{}/children",
