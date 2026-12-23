@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 use rundrive_application::{
     AccountStore, AppDependencies, AppEvent, AppResult, AppServices, AuthGateway, Clock,
-    SecretStore, SettingsStore, TaskSpawner, Timer,
+    SecretStore, SettingsStore, TaskSpawner, Timer, UpdateChannel,
 };
 use rundrive_domain::AppError;
 use rundrive_infrastructure::auth::{OAuthClient, OAuthConfig, TokenRefresher};
@@ -29,7 +29,7 @@ use rundrive_infrastructure::runtime::{BackendRuntime, TokioTimer};
 use rundrive_infrastructure::settings::TomlSettingsStore;
 use rundrive_infrastructure::stores::{JsonAccountStore, SecretServiceStore};
 use rundrive_infrastructure::token::TokenManager;
-use rundrive_infrastructure::update::GitHubUpdater;
+use rundrive_infrastructure::update::{GitHubUpdater, app_version, updates_enabled};
 use rundrive_ui::{RunDriveApp, ThemeChoice, UiEnvironment};
 use tray::TrayAction;
 
@@ -92,10 +92,13 @@ fn main() {
     let theme = ThemeChoice::parse(initial_settings.theme.as_deref().unwrap_or("system"))
         .unwrap_or_default();
 
+    let version = app_version().to_string();
     let environment = UiEnvironment {
         download_dir: download_directory(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        build_channel: UpdateChannel::from_version(&version),
+        version,
         theme,
+        update_channel: initial_settings.update_channel,
         updates_enabled: updates_enabled(),
     };
 
@@ -190,16 +193,6 @@ fn main() {
         });
 }
 
-/// Release builds may update themselves; a debug build only does so when the
-/// developer explicitly opts in.
-fn updates_enabled() -> bool {
-    !cfg!(debug_assertions)
-        || matches!(
-            std::env::var("RUNDRIVE_UPDATE_DEV").as_deref(),
-            Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes") | Ok("on")
-        )
-}
-
 fn download_directory() -> PathBuf {
     directories::UserDirs::new()
         .map(|dirs| {
@@ -251,11 +244,9 @@ fn build_services_with_events(
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     // No total request timeout: a download may stream for hours. Connect and
     // read (idle) timeouts still bound a stalled server.
-    let http = rundrive_infrastructure::http::build_client(concat!(
-        "RunDrive/",
-        env!("CARGO_PKG_VERSION")
-    ))
-    .map_err(|error| AppError::Network(error.to_string()))?;
+    let user_agent = format!("RunDrive/{}", app_version());
+    let http = rundrive_infrastructure::http::build_client(&user_agent)
+        .map_err(|error| AppError::Network(error.to_string()))?;
 
     let secrets: Arc<dyn SecretStore> = Arc::new(SecretServiceStore::new());
     let accounts: Arc<dyn AccountStore> = Arc::new(JsonAccountStore::new(paths.account_file()));

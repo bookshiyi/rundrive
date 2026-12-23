@@ -20,6 +20,7 @@ cargo check --workspace --all-targets --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked
 cargo test --workspace --all-targets --locked   # includes the crate-boundary tests
+python3 -m unittest discover -s .github/packaging/tests -v
 ```
 
 Expected: all pass. The Secret Service live test remains ignored unless explicitly run.
@@ -109,7 +110,15 @@ alive, and clicking the `Quit` menu item exited the process cleanly.
 14. Settings (click the bottom-left account/avatar; there is no sidebar Settings
     or Quit item):
     - theme switches;
-    - theme persists after restart; no client-id information is shown in the GUI;
+    - Update channel has Stable / Nightly buttons; saving a channel switch marks
+      settings dirty, clears stale update info, and immediately checks the target
+      channel;
+    - while an update check/install is in progress, channel buttons are disabled;
+      a pending unsaved channel change does not affect installs or status text;
+    - saving only the theme does not write an explicit `update_channel` key when
+      the selection matches the build channel;
+    - theme and update_channel persist after restart; no client-id information is
+      shown in the GUI;
     - sign out returns to onboarding and removes the stored token;
     - about shows RunDrive, bookshiyi, MIT, and the non-affiliation notice.
 15. In-app update (packaged release build only):
@@ -119,8 +128,26 @@ alive, and clicking the `Quit` menu item exited the process cleanly.
       page, and `Download and update` shows progress;
     - the app restarts into the new version and the update entry disappears;
     - as a non-root install, verify a read-only install location reports a clear
-      permission message instead of replacing anything.
-    - development builds skip the check unless `RUNDRIVE_UPDATE_DEV=1`.
+      permission message instead of replacing anything;
+    - switch to Nightly and save: verify it checks the Nightly manifest and, when
+      installed, restarts with a `-nightly.*` version; switch back to Stable and
+      confirm the lower stable version is offered as `Switch and update`;
+    - wait until a channel check is running, save a different channel only after
+      the check ends (the UI blocks changing channels during an active update),
+      and confirm results from the previous channel are discarded.
+    - debug builds disable all update checks; set `RUNDRIVE_UPDATE_DEV=1` (and
+      optionally `RUNDRIVE_UPDATE_MANIFEST=<url>`) to exercise checks locally.
+16. Multi-format packages and AUR (release artifacts):
+    - install the `.deb` on Debian/Ubuntu, `.rpm` on Fedora/RHEL, Arch
+      `.pkg.tar.zst` or `rundrive-bin` from AUR, and run the AppImage with and
+      without `APPIMAGE_EXTRACT_AND_RUN=1`;
+    - verify the binary starts on Wayland, desktop entry/icon are installed, and
+      `xdg-desktop-portal` plus a portal backend are present;
+    - confirm `latest.json` lists the two tar.gz assets with matching SHA-256 and
+      both stable and Nightly channels reject a manifest from the wrong channel;
+    - after a Nightly release, verify the rolling `nightly` manifest URL works,
+      a new version is offered, and the previous versioned archive remains
+      downloadable during the grace period.
 ## Expected limitations
 
 - The OAuth loopback listener binds IPv4 (`127.0.0.1`) only. If the browser resolves `localhost` to `::1` and does not fall back to IPv4, the callback never arrives; dual-stack binding is intentionally out of scope for the MVP.

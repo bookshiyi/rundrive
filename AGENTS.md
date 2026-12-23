@@ -56,6 +56,7 @@ cargo check --workspace --all-targets --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked
 cargo test --workspace --all-targets --locked
+python3 -m unittest discover -s .github/packaging/tests -v
 cargo run -p rundrive
 ```
 
@@ -91,6 +92,7 @@ For every non-trivial piece of logic, write a failing test first, then the small
 - Infrastructure: contract tests with `wiremock` (or `httpmock`) for Graph requests, pagination, 401→refresh, 429/`Retry-After`, upload session create/chunk/cancel, and 404 session restart.
 - Filesystem: `tempfile` tests for `.partial` writes and atomic rename.
 - UI: test view-model/state reduction where possible; add a GPUI Kit smoke test for app startup. Do not try to pixel-test the UI.
+- Packaging/release scripts: test manifest generation/verification, PKGBUILD/update scripts, Nightly gate/markers, and package layouts with stubbed external tools in `.github/packaging/tests/test_packaging.py`.
 - Async tests: use `#[tokio::test]`.
 - No live Microsoft account is required for the test suite. Keep live integration tests opt-in and ignored by default.
 

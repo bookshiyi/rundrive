@@ -1,6 +1,6 @@
 name: Integrity
 
-# 被 ci.yml 和 release.yml 复用：Linux/Wayland 是唯一门禁平台。
+# 被 ci.yml 和 release.yml 复用：Linux/Wayland 是唯一支持平台。
 on:
   workflow_call:
 
@@ -21,6 +21,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+
+      - name: Test packaging scripts
+        run: python3 -m unittest discover -s .github/packaging/tests -v
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -54,8 +57,7 @@ jobs:
             libwayland-dev libxkbcommon-dev
             libfontconfig1-dev libfreetype-dev
             libvulkan-dev
-          # 换了 Ubuntu 大版本要递增：缓存键只含包列表/版本号（非 x86 还带架构），
-          # 不区分发行版，否则可能复用旧发行版的 .deb。
+          # 换了 Ubuntu 大版本或包列表就递增。
           version: 2.0
 
       - name: Format

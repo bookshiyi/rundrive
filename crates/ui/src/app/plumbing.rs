@@ -66,6 +66,13 @@ impl RunDriveApp {
     pub(super) fn apply_ui_action(&mut self, action: UiAction, cx: &mut Context<Self>) {
         let load_first_page = matches!(action, UiAction::DriveLoaded(_));
         let update_installed = matches!(&action, UiAction::Update(UpdateAction::Installed));
+        let saved_channel = match &action {
+            UiAction::Settings(SettingsAction::SaveSucceeded { update_channel, .. }) => {
+                Some(*update_channel)
+            }
+            _ => None,
+        };
+        let previous_saved_channel = self.state.settings().saved_update_channel();
 
         let browser_changed = matches!(
             action,
@@ -93,6 +100,13 @@ impl RunDriveApp {
         }
         if update_installed {
             self.schedule_restart(cx);
+        }
+        if let Some(channel) = saved_channel
+            && channel != previous_saved_channel
+        {
+            self.state
+                .apply(UiAction::Update(UpdateAction::ChannelChanged(channel)));
+            self.start_update_check(true, cx);
         }
 
         cx.notify();

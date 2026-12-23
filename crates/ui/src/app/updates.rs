@@ -11,18 +11,24 @@ impl RunDriveApp {
     pub(crate) fn start_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
         let Some(services) = self.services() else {
             if manual {
-                self.state.apply(UiAction::Update(UpdateAction::CheckFailed(
-                    "Updates are only available in packaged builds.".to_string(),
-                )));
+                let generation = self.state.update().generation();
+                self.state
+                    .apply(UiAction::Update(UpdateAction::CheckFailed {
+                        generation,
+                        message: "Updates are only available in packaged builds.".to_string(),
+                    }));
                 cx.notify();
             }
             return;
         };
         if !services.has_updater() {
             if manual {
-                self.state.apply(UiAction::Update(UpdateAction::CheckFailed(
-                    "Updates are only available in packaged builds.".to_string(),
-                )));
+                let generation = self.state.update().generation();
+                self.state
+                    .apply(UiAction::Update(UpdateAction::CheckFailed {
+                        generation,
+                        message: "Updates are only available in packaged builds.".to_string(),
+                    }));
                 cx.notify();
             }
             return;
@@ -33,28 +39,40 @@ impl RunDriveApp {
         // Never let a development build replace itself unless explicitly asked.
         if !self.environment.updates_enabled {
             if manual {
-                self.state.apply(UiAction::Update(UpdateAction::CheckFailed(
-                    "Update checks are disabled in development builds.".to_string(),
-                )));
+                let generation = self.state.update().generation();
+                self.state
+                    .apply(UiAction::Update(UpdateAction::CheckFailed {
+                        generation,
+                        message: "Update checks are disabled in development builds.".to_string(),
+                    }));
                 cx.notify();
             }
             return;
         }
 
+        let channel = self.state.update().channel();
         self.state
-            .apply(UiAction::Update(UpdateAction::CheckStarted { manual }));
+            .apply(UiAction::Update(UpdateAction::CheckStarted {
+                manual,
+                channel,
+            }));
+        let generation = self.state.update().generation();
         cx.notify();
 
         self.spawn_actions(cx, async move {
             if !manual {
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
-            match services.check_for_update().await {
-                Ok(Some(info)) => vec![UiAction::Update(UpdateAction::Available(info))],
-                Ok(None) => vec![UiAction::Update(UpdateAction::UpToDate)],
-                Err(error) => vec![UiAction::Update(UpdateAction::CheckFailed(
-                    error.to_string(),
-                ))],
+            match services.check_for_update(channel, manual).await {
+                Ok(Some(info)) => vec![UiAction::Update(UpdateAction::Available {
+                    generation,
+                    info,
+                })],
+                Ok(None) => vec![UiAction::Update(UpdateAction::UpToDate { generation })],
+                Err(error) => vec![UiAction::Update(UpdateAction::CheckFailed {
+                    generation,
+                    message: error.to_string(),
+                })],
             }
         });
     }
@@ -86,6 +104,12 @@ impl RunDriveApp {
             return;
         };
 
+        let Some(info) = self.state.update().info().cloned() else {
+            return;
+        };
+        let channel = info.channel();
+        let version = info.version().to_string();
+        let generation = self.state.update().generation();
         self.state
             .apply(UiAction::Update(UpdateAction::InstallStarted));
         cx.notify();
@@ -99,9 +123,9 @@ impl RunDriveApp {
             }));
         });
         spawner.spawn(Box::pin(async move {
-            let action = match services.install_update(progress).await {
+            let action = match services.install_update(channel, &version, progress).await {
                 Ok(InstallOutcome::Installed) => UpdateAction::Installed,
-                Ok(InstallOutcome::UpToDate) => UpdateAction::UpToDate,
+                Ok(InstallOutcome::UpToDate) => UpdateAction::UpToDate { generation },
                 Err(error) => UpdateAction::InstallFailed(error.to_string()),
             };
             let _ = sender.send(UiAction::Update(action));

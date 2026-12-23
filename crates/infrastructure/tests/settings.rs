@@ -1,9 +1,9 @@
 //! Contract tests for the TOML settings store.
 //!
-//! The store only owns the `theme` key, so saving a theme must never touch
-//! comments or future/unknown keys.
+//! The store owns `theme` and `update_channel`, so saving settings must never
+//! touch comments or future/unknown keys.
 
-use rundrive_application::{AppSettings, SettingsStore};
+use rundrive_application::{AppSettings, SettingsStore, UpdateChannel};
 use rundrive_infrastructure::settings::TomlSettingsStore;
 
 fn store(dir: &tempfile::TempDir) -> TomlSettingsStore {
@@ -25,6 +25,7 @@ fn saved_theme_round_trips() {
     store
         .save(&AppSettings {
             theme: Some("dark".to_string()),
+            update_channel: None,
         })
         .unwrap();
 
@@ -32,6 +33,7 @@ fn saved_theme_round_trips() {
         store.load().unwrap(),
         AppSettings {
             theme: Some("dark".to_string()),
+            update_channel: None,
         }
     );
 }
@@ -53,6 +55,7 @@ fn saving_the_theme_preserves_comments_and_unknown_keys() {
     store
         .save(&AppSettings {
             theme: Some("light".to_string()),
+            update_channel: None,
         })
         .unwrap();
 
@@ -84,12 +87,69 @@ fn an_empty_theme_clears_the_key() {
     store
         .save(&AppSettings {
             theme: Some("dark".to_string()),
+            update_channel: None,
         })
         .unwrap();
-    store.save(&AppSettings { theme: None }).unwrap();
+    store
+        .save(&AppSettings {
+            theme: None,
+            update_channel: None,
+        })
+        .unwrap();
 
     assert!(!std::fs::read_to_string(&path).unwrap().contains("theme"));
     assert_eq!(store.load().unwrap().theme, None);
+}
+
+#[test]
+fn saved_update_channel_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(&dir);
+    store
+        .save(&AppSettings {
+            theme: None,
+            update_channel: Some(UpdateChannel::Nightly),
+        })
+        .unwrap();
+
+    assert_eq!(
+        store.load().unwrap().update_channel,
+        Some(UpdateChannel::Nightly)
+    );
+}
+
+#[test]
+fn invalid_update_channel_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "update_channel = \"beta\"\n").unwrap();
+
+    assert_eq!(
+        TomlSettingsStore::new(path).load().unwrap().update_channel,
+        None
+    );
+}
+
+#[test]
+fn saving_update_channel_preserves_theme_and_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "# keep me\ntheme = \"dark\"\nfuture_setting = 1\n").unwrap();
+    let store = TomlSettingsStore::new(path.clone());
+
+    store
+        .save(&AppSettings {
+            theme: Some("dark".to_string()),
+            update_channel: Some(UpdateChannel::Nightly),
+        })
+        .unwrap();
+
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(raw.contains("# keep me"), "raw: {raw}");
+    assert!(raw.contains("future_setting = 1"), "raw: {raw}");
+    let loaded = store.load().unwrap();
+    assert_eq!(loaded.theme.as_deref(), Some("dark"));
+    assert_eq!(loaded.update_channel, Some(UpdateChannel::Nightly));
 }
 
 #[test]
@@ -110,6 +170,7 @@ fn saving_leaves_no_temporary_file_behind() {
     store
         .save(&AppSettings {
             theme: Some("system".to_string()),
+            update_channel: None,
         })
         .unwrap();
 

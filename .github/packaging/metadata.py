@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Single source of truth for Linux packaging metadata shared by scripts."""
+
+from __future__ import annotations
+
+import sys
+
+DESCRIPTION = "RunDrive is a Linux client that works with Microsoft OneDrive."
+HOMEPAGE = "https://github.com/bookshiyi/rundrive"
+MAINTAINER = "bookshiyi"
+LICENSE_ID = "MIT"
+
+TARGETS = (
+    {
+        "triple": "x86_64-unknown-linux-gnu",
+        "nfpm_arch": "amd64",
+        "deb_arch": "amd64",
+        "rpm_arch": "x86_64",
+        "arch_arch": "x86_64",
+        "appimage_arch": "x86_64",
+    },
+    {
+        "triple": "aarch64-unknown-linux-gnu",
+        "nfpm_arch": "arm64",
+        "deb_arch": "arm64",
+        "rpm_arch": "aarch64",
+        "arch_arch": "aarch64",
+        "appimage_arch": "aarch64",
+    },
+)
+UPDATE_TARGETS = tuple(target["triple"] for target in TARGETS)
+
+PACKAGE_DEPENDS = {
+    "deb": (
+        "libc6",
+        "libgcc-s1",
+        "libwayland-client0",
+        "libxkbcommon0",
+        "libfontconfig1",
+        "libfreetype6",
+        "libvulkan1",
+        "xdg-desktop-portal",
+    ),
+    "rpm": (
+        "glibc",
+        "libgcc",
+        "libwayland-client",
+        "libxkbcommon",
+        "fontconfig",
+        "freetype",
+        "vulkan-loader",
+        "xdg-desktop-portal",
+    ),
+    "archlinux": (
+        "glibc",
+        "gcc-libs",
+        "wayland",
+        "libxkbcommon",
+        "fontconfig",
+        "freetype2",
+        "vulkan-icd-loader",
+        "xdg-desktop-portal",
+    ),
+}
+
+AUR_OPTDEPENDS = (
+    "xdg-desktop-portal-gtk: portal backend for GNOME",
+    "xdg-desktop-portal-kde: portal backend for KDE",
+)
+
+TARBALL_FILES = (
+    "rundrive",
+    "rundrive.desktop",
+    "rundrive.png",
+    "INSTALL.txt",
+    "README.md",
+    "LICENSE",
+)
+
+# (source key, path inside package root, octal mode)
+PACKAGE_LAYOUT = (
+    ("binary", "usr/bin/rundrive", 0o755),
+    ("desktop", "usr/share/applications/rundrive.desktop", 0o644),
+    ("icon", "usr/share/icons/hicolor/256x256/apps/rundrive.png", 0o644),
+    ("readme", "usr/share/doc/rundrive/README.md", 0o644),
+    ("license", "usr/share/doc/rundrive/LICENSE", 0o644),
+    ("install", "usr/share/doc/rundrive/INSTALL.txt", 0o644),
+)
+
+
+def target_for(triple: str) -> dict[str, str]:
+    for target in TARGETS:
+        if target["triple"] == triple:
+            return target
+    raise SystemExit(f"unsupported Linux target: {triple}")
+
+
+def main() -> None:
+    if len(sys.argv) != 3:
+        sys.exit("usage: metadata.py <target-shell|tarball-files> <arg>")
+
+    command, arg = sys.argv[1], sys.argv[2]
+    if command == "target-shell":
+        target = target_for(arg)
+        for key in (
+            "triple",
+            "nfpm_arch",
+            "deb_arch",
+            "rpm_arch",
+            "arch_arch",
+            "appimage_arch",
+        ):
+            print(f"{key}={target[key]}")
+    elif command == "tarball-files":
+        if arg:
+            pass
+        for name in TARBALL_FILES:
+            print(name)
+    else:
+        sys.exit(f"unknown command: {command}")
+
+
+if __name__ == "__main__":
+    main()

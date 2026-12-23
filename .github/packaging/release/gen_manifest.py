@@ -5,9 +5,10 @@ Artifacts already use target-triple names, e.g.
 `rundrive-x86_64-unknown-linux-gnu.tar.gz`. This script hashes the archives and
 writes `latest.json`; it never renames the assets.
 
-The client reads the manifest from the stable release URL
-`https://github.com/<owner>/<repo>/releases/latest/download/latest.json`,
-so every asset URL must be absolute and point at the tagged release.
+Stable releases use the tag `vX.Y.Z` with version `X.Y.Z`; nightly releases use
+the fixed tag `nightly` with an injected version such as
+`X.Y.Z-nightly.YYYYMMDD.RUN`. Every asset URL is absolute and points at that
+tagged release.
 """
 
 from __future__ import annotations
@@ -18,15 +19,24 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import metadata  # noqa: E402
+
+TARGETS = metadata.UPDATE_TARGETS
 
 
-def split_archive(name: str) -> str | None:
+def split_archive(name: str, version: str) -> str | None:
     prefix = "rundrive-"
     suffix = ".tar.gz"
     if not name.startswith(prefix) or not name.endswith(suffix):
         return None
-    return name[len(prefix) : -len(suffix)]
+    stem = name[len(prefix) : -len(suffix)]
+    # Nightly uses versioned asset names so a rolling release can upload the
+    # new archives before switching latest.json away from the old manifest.
+    version_prefix = f"{version}-"
+    if stem.startswith(version_prefix):
+        stem = stem[len(version_prefix) :]
+    return stem
 
 
 def sha256(path: Path) -> str:
@@ -38,17 +48,20 @@ def sha256(path: Path) -> str:
 
 
 def main() -> None:
-    if len(sys.argv) != 4:
-        sys.exit("usage: gen_manifest.py <dist-dir> <tag> <owner/repo>")
+    if len(sys.argv) != 5:
+        sys.exit("usage: gen_manifest.py <dist-dir> <version> <tag> <owner/repo>")
 
     dist = Path(sys.argv[1])
-    tag = sys.argv[2]
-    repo = sys.argv[3]
-    version = tag.removeprefix("v")
+    version = sys.argv[2]
+    tag = sys.argv[3]
+    repo = sys.argv[4]
+
+    if tag.startswith("v") and tag[1:] != version:
+        sys.exit(f"stable tag {tag!r} does not match version {version!r}")
 
     archives: dict[str, Path] = {}
     for path in sorted(dist.iterdir()):
-        target = split_archive(path.name)
+        target = split_archive(path.name, version)
         if target is not None:
             archives[target] = path
 
