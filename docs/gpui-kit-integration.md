@@ -1,4 +1,4 @@
-# GPUI Kit 0.13.0 integration notes (Wayland)
+# GPUI Kit 1.x integration notes (Wayland)
 
 Verified against the vendored crate sources and the GPUI Kit docs during the initial spike. This is the implementation reference for the `ui` crate.
 
@@ -6,20 +6,20 @@ Verified against the vendored crate sources and the GPUI Kit docs during the ini
 
 ```toml
 [dependencies]
-gpui-kit = { version = "0.13.0", default-features = false, features = [
+gpui-kit = { version = "1.1.0", default-features = false, features = [
     "gpui-pre", "component", "assets",
 ] }
 
 [dev-dependencies]
-gpui-kit = { version = "0.13.0", default-features = false, features = [
+gpui-kit = { version = "1.1.0", default-features = false, features = [
     "gpui-pre", "component", "assets", "test-support",
 ] }
 ```
 
 - `gpui-kit` default features include `x11`; disabling defaults removes it.
-- The official Wayland snippet on the website omits `"gpui-pre"`; that leaves the engine disabled. Keep the three features above.
-- `gpui-pre` is the package name of the `gpui` dependency (`package = "gpui-pre"`, `version = "=0.3.16"`).
-- Do not add the official `gpui` 0.3.0 crate separately.
+- In 1.x the `gpui-pre` feature name is retained and selects the official standalone `gpui` 0.3.0 family (`gpui_platform`, `gpui_platform_linux`, ...). Keep the three features above.
+- Use GPUI types through `gpui_kit::*`; add a separate `gpui` dependency only if a direct API requires it, and pin it to the same official 0.3.0 runtime.
+- `gpui_platform_linux` default features include both `wayland` and `x11`; the `gpui_platform` dependency must keep `default-features = false` while enabling `wayland`.
 
 ## Bootstrap
 
@@ -99,7 +99,7 @@ Important:
 
 Notes:
 
-- `Sidebar::new(id)` requires an id in 0.13; `Sidebar::width(...)` does not exist (use style/sidebar width helpers).
+- `Sidebar::new(id)` requires an id; `Sidebar::width(...)` does not exist (use style/sidebar width helpers).
 - `Breadcrumb::child(impl Into<BreadcrumbItem>)`; last item is auto-styled.
 - `TableDelegate` required methods: `columns_count`, `rows_count`, `column`, `render_td`; implement `cell_label` for accessibility.
 - `TableEvent` includes `SelectRow`, `DoubleClickedRow`, `RightClickedRow`, `ColumnWidthsChanged`, etc.
@@ -155,7 +155,7 @@ cx.spawn(async move |this, cx| {
 
 ## Tray (`ksni`) and window show/quit
 
-GPUI 0.3.16 has no map/unmap or hide API. The safe pattern:
+GPUI 0.3 has no map/unmap or hide API. The safe pattern:
 
 1. `QuitMode::Explicit`.
 2. Store `Option<AnyWindowHandle>` in a global; clear it in `cx.on_window_closed`.
@@ -164,21 +164,21 @@ GPUI 0.3.16 has no map/unmap or hide API. The safe pattern:
 5. Close/hide: let the user close the window (`remove_window`), app stays alive.
 6. Quit: `cx.quit()`; in `on_app_quit`, stop the Tokio runtime and `ksni` handle.
 
-Wayland caveat: `activate_window()` uses an activation token; without a recent seat serial the compositor may mark the window as demanding attention instead of focusing it. `ksni` exposes `current_xdg_activation_token()`, but `gpui-pre` 0.3.16 has no API to inject it at runtime. Treat tray “Show” as best-effort; do not rely on forced focus.
+Wayland caveat: `activate_window()` uses an activation token; without a recent seat serial the compositor may mark the window as demanding attention instead of focusing it. `ksni` exposes `current_xdg_activation_token()`, but GPUI currently has no API to inject it at runtime. Treat tray “Show” as best-effort; do not rely on forced focus.
 
 ## Wayland verification
 
-Do not use `cargo tree -e features | grep x11` as the only check. `gpui-pre` itself has a feature named `x11` that gates only screen-capture config, so it can appear even when the X11 backend is absent.
+Do not use `cargo tree -e features | grep x11` as the only check. The backend decision lives on `gpui_platform_linux`'s `wayland` / `x11` features.
 
 Use:
 
 ```bash
-cargo tree -e features -p gpui-pre-linux -f "{p} {f}"
-cargo tree -e features -p gpui-pre-platform -f "{p} {f}"
+cargo tree -e features -p gpui_platform_linux -f "{p} {f}"
+cargo tree -e features -p gpui_platform -f "{p} {f}"
 echo "$XDG_SESSION_TYPE"   # wayland
 ```
 
-Expected: `wayland` present, no `x11rb` / `libxkbcommon-x11` link requirement.
+Expected: `wayland` present, no `x11`, no `x11rb` / `libxkbcommon-x11` link requirement.
 
 ## Testing support
 
@@ -212,11 +212,12 @@ Use notification assertions via `cx.shown_system_notifications()` / `simulate_sy
 ## Gotchas
 
 1. Rust ≥ 1.100.
-2. Never add official `gpui` 0.3.0; duplicate `App`/`Window`/`Entity` types.
-3. Do not double-wrap in `Root`; `open_window` handles it.
-4. Overlay hosts need `gpui_kit::init(cx)` and windows opened through `gpui_kit::open_window`.
-5. Create child entities (`InputState`, etc.) before opening a dialog/sheet; dialog builders may re-run.
-6. The table is virtualised; render only visible cells and refresh after data changes.
-7. Wayland: no map/unmap, no guaranteed programmatic raise; `minimize_window` has no inverse.
-8. Debug GPUI builds are slow; add the `[profile.dev.package]` opt-level overrides from the installation guide.
-9. Icons require assets; without `.with_assets(...)` they render blank.
+2. Keep all GPUI types behind `gpui_kit::*`; a separate `gpui` dependency must stay on the same official 0.3.0 version to avoid duplicate `App`/`Window`/`Entity` types.
+3. `gpui_platform_linux` pulls `oo7` with `async-std`/`async-io`; keep RunDrive's own `oo7` on `async-std` (not `tokio`) or `ashpd` enables both runtimes and fails to compile.
+4. Do not double-wrap in `Root`; `open_window` handles it.
+5. Overlay hosts need `gpui_kit::init(cx)` and windows opened through `gpui_kit::open_window`.
+6. Create child entities (`InputState`, etc.) before opening a dialog/sheet; dialog builders may re-run.
+7. The table is virtualised; render only visible cells and refresh after data changes.
+8. Wayland: no map/unmap, no guaranteed programmatic raise; `minimize_window` has no inverse.
+9. Debug GPUI builds are slow; add the `[profile.dev.package]` opt-level overrides from the installation guide.
+10. Icons require assets; without `.with_assets(...)` they render blank.

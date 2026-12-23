@@ -169,7 +169,9 @@ fn only_the_composition_root_wires_every_layer() {
 
 /// Every declaration of `gpui-kit` outside the workspace table must be
 /// `{ workspace = true }` plus optional non-x11 features (the UI dev-dep adds
-/// `test-support`). A plain version string would re-enable default features.
+/// `test-support`). A plain version string would re-enable default features
+/// (in 1.x that includes `x11`). The `gpui-pre` feature name is retained and
+/// selects the official GPUI backend.
 fn assert_workspace_kit_override(crate_dir: &str) {
     let manifest = manifest(crate_dir);
     let mut tables = vec![

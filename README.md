@@ -25,7 +25,7 @@ Project docs:
 
 - `GOAL.md` — MVP definition of done
 - `docs/PLAN.md` — architecture and API plan
-- `docs/gpui-kit-integration.md` — GPUI Kit 0.13 / Wayland notes
+- `docs/gpui-kit-integration.md` — GPUI Kit 1.x / Wayland notes
 - `docs/VERIFICATION.md` — manual live-account verification checklist
 - `docs/PROGRESS.md` — current status, API, and verification
 - `docs/HISTORY.md` — archived phase/TDD log

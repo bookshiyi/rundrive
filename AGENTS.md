@@ -8,18 +8,18 @@ Read these first:
 
 - `GOAL.md` — definition of done and non-goals
 - `docs/PLAN.md` — architecture, stack, API details
-- `docs/gpui-kit-integration.md` — verified GPUI Kit 0.13 bootstrap/components/tray notes
+- `docs/gpui-kit-integration.md` — verified GPUI Kit 1.x bootstrap/components/tray notes
 - `docs/VERIFICATION.md` — manual Wayland/live-account verification checklist
 - `docs/PROGRESS.md` — current status and next step
 - `docs/HISTORY.md` — archived phase/TDD log (read only when you need history)
 
 ## Non-negotiable stack choices
 
-- UI: **Longbridge GPUI Kit**, crate `gpui-kit` 0.13.x.
-- GPUI engine: `gpui-pre` 0.3.16, pinned by `gpui-kit`.
+- UI: **Longbridge GPUI Kit**, crate `gpui-kit` 1.1.x.
+- GPUI engine: official `gpui` 0.3.0, pinned by `gpui-kit`.
 - Do **not** add iamnbutler's `gpuikit`.
-- Do **not** add the official `gpui` 0.3.0 crate separately; it creates duplicate GPUI types.
-- Wayland only: disable default features on `gpui-kit` and enable only `gpui-pre`, `component`, `assets`.
+- Use GPUI types through `gpui_kit::*`; do not add a separate `gpui` dependency unless a direct API requires it.
+- Wayland only: disable default features on `gpui-kit` and enable only `gpui-pre`, `component`, `assets`. In 1.x the `gpui-pre` feature name is retained and selects the official GPUI backend.
 - No X11 feature, no autostart.
 - In-app updates use `self_update` plus the static GitHub `latest.json` manifest
   (no GitHub API, no credentials); this is an accepted post-MVP feature.
@@ -64,18 +64,17 @@ Wayland check (the same assertion CI runs):
 
 ```bash
 echo "$XDG_SESSION_TYPE"   # expected: wayland
-tree="$(cargo tree -e features -i gpui-pre-linux --locked)"
-grep -q 'gpui-pre-linux feature "wayland"' <<<"$tree"
-! grep -q 'gpui-pre-linux feature "x11"' <<<"$tree"
+tree="$(cargo tree -e features -i gpui_platform_linux --locked)"
+grep -q 'gpui_platform_linux feature "wayland"' <<<"$tree"
+! grep -q 'gpui_platform_linux feature "x11"' <<<"$tree"
 ```
 
-The app should build without `libxkbcommon-x11`. Note that `gpui-pre` itself may
-carry a placeholder `x11` *config* feature through dev-dependency unification;
-the backend decision lives on `gpui-pre-linux`.
+The app should build without `libxkbcommon-x11`; the backend decision lives on
+`gpui_platform_linux`.
 
 ## Code style
 
-- Rust 2024 edition; use the latest stable toolchain (gpui-kit 0.13 requires Rust 1.100+).
+- Rust 2024 edition; use the latest stable toolchain (gpui-kit 1.x requires Rust 1.100+).
 - `thiserror` for typed errors; avoid `anyhow` in domain/application public APIs.
 - `tracing` for logs; never log tokens or authorization codes.
 - Keep modules small and named by responsibility.

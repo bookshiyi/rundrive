@@ -28,8 +28,8 @@ Expected: all pass. The Secret Service live test remains ignored unless explicit
 Wayland-only checks:
 
 ```bash
-cargo tree -e features -p gpui-pre-linux -f "{p} {f}"
-cargo tree -e features -p gpui-pre-platform -f "{p} {f}"
+cargo tree -e features -p gpui_platform_linux -f "{p} {f}"
+cargo tree -e features -p gpui_platform -f "{p} {f}"
 cargo tree -i x11rb        # must be "package not found"
 cargo tree -i x11-dl       # must be "package not found"
 ldd target/debug/rundrive | grep -i x11   # must be empty
