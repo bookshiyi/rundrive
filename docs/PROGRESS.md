@@ -2,9 +2,10 @@
 
 Status: MVP implemented; architecture governance pass applied 2026-12-15;
 Linux-only packaging, AUR pipeline, nightly builds, and update channels added
-2026-12-19.
+2026-12-19; dependencies refreshed to GPUI Kit 1.1.0 / official GPUI 0.3.0 on
+2026-12-23.
 No tagged release has been published yet.
-Last updated: 2026-12-19
+Last updated: 2026-12-23
 
 This is the current status. The phase-by-phase TDD/change log is archived in
 `docs/HISTORY.md`.
@@ -26,6 +27,7 @@ This is the current status. The phase-by-phase TDD/change log is archived in
 - [x] Governance 2026-12-15: single event path, single-drive contract, error-surface convergence, architecture fitness tests, release-pipeline fixes
 - [x] Release 2026-12-19: removed Windows/macOS CI jobs, parallelized CI/release gates, added tar.gz/deb/rpm/Arch/AppImage packaging, and added AUR `rundrive-bin` publishing (`AUR_USERNAME`/`AUR_EMAIL`/`AUR_SSH_PRIVATE_KEY`)
 - [x] Updates 2026-12-19: stable/nightly manifests with `self_update`, rolling `nightly` build/release workflow, and a persisted Stable/Nightly channel selector in Settings
+- [x] Dependencies 2026-12-23: updated `gpui-kit` to 1.1.0 (official `gpui` 0.3.0), `sha2` to 0.11, tracing/toml_edit/tar patches, and aligned `oo7` with the GPUI async-std runtime
 
 ## What ships
 
@@ -360,6 +362,21 @@ load-more retry, chunk retry, error surfaces, and stricter error classification.
 - Docs (`VERIFICATION.md`, `PLAN.md`, README, AGENTS, packaging README and
   GOAL) were synchronized with the new channels, Nightly, packaging and AUR
   behavior.
+
+## Dependency refresh (2026-12-23)
+
+- `gpui-kit` 1.1.0 now selects the official `gpui` 0.3.0 family through the
+  retained `gpui-pre` feature; the existing UI code compiled unchanged.
+- `oo7` now uses the `async-std` feature to match `gpui_platform_linux`.
+  Keeping `oo7` on `tokio` enabled both `ashpd` runtimes and failed the build
+  with "can't enable both async-io & tokio".
+- Wayland-only CI now asserts `gpui_platform_linux` has `wayland` and no `x11`;
+  `x11rb` / `x11-dl` remain absent from the dependency graph.
+- Updated AGENTS, PLAN, gpui-kit integration notes, and VERIFICATION for the
+  new package/feature layout. `cargo fmt --all -- --check`, `cargo check`,
+  `cargo clippy -D warnings`, `cargo doc -D warnings`, all workspace tests
+  (including architecture), the 21 packaging tests, and the Wayland feature
+  assertion pass locally.
 
 ## Next step
 

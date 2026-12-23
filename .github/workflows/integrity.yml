@@ -63,22 +63,21 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
-      # 对应 AGENTS.md 的 Wayland 检查。注意 gpui-kit 的 dev-dependency
-      # 会打开 gpui-pre 的 test-support，从而让 gpui-pre 出现 x11 feature；
-      # 真正决定 Linux 后端的是 gpui-pre-linux 自己的 x11 feature。
+      # 对应 AGENTS.md 的 Wayland 检查。gpui-kit 1.x 使用官方 GPUI 0.3，
+      # 真正决定 Linux 后端的是 gpui_platform_linux 自己的 wayland/x11 feature。
       - name: Verify Wayland-only feature set
         shell: bash
         run: |
-          tree="$(cargo tree -e features -i gpui-pre-linux --locked)"
-          if grep -q 'gpui-pre-linux feature "x11"' <<<"$tree"; then
-            echo "::error::gpui-pre-linux is built with x11; RunDrive is Wayland-only"
+          tree="$(cargo tree -e features -i gpui_platform_linux --locked)"
+          if grep -q 'gpui_platform_linux feature "x11"' <<<"$tree"; then
+            echo "::error::gpui_platform_linux is built with x11; RunDrive is Wayland-only"
             exit 1
           fi
-          if ! grep -q 'gpui-pre-linux feature "wayland"' <<<"$tree"; then
-            echo "::error::gpui-pre-linux is missing the wayland feature"
+          if ! grep -q 'gpui_platform_linux feature "wayland"' <<<"$tree"; then
+            echo "::error::gpui_platform_linux is missing the wayland feature"
             exit 1
           fi
-          echo "Wayland backend present, no gpui-pre-linux x11 feature"
+          echo "Wayland backend present, no gpui_platform_linux x11 feature"
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

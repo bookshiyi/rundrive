@@ -51,8 +51,10 @@ oauth2 = { version = "5.0.0", default-features = false, features = [
     "rustls-tls",
 ] }
 url = "2.5.7"
+# Keep oo7 on the same async-std/async-io runtime feature as gpui_platform_linux:
+# enabling oo7's tokio feature alongside it enables both ashpd runtimes and fails to build.
 oo7 = { version = "0.7.3", default-features = false, features = [
-    "tokio",
+    "async-std",
     "native_crypto",
 ] }
 directories = "6.0.0"
@@ -76,8 +78,8 @@ self_update = { version = "1.4", default-features = false, features = [
 tempfile = "3.23.0"
 wiremock = "0.6.5"
 
-# UI: Longbridge GPUI Kit on the Wayland-only gpui-pre engine.
-gpui-kit = { version = "1.0.0", default-features = false, features = [
+# UI: Longbridge GPUI Kit on the Wayland-only official GPUI engine.
+gpui-kit = { version = "1.1.0", default-features = false, features = [
     "gpui-pre",
     "component",
     "assets",

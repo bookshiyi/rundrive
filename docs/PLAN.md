@@ -26,9 +26,9 @@ The app is for the user's own files. Do not position it as a backup/system-data 
 
 ## 2. UI stack
 
-- **Longbridge GPUI Kit** (`gpui-kit` 0.13.x), not iamnbutler's `gpuikit`.
-- GPUI Kit currently pins **`gpui-pre` 0.3.16**, a Zed GPUI snapshot published on crates.io.
-- Do **not** add the official `gpui` 0.3.0 crate separately. Mixing `gpui-pre` and `gpui` creates duplicate `App`/`Window` types.
+- **Longbridge GPUI Kit** (`gpui-kit` 1.1.x), not iamnbutler's `gpuikit`.
+- GPUI Kit 1.x pins the official **`gpui` 0.3.0**, which provides the Wayland-only platform crates (`gpui_platform_linux`).
+- Use GPUI types through `gpui_kit::*`; do not add a separate `gpui` dependency unless a direct API requires it.
 - Use `gpui_kit::*` for GPUI APIs and `gpui_kit::component::*` for styled components.
 - Use GPUI Kit's own default assets and components where possible.
 
@@ -36,7 +36,7 @@ The app is for the user's own files. Do not position it as a backup/system-data 
 
 ```toml
 [dependencies]
-gpui-kit = { version = "0.13.0", default-features = false, features = [
+gpui-kit = { version = "1.1.0", default-features = false, features = [
     "gpui-pre",
     "component",
     "assets",
@@ -46,20 +46,26 @@ gpui-kit = { version = "0.13.0", default-features = false, features = [
 Why:
 
 - default features include `x11`; `default-features = false` removes it;
-- `gpui-pre` explicitly enables the GPUI engine and its platform crates;
+- in 1.x the `gpui-pre` feature name is retained and enables the official GPUI engine and its platform crates;
 - `component` and `assets` provide the styled component library and icons.
 
 Verify with the same assertion CI runs:
 
 ```bash
-tree="$(cargo tree -e features -i gpui-pre-linux --locked)"
-grep -q 'gpui-pre-linux feature "wayland"' <<<"$tree"
-! grep -q 'gpui-pre-linux feature "x11"' <<<"$tree"
+tree="$(cargo tree -e features -i gpui_platform_linux --locked)"
+grep -q 'gpui_platform_linux feature "wayland"' <<<"$tree"
+! grep -q 'gpui_platform_linux feature "x11"' <<<"$tree"
 ```
 
-Expected: the Wayland backend feature is present and `gpui-pre-linux` has no
-`x11` feature. A placeholder `x11` config feature on `gpui-pre` itself is not a
-backend selection and is ignored by this check.
+Expected: the Wayland backend feature is present and `gpui_platform_linux` has no
+`x11` feature.
+
+### Keyring async runtime
+
+`gpui_platform_linux` pulls `oo7` with its `async-std` / `async-io` runtime.
+RunDrive's own `oo7` dependency must use the same `async-std` feature (not
+`tokio`), otherwise feature unification enables both `ashpd` runtimes and the
+build fails.
 
 ### Linux build dependencies (Arch / Ubuntu equivalent)
 
