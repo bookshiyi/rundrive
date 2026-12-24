@@ -2,11 +2,19 @@
 
 Status: MVP shipped; sync engine S0 implemented and tested; S0.5 UI trigger is next
 Owner: bookshiyi
-Last updated: 2026-12-23
+Last updated: 2026-12-25
+
+## Active engineering goal (2026-12-25, branch `cpui-migration`)
+
+Replace the GPUI Kit / GPUI UI stack with **CPUI 0.4.x** while keeping product
+scope, architecture boundaries, behavior, and test coverage. The authoritative
+long-running plan is [`docs/CPUI_MIGRATION_PLAN.md`](docs/CPUI_MIGRATION_PLAN.md);
+Wayland-only is relaxed on this branch to CPUI's supported Linux backends
+(Wayland and X11).
 
 ## One-line goal
 
-Ship a Wayland-only Linux desktop client for a **single personal Microsoft OneDrive
+Ship a Linux desktop client (CPUI; Wayland and X11 supported) for a **single personal Microsoft OneDrive
 account** that browses the remote drive, transfers files on demand, and keeps a
 local folder in sync through a **safe, independently developed Rust sync engine**.
 
@@ -24,7 +32,7 @@ The original MVP is complete and remains the product baseline:
   files, progress, cancel, retry, create folder.
 - Transfer queue: bounded concurrency, rate-limit pause, cancel/retry/clear.
 - Tray icon, settings, theme, in-app updates from the static release manifest.
-- Wayland only. No X11 fallback. No autostart.
+- Linux desktop via CPUI; on the `cpui-migration` branch both Wayland and X11 are allowed. No autostart.
 
 MVP definition of done is recorded in `docs/PROGRESS.md` and `docs/VERIFICATION.md`.
 
@@ -100,7 +108,7 @@ client and not a wrapper around `rclone` or `abraunegg/onedrive`.
 - Selective sync.
 - Sharing links, versions, recycle bin UI.
 - Autostart.
-- Windows / macOS / X11.
+- Windows / macOS (Linux Wayland and X11 are both supported by CPUI).
 - Beta Microsoft Graph APIs.
 
 ## Product/legal constraints

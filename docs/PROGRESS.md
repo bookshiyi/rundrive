@@ -4,11 +4,23 @@ Status: MVP shipped; sync engine S0 (read-only mirror) implemented and tested;
 Linux-only packaging, AUR pipeline, nightly builds, and update channels added
 2026-12-19; dependencies refreshed to GPUI Kit 1.1.0 / official GPUI 0.3.0,
 governance pass on 2026-12-23, review fixes on 2026-12-24, and Nightly AUR
-publishing on 2026-12-24. No tagged release has been published yet.
-Last updated: 2026-12-24
+publishing on 2026-12-24. **Active: CPUI migration on branch `cpui-migration`**
+(see `docs/CPUI_MIGRATION_PLAN.md`; Wayland-only relaxed to CPUI's Wayland+X11
+Linux support). No tagged release has been published yet.
+Last updated: 2026-12-25
 
 This is the current status. The phase-by-phase TDD/change log is archived in
 `docs/HISTORY.md`.
+
+## Active CPUI migration goal
+
+- [x] CPUI migration plan written: `docs/CPUI_MIGRATION_PLAN.md`; AGENTS.md and GOAL.md updated to the CPUI stack
+- [ ] Phase 0A: verified CPUI 0.4.3 integration notes (`docs/cpui-integration.md`) — subagent running
+- [ ] Phase 0B: UI behavior / 16-test parity checklist (`docs/CPUI_UI_PARITY_CHECKLIST.md`) — subagent running
+- [ ] Phase 1: dependencies + CPUI app shell + async bridge + tray + dialogs + theme
+- [ ] Phase 2: views and components rewritten for CPUI
+- [ ] Phase 3: CPUI tests, architecture/CI/packaging/docs
+- [ ] Phase 4: full verification and live GUI smoke check
 
 ## Checklist
 

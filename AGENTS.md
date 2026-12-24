@@ -2,7 +2,9 @@
 
 ## What this project is
 
-RunDrive is a Wayland-only Linux desktop client for a **single personal Microsoft OneDrive account**. Phase 1 (Plan C: remote browser + on-demand upload/download) is shipped. Phase 2 adds an **independent, safe OneDrive sync engine** in this workspace; S0 (read-only mirror) is implemented and tested; the next slice is a minimal UI/trigger (S0.5). The engine must not wrap `rclone` or `abraunegg/onedrive`.
+RunDrive is a Linux desktop client for a **single personal Microsoft OneDrive account**. Phase 1 (Plan C: remote browser + on-demand upload/download) is shipped. Phase 2 adds an **independent, safe OneDrive sync engine** in this workspace; S0 (read-only mirror) is implemented and tested; the next slice is a minimal UI/trigger (S0.5). The engine must not wrap `rclone` or `abraunegg/onedrive`.
+
+**Active migration (branch `cpui-migration`)**: the UI stack is being replaced from GPUI Kit/GPUI to **CPUI 0.4.x**. On this branch, `docs/CPUI_MIGRATION_PLAN.md` is the authoritative working goal and supersedes the old GPUI/Wayland-only stack notes below; CPUI's supported Linux targets (Wayland and X11) are allowed. See `docs/cpui-integration.md` once Phase 0 lands.
 
 Read these first:
 
@@ -10,19 +12,17 @@ Read these first:
 - `docs/PLAN.md` — architecture, stack, API details
 - `docs/SYNC_PLAN.md` — sync engine architecture, state schema, safety rules, S0–S3
 - `docs/SYNC_ENGINE_RESEARCH.md` — upstream projects, licenses, Graph delta/Socket.IO facts
-- `docs/gpui-kit-integration.md` — verified GPUI Kit 1.x bootstrap/components/tray notes
+- `docs/CPUI_MIGRATION_PLAN.md` — active CPUI migration goal, phases, and acceptance criteria
+- `docs/cpui-integration.md` — verified CPUI 0.4.x bootstrap/components/tray notes (created in Phase 0; replaces the old GPUI notes)
 - `docs/VERIFICATION.md` — manual Wayland/live-account verification checklist
 - `docs/PROGRESS.md` — current status and next step
 - `docs/HISTORY.md` — archived phase/TDD log (read only when you need history)
 
 ## Non-negotiable stack choices
 
-- UI: **Longbridge GPUI Kit**, crate `gpui-kit` 1.1.x.
-- GPUI engine: official `gpui` 0.3.0, pinned by `gpui-kit`.
-- Do **not** add iamnbutler's `gpuikit`.
-- Use GPUI types through `gpui_kit::*`; do not add a separate `gpui` dependency unless a direct API requires it.
-- Wayland only: disable default features on `gpui-kit` and enable only `gpui-pre`, `component`, `assets`. In 1.x the `gpui-pre` feature name is retained and selects the official GPUI backend.
-- No X11 feature, no autostart.
+- UI: **CPUI**, crate `cpui` 0.4.x, plus official optional crates where needed (`cpui-desktop` for tray/window integration, `cpui-test` for tests). GPUI/GPUI Kit is being removed on this branch; do not add or keep it.
+- Keep CPUI types inside `crates/ui`; `domain` and `application` stay UI-framework-free, and `infrastructure` never depends on the UI.
+- Linux desktop support follows CPUI's supported backends: both Wayland and X11 are allowed on this migration branch. No Windows/macOS target, no autostart.
 - In-app updates use `self_update` plus the static GitHub `latest.json` manifest
   (no GitHub API, no credentials); this is an accepted post-MVP feature.
 - Microsoft Graph **v1.0 only**. Never call beta endpoints.
@@ -32,16 +32,16 @@ Read these first:
 ## Workspace rules
 
 ```text
-crates/domain          pure models; no serde/reqwest/tokio/gpui/sql
+crates/domain          pure models; no serde/reqwest/tokio/cpui/sql
 crates/application     use cases and port traits; no infrastructure/ui imports
 crates/infrastructure  Graph, OAuth, HTTP, keyring, platform implementations
-crates/ui              GPUI Kit views and view models; no direct Graph/keyring
+crates/ui              CPUI views and view models; no direct Graph/keyring
 crates/app             composition root and main()
 ```
 
 - `app` is the only crate that wires concrete implementations.
 - Keep Graph JSON DTOs inside `infrastructure::graph`.
-- Keep GPUI/gpui-kit inside `ui`.
+- Keep CPUI inside `ui`.
 - The sync engine is a subsystem, not a new crate yet: pure models in
   `domain::sync`, ports/planner/engine in `application::sync`, SQLite/Graph
   adapters in `infrastructure::sync`, UI state in `ui`. Split it into a separate
@@ -49,12 +49,12 @@ crates/app             composition root and main()
 - Prefer official/mature crates over hand-rolled implementations:
   - `oauth2` for OAuth, `reqwest` for HTTP
   - `oo7` or `keyring` for Secret Service
-  - `ksni` for the tray
+  - `cpui-desktop` for the tray (the old `ksni` integration is removed by this migration)
   - `rusqlite` for the sync state database; `std::fs::FileTimes` for mtime;
     `blake3` for the local content identity; `cap-std` for contained local IO
   - `notify` for file watching in S3; `rust_socketio` for Graph Socket.IO in S3
-  - GPUI Kit components for UI
-  - GPUI's own file dialogs and notifications
+  - CPUI widgets and official optional CPUI crates for UI
+  - CPUI's own file dialogs and notifications/toasts
 - Do not add FUSE, selective sync, Files On-Demand, or multi-account support
   while the sync core is being built. Those are later product phases.
 - Do not copy GPL-3.0 code from upstream OneDrive clients into this MIT project.
@@ -72,17 +72,15 @@ python3 -m unittest discover -s .github/packaging/tests -v
 cargo run -p rundrive
 ```
 
-Wayland check (the same assertion CI runs):
+CPUI migration check (replaces the retired GPUI Wayland-only assertion):
 
 ```bash
-echo "$XDG_SESSION_TYPE"   # expected: wayland
-tree="$(cargo tree -e features -i gpui_platform_linux --locked)"
-grep -q 'gpui_platform_linux feature "wayland"' <<<"$tree"
-! grep -q 'gpui_platform_linux feature "x11"' <<<"$tree"
+cargo tree -i cpui --locked          # CPUI is in the dependency graph
+! cargo tree -i gpui --locked        # GPUI must be gone
 ```
 
-The app should build without `libxkbcommon-x11`; the backend decision lives on
-`gpui_platform_linux`.
+CPUI may use Wayland and X11 libraries on Linux; keep Linux packaging and CI
+in sync with `docs/cpui-integration.md` and the packaging tests.
 
 ## Sync engine rules
 
@@ -119,7 +117,7 @@ The app should build without `libxkbcommon-x11`; the backend decision lives on
 
 ## Code style
 
-- Rust 2024 edition; use the latest stable toolchain (gpui-kit 1.x requires Rust 1.100+).
+- Rust 2024 edition; use the latest stable toolchain (the project pins Rust 1.100+; CPUI 0.4.x requires 1.89+).
 - `thiserror` for typed errors; avoid `anyhow` in domain/application public APIs.
 - `tracing` for logs; never log tokens or authorization codes.
 - Keep modules small and named by responsibility.
@@ -136,7 +134,7 @@ For every non-trivial piece of logic, write a failing test first, then the small
 - Infrastructure: contract tests with `wiremock` (or `httpmock`) for Graph requests, pagination, 401→refresh, 429/`Retry-After`, upload session create/chunk/cancel, 404 session restart, and delta pages/nextLink/deltaLink/410.
 - Filesystem: `tempfile` tests for `.partial` writes, atomic rename, and sync downloads that preserve an existing local file.
 - SQLite: `tempfile` database tests for schema migration, upsert/tombstone, path derivation, pending queries, and conditional marks.
-- UI: test view-model/state reduction where possible; add a GPUI Kit smoke test for app startup. Do not try to pixel-test the UI.
+- UI: test view-model/state reduction where possible; add a CPUI headless smoke test for app startup. Do not try to pixel-test the UI.
 - Packaging/release scripts: test manifest generation/verification, PKGBUILD/update scripts, Nightly gate/markers, and package layouts with stubbed external tools in `.github/packaging/tests/test_packaging.py`.
 - Sync planner: table-driven cases for each local/cloud/synced state cell, enumeration tests for item relations, and seeded random convergence tests.
 - Async tests: use `#[tokio::test]`.
