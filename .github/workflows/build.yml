@@ -78,18 +78,18 @@ jobs:
       - name: Update apt lists
         run: sudo apt-get update
 
-      # Wayland-only：故意不装 libxkbcommon-x11-dev / libx11-dev。
-      # 如果这里开始需要 X11 头文件，说明 feature 配置退化了。
+      # CPUI 支持 Linux 的 Wayland 与 X11 后端；安装两者所需的开发库。
       - name: Install Linux dependencies
         uses: awalsh128/cache-apt-pkgs-action@v2
         with:
           packages: >-
             clang libclang-dev cmake pkg-config lld
-            libwayland-dev libxkbcommon-dev
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev
+            libx11-dev libx11-xcb-dev libxcb1-dev
             libfontconfig1-dev libfreetype-dev
-            libvulkan-dev squashfs-tools
+            squashfs-tools
           # 换了 Ubuntu 大版本或包列表就递增。
-          version: 2.1
+          version: 3.0
 
       # 普通 CI 用 debug（不带 --target，复用原生 target 缓存）；
       # 发布构建用 release + 显式 target。

@@ -1,8 +1,8 @@
-RunDrive — Linux (Wayland) install notes
-========================================
+RunDrive — Linux install notes
+==============================
 
-RunDrive is a Linux client that works with Microsoft OneDrive. It is a
-Wayland-only desktop app; X11 is not supported.
+RunDrive is a Linux client that works with Microsoft OneDrive. It supports
+Linux desktops running Wayland or X11 through CPUI.
 
 Recommended packages
 --------------------
@@ -13,7 +13,7 @@ Prefer your distribution package when one is provided:
     or install `rundrive-bin` from the AUR.
   * AppImage: `chmod +x rundrive-<version>-<arch>.AppImage` and run it
     (on systems without FUSE2 use `APPIMAGE_EXTRACT_AND_RUN=1 ./rundrive-*.AppImage`).
-    The AppImage relies on the host Wayland/Vulkan/fontconfig/portal stack.
+    The AppImage relies on the host Wayland/X11/fontconfig/portal stack.
 
 Portable tar.gz install
 -----------------------
@@ -29,9 +29,9 @@ Then launch "RunDrive" from your application launcher, or run:
 
 Requirements
 ------------
-  * A Wayland session (GNOME, KDE Plasma, Sway, ...)
-  * libxkbcommon, fontconfig and a working Vulkan or OpenGL driver
-  * xdg-desktop-portal plus a desktop portal backend (native file dialogs)
+  * A Linux desktop on Wayland or X11 (GNOME, KDE Plasma, Sway, X11 WM, ...)
+  * libxkbcommon, libxkbcommon-x11, X11/xcb libraries, Wayland libraries and fontconfig
+  * xdg-desktop-portal plus a desktop portal backend (native file dialogs; zenity or kdialog also work)
   * Secret Service (gnome-keyring, KWallet, or the desktop secret portal)
 
 Where files go
