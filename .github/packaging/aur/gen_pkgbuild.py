@@ -14,13 +14,30 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import metadata  # noqa: E402
 
-PKGNAME = metadata.AUR_PKGNAME
+STABLE_VERSION = re.compile(r"^[0-9A-Za-z._+]+$")
+NIGHTLY_VERSION = re.compile(
+    r"^(?P<base>[0-9]+\.[0-9]+\.[0-9]+)-nightly\.(?P<date>[0-9]{8})\.(?P<run>[0-9]+)$"
+)
 REPO = metadata.REPO
 TARGETS = {target["arch_arch"]: target["triple"] for target in metadata.TARGETS}
 DESCRIPTION = metadata.DESCRIPTION
 URL = metadata.HOMEPAGE
 DEPENDS = metadata.PACKAGE_DEPENDS["archlinux"]
 OPTDEPENDS = metadata.AUR_OPTDEPENDS
+
+
+def package_identity(version: str) -> tuple[str, str, str, bool]:
+    """Return (pkgname, arch_pkgver, release_tag, nightly)."""
+    nightly = NIGHTLY_VERSION.fullmatch(version)
+    if nightly:
+        pkgver = (
+            f"{nightly.group('base')}.nightly."
+            f"{nightly.group('date')}.{nightly.group('run')}"
+        )
+        return metadata.AUR_NIGHTLY_PKGNAME, pkgver, "nightly", True
+    if STABLE_VERSION.fullmatch(version):
+        return metadata.AUR_PKGNAME, version, f"v{version}", False
+    sys.exit(f"invalid package version: {version!r}")
 
 
 def sha256(path: Path) -> str:
@@ -31,19 +48,29 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def archive_info(dist: Path, version: str, repo: str) -> dict[str, tuple[str, str]]:
+def archive_name(version: str, target: str, nightly: bool) -> str:
+    if nightly:
+        return f"rundrive-{version}-{target}.tar.gz"
+    return f"rundrive-{target}.tar.gz"
+
+
+def archive_info(
+    dist: Path, version: str, repo: str, tag: str, nightly: bool
+) -> dict[str, tuple[str, str]]:
     info: dict[str, tuple[str, str]] = {}
     for arch, target in TARGETS.items():
-        name = f"rundrive-{target}.tar.gz"
+        name = archive_name(version, target, nightly)
         path = dist / name
         if not path.is_file():
             sys.exit(f"missing release archive: {path}")
-        url = f"https://github.com/{repo}/releases/download/v{version}/{name}"
+        url = f"https://github.com/{repo}/releases/download/{tag}/{name}"
         info[arch] = (f"{name}::{url}", sha256(path))
     return info
 
 
-def render_pkgbuild(version: str, info: dict[str, tuple[str, str]]) -> str:
+def render_pkgbuild(
+    pkgname: str, version: str, info: dict[str, tuple[str, str]]
+) -> str:
     sources = "\n".join(
         f"source_{arch}=('{info[arch][0]}')" for arch in TARGETS
     )
@@ -53,7 +80,7 @@ def render_pkgbuild(version: str, info: dict[str, tuple[str, str]]) -> str:
     depends = " ".join(f"'{dep}'" for dep in DEPENDS)
     optdepends = "\n         ".join(f"'{dep}'" for dep in OPTDEPENDS)
     return f"""# Maintainer: bookshiyi
-pkgname={PKGNAME}
+pkgname={pkgname}
 pkgver={version}
 pkgrel=1
 pkgdesc="{DESCRIPTION}"
@@ -79,9 +106,11 @@ package() {{
 """
 
 
-def render_srcinfo(version: str, info: dict[str, tuple[str, str]]) -> str:
+def render_srcinfo(
+    pkgname: str, version: str, info: dict[str, tuple[str, str]]
+) -> str:
     lines = [
-        f"pkgbase = {PKGNAME}",
+        f"pkgbase = {pkgname}",
         f"\tpkgdesc = {DESCRIPTION}",
         f"\tpkgver = {version}",
         "\tpkgrel = 1",
@@ -97,7 +126,7 @@ def render_srcinfo(version: str, info: dict[str, tuple[str, str]]) -> str:
     for arch, (source, digest) in info.items():
         lines.append(f"\tsource_{arch} = {source}")
         lines.append(f"\tsha256sums_{arch} = {digest}")
-    lines.extend(["", f"pkgname = {PKGNAME}", ""])
+    lines.extend(["", f"pkgname = {pkgname}", ""])
     return "\n".join(lines)
 
 
@@ -110,14 +139,12 @@ def main() -> None:
     out = Path(sys.argv[3])
     repo = sys.argv[4] if len(sys.argv) == 5 else REPO
 
-    if not re.fullmatch(r"[0-9A-Za-z._+]+", version):
-        sys.exit(f"invalid package version: {version!r}")
-
-    info = archive_info(dist, version, repo)
+    pkgname, pkgver, tag, nightly = package_identity(version)
+    info = archive_info(dist, version, repo, tag, nightly)
     out.mkdir(parents=True, exist_ok=True)
-    (out / "PKGBUILD").write_text(render_pkgbuild(version, info))
-    (out / ".SRCINFO").write_text(render_srcinfo(version, info))
-    print(f"wrote PKGBUILD and .SRCINFO for {PKGNAME} {version} in {out}")
+    (out / "PKGBUILD").write_text(render_pkgbuild(pkgname, pkgver, info))
+    (out / ".SRCINFO").write_text(render_srcinfo(pkgname, pkgver, info))
+    print(f"wrote PKGBUILD and .SRCINFO for {pkgname} {pkgver} in {out}")
 
 
 if __name__ == "__main__":

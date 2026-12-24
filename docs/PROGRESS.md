@@ -3,8 +3,8 @@
 Status: MVP shipped; sync engine S0 (read-only mirror) implemented and tested;
 Linux-only packaging, AUR pipeline, nightly builds, and update channels added
 2026-12-19; dependencies refreshed to GPUI Kit 1.1.0 / official GPUI 0.3.0,
-governance pass on 2026-12-23, and review fixes on 2026-12-24.
-No tagged release has been published yet.
+governance pass on 2026-12-23, review fixes on 2026-12-24, and Nightly AUR
+publishing on 2026-12-24. No tagged release has been published yet.
 Last updated: 2026-12-24
 
 This is the current status. The phase-by-phase TDD/change log is archived in
@@ -30,6 +30,7 @@ This is the current status. The phase-by-phase TDD/change log is archived in
 - [x] Dependencies 2026-12-23: updated `gpui-kit` to 1.1.0 (official `gpui` 0.3.0), `sha2` to 0.11, tracing/toml_edit/tar patches, and aligned `oo7` with the GPUI async-std runtime
 - [x] Governance 2026-12-23: sync baseline/resync/backup/cancel fixes, OAuth session epoch, queue-owned download reservations, UI rehydration, dead-code/schema cleanup, atomic writes, packaging/doc drift
 - [x] Review fixes 2026-12-24: network cancellation, UI session generation, LocalFiles spawn_blocking, memoized planner paths, AUR host-key fail-closed
+- [x] Release 2026-12-24: Nightly runs daily at UTC 00:00 and publishes `rundrive-nightly-bin` to AUR; stable `rundrive-bin` AUR publish remains tag-only (`v*`)
 - [x] Sync S0: pure models/planner, Graph delta, SQLite state, read-only local mirror, overwrite backups
 - [ ] Sync S0 real-account read-only rehearsal (requires explicit user approval; tests use fake Graph)
 - [ ] Sync S1: local scan + guarded uploads
@@ -59,13 +60,14 @@ This is the current status. The phase-by-phase TDD/change log is archived in
   SHA-256 verification, exact-version install, binary replacement, restart. No
   GitHub API, no credentials. Settings lets the user switch between Stable and
   Nightly; switching checks the target channel and can install a lower version.
-- Nightly builds: daily gate on new `main` commits, injected
-  `X.Y.Z-nightly.YYYYMMDD.RUN` version, rolling `nightly` pre-release with tar.gz
-  archives and `latest.json`.
+- Nightly builds: daily UTC 00:00 gate on new `main` commits (on the fixed
+  `nightly` rolling pre-release), injected `X.Y.Z-nightly.YYYYMMDD.RUN` version,
+  tar.gz archives, `latest.json`, and AUR `rundrive-nightly-bin` publishing
+  using the repository secrets `AUR_USERNAME`, `AUR_EMAIL`,
+  `AUR_SSH_PRIVATE_KEY`, and pinned host key `AUR_KNOWN_HOSTS`.
 - Linux-only release pipeline: x86_64 + aarch64 tar.gz, `.deb`, `.rpm`, Arch
-  `.pkg.tar.zst`, and AppImage; optional AUR `rundrive-bin` publish using the
-  repository secrets `AUR_USERNAME`, `AUR_EMAIL`, `AUR_SSH_PRIVATE_KEY`, and
-  pinned host key `AUR_KNOWN_HOSTS`.
+  `.pkg.tar.zst`, and AppImage; stable AUR `rundrive-bin` publishing runs only
+  for pushed `v*` tags.
 - Sync engine S0: Graph delta cursor + SQLite state, read-only remote→local
   mirror, parent-before-child directory creation, `.partial` downloads, local
   overwrite backups, remote deletion tombstones (no local delete), `410` rescan.
@@ -103,7 +105,7 @@ cargo check --workspace --all-targets --locked          # Finished
 cargo clippy --workspace --all-targets --locked -D warnings  # Finished
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked  # Finished
 cargo test --workspace --all-targets --locked           # 443 passed, 0 failed, 1 ignored
-python3 -m unittest discover -s .github/packaging/tests -v  # 26 passed
+python3 -m unittest discover -s .github/packaging/tests -v  # 30 passed
 cargo build -p rundrive --locked                        # Finished
 ldd target/debug/rundrive | grep -i x11                  # no output
 ```
@@ -111,7 +113,7 @@ ldd target/debug/rundrive | grep -i x11                  # no output
 Test breakdown: app 13 (4 unit + 9 architecture), application 114 (9 unit +
 48 sync + 21 queue + 36 use-case), domain 49 (35 unit + 14 integration),
 infrastructure 167 passed + 1 ignored, ui 100 (48 unit + 52 reducer); packaging
-scripts 26.
+scripts 30.
 
 Wayland:
 
@@ -158,7 +160,8 @@ keyring daemon via
   `AUR_SSH_PRIVATE_KEY`, and `AUR_KNOWN_HOSTS` repository secrets; it skips with
   a notice when the private key is empty. When a key is configured,
   `AUR_KNOWN_HOSTS` must pin the host key or the job fails closed; there is no
-  `ssh-keyscan` fallback.
+  `ssh-keyscan` fallback. Nightly publishes `rundrive-nightly-bin`; stable
+  `rundrive-bin` publishes only from pushed `v*` tags.
 - AppImage bundles the binary, desktop file, and icon, but relies on the host
   Wayland/Vulkan/fontconfig stack (the same runtime dependencies as the
   packages); no bundled libraries are added.
@@ -167,7 +170,8 @@ keyring daemon via
   archives-only packaging, manifest verification, state reducers) and local
   manifests, but no real `nightly` release or tagged stable release has been
   published yet. Nightly builds only provide tar.gz archives for the in-app
-  updater, not deb/rpm/Arch packages.
+  updater (plus the `rundrive-nightly-bin` AUR PKGBUILD pointing at them), not
+  deb/rpm/standalone Arch packages.
 - `cargo-deny` (advisories, licenses, duplicate versions) and `cargo-machete`
   (unused dependencies) are not wired into CI. Dependency hygiene is currently
   enforced by review plus the architecture test's explicit allowlists.
@@ -362,6 +366,26 @@ load-more retry, chunk retry, error surfaces, and stricter error classification.
   parsing/version tests,
   infrastructure channel/manifest/switch tests, TOML settings channel tests,
   and UI settings/update channel/generation reducer tests.
+
+## Nightly AUR (2026-12-24)
+
+- `nightly.yml` now runs at UTC 00:00 (`cron: "0 0 * * *"`), renames archives
+  through `nightly/version-archives.sh`, publishes the rolling `nightly`
+  pre-release, then publishes `rundrive-nightly-bin` to AUR from the same
+  versioned tar.gz assets. The build-commit marker is written by a separate
+  `mark` job only after both the GitHub Nightly Release and AUR succeed, so a
+  failed AUR push does not suppress the next day's retry.
+- `aur/gen_pkgbuild.py` derives package identity from the version: stable
+  `X.Y.Z` -> `rundrive-bin` with `vX.Y.Z` source URLs; nightly
+  `X.Y.Z-nightly.YYYYMMDD.RUN` -> `rundrive-nightly-bin` with Arch-valid
+  `pkgver=X.Y.Z.nightly.YYYYMMDD.RUN` and versioned `nightly` tag asset URLs.
+  `metadata.py` owns `AUR_NIGHTLY_PKGNAME`.
+- `release.yml` still runs only on `v*` tags; its stable `rundrive-bin` AUR job
+  publishes only when a `v*` tag is pushed.
+- Tests: `GenPkgbuildTests.test_generates_nightly_pkgbuild_for_rolling_release`,
+  `NightlyVersionArchivesTests.test_renames_unversioned_archives_once`,
+  `test_missing_archive_fails`, `test_invalid_nightly_version_fails`; packaging
+  suite 30 passed. No live AUR push was performed.
 
 ## Structural review fixes (2026-12-19)
 

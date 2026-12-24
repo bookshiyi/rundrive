@@ -139,8 +139,8 @@ alive, and clicking the `Quit` menu item exited the process cleanly.
       optionally `RUNDRIVE_UPDATE_MANIFEST=<url>`) to exercise checks locally.
 16. Multi-format packages and AUR (release artifacts):
     - install the `.deb` on Debian/Ubuntu, `.rpm` on Fedora/RHEL, Arch
-      `.pkg.tar.zst` or `rundrive-bin` from AUR, and run the AppImage with and
-      without `APPIMAGE_EXTRACT_AND_RUN=1`;
+      `.pkg.tar.zst` or `rundrive-nightly-bin` from AUR, and run the AppImage
+      with and without `APPIMAGE_EXTRACT_AND_RUN=1`;
     - verify the binary starts on Wayland, desktop entry/icon are installed, and
       `xdg-desktop-portal` plus a portal backend are present;
     - confirm `latest.json` lists the two tar.gz assets with matching SHA-256 and

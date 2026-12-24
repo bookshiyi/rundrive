@@ -11,6 +11,7 @@ REPO = "bookshiyi/rundrive"
 MAINTAINER = "bookshiyi"
 LICENSE_ID = "MIT"
 AUR_PKGNAME = "rundrive-bin"
+AUR_NIGHTLY_PKGNAME = "rundrive-nightly-bin"
 
 TARGETS = (
     {

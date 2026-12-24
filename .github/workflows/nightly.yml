@@ -7,8 +7,8 @@ name: Nightly
 
 on:
   schedule:
-    # UTC 02:43，避开整点高峰。
-    - cron: "43 2 * * *"
+    # 每天 UTC 00:00 自动构建。
+    - cron: "0 0 * * *"
   workflow_dispatch:
     inputs:
       force:
@@ -86,14 +86,7 @@ jobs:
         env:
           VERSION: ${{ needs.gate.outputs.version }}
         run: |
-          set -euo pipefail
-          shopt -s nullglob
-          for file in dist/rundrive-*-unknown-linux-gnu.tar.gz; do
-            name="$(basename "$file")"
-            target="${name#rundrive-}"
-            target="${target%.tar.gz}"
-            mv "$file" "dist/rundrive-${VERSION}-${target}.tar.gz"
-          done
+          bash .github/packaging/nightly/version-archives.sh dist "$VERSION"
           ls -l dist
 
       - name: Write checksums
@@ -136,6 +129,78 @@ jobs:
         run: |
           url="https://github.com/${REPO}/releases/download/nightly/latest.json"
           bash .github/packaging/release/verify-url.sh "$url" "$VERSION" nightly
+
+  # Nightly 发布到独立的 AUR 包 rundrive-nightly-bin；正式版由 v* tag 触发。
+  aur:
+    name: publish nightly AUR package
+    needs: [gate, build, publish]
+    if: ${{ needs.gate.outputs.build == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Version nightly archives
+        shell: bash
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: bash .github/packaging/nightly/version-archives.sh dist "$VERSION"
+
+      - name: Publish nightly to AUR
+        shell: bash
+        env:
+          AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+          AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_KNOWN_HOSTS: ${{ secrets.AUR_KNOWN_HOSTS }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "${AUR_SSH_PRIVATE_KEY:-}" ]; then
+            echo "::notice::AUR_SSH_PRIVATE_KEY is not configured; skipping AUR publish"
+            exit 0
+          fi
+          if [ -z "${AUR_KNOWN_HOSTS:-}" ]; then
+            echo "::error::AUR_SSH_PRIVATE_KEY is configured but AUR_KNOWN_HOSTS is missing; pin the AUR host key (ssh-keyscan aur.archlinux.org) in the AUR_KNOWN_HOSTS secret"
+            exit 1
+          fi
+          bash .github/packaging/aur/setup-ssh.sh
+
+          staging="$RUNNER_TEMP/aur-src"
+          rm -rf "$staging"
+          python3 .github/packaging/aur/gen_pkgbuild.py \
+            dist "$VERSION" "$staging" "bookshiyi/rundrive"
+          pkgname="$(sed -n 's/^pkgname=//p' "$staging/PKGBUILD")"
+          if [ -z "$pkgname" ]; then
+            echo "::error::cannot read pkgname from generated PKGBUILD"
+            exit 1
+          fi
+          export GIT_SSH_COMMAND="ssh -o StrictHostKeyChecking=yes"
+          bash .github/packaging/aur/publish.sh \
+            "$staging" "$pkgname" "$VERSION"
+
+  # 只有 GitHub Nightly Release 与 AUR 都成功后才写入提交标记；
+  # 任一步失败时下一次定时任务会重新构建并重试。
+  mark:
+    name: mark nightly commit
+    needs: [gate, build, publish, aur]
+    if: ${{ needs.gate.outputs.build == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
 
       - name: Mark nightly commit
         shell: bash

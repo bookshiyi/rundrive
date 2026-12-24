@@ -93,7 +93,8 @@ jobs:
 
             Verify downloads with `SHA256SUMS` or
             `gh attestation verify <file> --repo bookshiyi/rundrive`.
-            Arch Linux users can also install the `rundrive-bin` package from the AUR.
+            Arch Linux users can also test Nightly builds via the
+            `rundrive-nightly-bin` package from the AUR.
           files: dist/*
           generate_release_notes: true
           fail_on_unmatched_files: true
@@ -106,6 +107,7 @@ jobs:
         run: bash .github/packaging/release/verify-published.sh
 
   # 推送 AUR 前需要 GitHub Release 资产已经可下载（PKGBUILD 的 source URL）。
+  # 正式版只在推送 v* tag 时发布；不会从日常分支或 Nightly 触发。
   aur:
     name: publish AUR package
     needs: publish

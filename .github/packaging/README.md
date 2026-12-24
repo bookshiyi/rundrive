@@ -11,7 +11,7 @@ CI 和发布相关的脚本、静态资源。运行时业务代码不依赖这�
 | `linux/rundrive.desktop` | XDG 桌面入口（`Exec=rundrive`，`Icon=rundrive`） |
 | `linux/rundrive.png` / `.svg` | 256×256 PNG 打包图标与 SVG 源文件（打包脚本使用 PNG） |
 | `linux/INSTALL.txt` | 归档内的安装/配置/依赖说明 |
-| `aur/gen_pkgbuild.py` | 由两个 Linux tar.gz 生成 `rundrive-bin` 的 `PKGBUILD` 和 `.SRCINFO` |
+| `aur/gen_pkgbuild.py` | 由两个 Linux tar.gz 生成 `PKGBUILD` 和 `.SRCINFO`：稳定版为 `rundrive-bin`，Nightly 为 `rundrive-nightly-bin` |
 | `aur/publish.sh` | 提交并推送 `PKGBUILD`/`.SRCINFO` 到 AUR |
 | `aur/setup-ssh.sh` | 根据 `AUR_SSH_PRIVATE_KEY` 与 `AUR_KNOWN_HOSTS` 配置 AUR SSH key/known_hosts/config（缺少主机密钥时失败，不扫描） |
 | `release/check-version.sh` | 读取 workspace 版本；校验 tag 与该版本一致 |
@@ -22,6 +22,7 @@ CI 和发布相关的脚本、静态资源。运行时业务代码不依赖这�
 | `nightly/marker.sh` | Nightly Release body 里“已成功构建”标记的读写 |
 | `nightly/resolve-nightly.sh` | 判断 main 是否有新提交并计算 nightly 版本号 |
 | `nightly/publish-nightly.sh` | 创建/替换滚动 `nightly` 预发布 Release |
+| `nightly/version-archives.sh` | 把 Nightly 构建产出的未带版本 tar.gz 重命名为带完整版本号的文件名 |
 | `nightly/mark-nightly.sh` | 线上回验成功后写入构建提交标记 |
 | `tests/test_packaging.py` | 打包元数据/清单/PKGBUILD/Nightly/AUR/Tooling 脚本测试 |
 
@@ -55,9 +56,16 @@ CI 和发布相关的脚本、静态资源。运行时业务代码不依赖这�
 
 ## AUR 发布
 
-标签发布完成后，`release.yml` 的 `aur` job 会生成 `rundrive-bin` 的
-`PKGBUILD`/`.SRCINFO` 并推送到
-`ssh://aur@aur.archlinux.org/rundrive-bin.git`。
+Nightly 每天 UTC 00:00 自动构建后，`nightly.yml` 的 `aur` job 会生成
+`rundrive-nightly-bin` 的 `PKGBUILD`/`.SRCINFO` 并推送到
+`ssh://aur@aur.archlinux.org/rundrive-nightly-bin.git`。Nightly 的 Arch
+`pkgver` 会从 `X.Y.Z-nightly.YYYYMMDD.RUN` 规范化为
+`X.Y.Z.nightly.YYYYMMDD.RUN`，source 指向滚动 `nightly` Release 里带版本号
+的 tar.gz 资产。只有 Nightly Release 和 AUR 都成功后，`mark` job 才写入
+构建提交标记。
+
+正式版 `rundrive-bin` 由 `release.yml` 的 `aur` job 在推送 `v*` tag 时发布；
+不会从日常分支、PR 或 Nightly 触发。
 
 需要的仓库 Secret（Settings → Secrets and variables → Actions）：
 
@@ -80,5 +88,5 @@ Release。如果配置了 `AUR_SSH_PRIVATE_KEY` 但缺少 `AUR_KNOWN_HOSTS`，�
 - `.github/workflows/build.yml`：Linux x86_64/aarch64 构建；release 时打包
   所有 Linux 格式
 - `.github/workflows/ci.yml`：分支/PR 验证（integrity 与多架构 build 并行）
-- `.github/workflows/release.yml`：`v*` 标签发布、校验、AUR 推送
-- `.github/workflows/nightly.yml`：每日/手动 Nightly 构建与滚动发布
+- `.github/workflows/release.yml`：`v*` 标签发布、校验与稳定版 `rundrive-bin` AUR 推送
+- `.github/workflows/nightly.yml`：每天 UTC 00:00/手动 Nightly 构建、滚动发布与 `rundrive-nightly-bin` AUR 推送

@@ -96,8 +96,8 @@ aarch64):
 | `integrity.yml` | called by CI/release | packaging-script tests, `fmt --check`, Wayland-only feature check, `clippy -D warnings`, `doc` with denied warnings, `test --workspace --all-targets` |
 | `build.yml` | called by CI/release | Linux x86_64/aarch64 matrix; release builds package every format |
 | `ci.yml` | every branch/PR | integrity and debug builds run in parallel |
-| `release.yml` | `v*` tags | tag/version check + release builds/packaging + checksums + `latest.json` + GitHub Release + AUR publish |
-| `nightly.yml` | daily schedule / manual | rebuilds main when it has new commits, injects a nightly version, publishes rolling `nightly` Release + `latest.json` |
+| `release.yml` | `v*` tags | tag/version check + release builds/packaging + checksums + `latest.json` + GitHub Release + stable `rundrive-bin` AUR publish |
+| `nightly.yml` | daily UTC 00:00 schedule / manual | rebuilds main when it has new commits, injects a nightly version, publishes rolling `nightly` Release + `latest.json`, and publishes `rundrive-nightly-bin` to AUR |
 
 Release artifacts for both architectures:
 
@@ -108,13 +108,20 @@ Release artifacts for both architectures:
 - `rundrive-<version>-<arch>.AppImage` — AppImage;
 - `SHA256SUMS`, `latest.json`, and SLSA build provenance.
 
-Arch Linux users can also install the `rundrive-bin` package from the AUR. The
-release workflow publishes it automatically when the repository secrets
-`AUR_USERNAME`, `AUR_EMAIL`, `AUR_SSH_PRIVATE_KEY`, and `AUR_KNOWN_HOSTS` are
-configured; it skips with a notice when `AUR_SSH_PRIVATE_KEY` is empty. When a
-key is configured, `AUR_KNOWN_HOSTS` is required and must pin the AUR SSH host
-key (for example the output of `ssh-keyscan aur.archlinux.org`); publishing
-fails closed instead of scanning the host at publish time.
+Arch Linux users can install the Nightly package `rundrive-nightly-bin` from
+the AUR. Nightly builds are published there automatically every day at UTC
+00:00 after the rolling GitHub pre-release succeeds. Stable `rundrive-bin` AUR
+publishing runs only for pushed `v*` tags (the `release.yml` workflow), never
+from branch or Nightly builds.
+
+Both AUR jobs use the repository secrets `AUR_USERNAME`, `AUR_EMAIL`,
+`AUR_SSH_PRIVATE_KEY`, and `AUR_KNOWN_HOSTS`; they skip with a notice when
+`AUR_SSH_PRIVATE_KEY` is empty. When a key is configured, `AUR_KNOWN_HOSTS` is
+required and must pin the AUR SSH host key (for example the output of
+`ssh-keyscan aur.archlinux.org`); publishing fails closed instead of scanning
+the host at publish time. Nightly PKGBUILDs normalize the version for Arch
+(`0.1.0.nightly.YYYYMMDD.RUN`) and use the versioned nightly tar.gz archives as
+sources.
 
 Nightly builds are rolling pre-releases at the fixed `nightly` tag. They contain
 only the x86_64/aarch64 tar.gz archives used by the in-app updater, `SHA256SUMS`,

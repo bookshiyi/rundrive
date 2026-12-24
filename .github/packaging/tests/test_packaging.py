@@ -23,6 +23,7 @@ PACKAGE_SH = ROOT / ".github/packaging/linux/package.sh"
 RESOLVE_NIGHTLY = ROOT / ".github/packaging/nightly/resolve-nightly.sh"
 MARKER_SH = ROOT / ".github/packaging/nightly/marker.sh"
 PUBLISH_NIGHTLY = ROOT / ".github/packaging/nightly/publish-nightly.sh"
+VERSION_ARCHIVES = ROOT / ".github/packaging/nightly/version-archives.sh"
 AUR_PUBLISH = ROOT / ".github/packaging/aur/publish.sh"
 AUR_SETUP_SSH = ROOT / ".github/packaging/aur/setup-ssh.sh"
 INSTALL_TOOLS = ROOT / ".github/packaging/linux/install-tools.sh"
@@ -133,6 +134,55 @@ class GenPkgbuildTests(unittest.TestCase):
                 f"https://github.com/{metadata.REPO}/releases/download/v1.2.3/",
                 pkgbuild,
             )
+
+    def test_generates_nightly_pkgbuild_for_rolling_release(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dist = tmp_path / "dist"
+            out = tmp_path / "aur"
+            dist.mkdir()
+            version = "0.1.0-nightly.20261219.42"
+            x86_name = f"rundrive-{version}-x86_64-unknown-linux-gnu.tar.gz"
+            arm_name = f"rundrive-{version}-aarch64-unknown-linux-gnu.tar.gz"
+            x86_64_sha = write_archive(dist / x86_name, b"nightly x86_64")
+            aarch64_sha = write_archive(dist / arm_name, b"nightly aarch64")
+
+            result = run_script(
+                GEN_PKGBUILD,
+                str(dist),
+                version,
+                str(out),
+                "bookshiyi/rundrive",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            pkgbuild = (out / "PKGBUILD").read_text()
+            srcinfo = (out / ".SRCINFO").read_text()
+
+            self.assertIn(
+                f"pkgname={metadata.AUR_NIGHTLY_PKGNAME}", pkgbuild
+            )
+            self.assertIn("pkgver=0.1.0.nightly.20261219.42", pkgbuild)
+            self.assertIn(
+                f"source_x86_64=('{x86_name}::"
+                "https://github.com/bookshiyi/rundrive/releases/download/"
+                f"nightly/{x86_name}')",
+                pkgbuild,
+            )
+            self.assertIn(
+                f"source_aarch64=('{arm_name}::"
+                "https://github.com/bookshiyi/rundrive/releases/download/"
+                f"nightly/{arm_name}')",
+                pkgbuild,
+            )
+            self.assertIn(f"sha256sums_x86_64=('{x86_64_sha}')", pkgbuild)
+            self.assertIn(f"sha256sums_aarch64=('{aarch64_sha}')", pkgbuild)
+
+            self.assertIn(
+                f"pkgbase = {metadata.AUR_NIGHTLY_PKGNAME}", srcinfo
+            )
+            self.assertIn("\tpkgver = 0.1.0.nightly.20261219.42", srcinfo)
+            self.assertIn(f"\tsource_x86_64 = {x86_name}::", srcinfo)
 
     def test_missing_archive_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -576,6 +626,64 @@ class NightlyScriptTests(unittest.TestCase):
             result, out = resolve("true", "200", body)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("build=true", out)
+
+
+class NightlyVersionArchivesTests(unittest.TestCase):
+    def test_renames_unversioned_archives_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dist = tmp_path / "dist"
+            dist.mkdir()
+            version = "0.1.0-nightly.20261219.42"
+            targets = list(metadata.UPDATE_TARGETS)
+            for target in targets:
+                (dist / f"rundrive-{target}.tar.gz").write_bytes(
+                    target.encode()
+                )
+            for _ in range(2):
+                result = subprocess.run(
+                    ["bash", str(VERSION_ARCHIVES), str(dist), version],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                sorted(path.name for path in dist.iterdir()),
+                sorted(f"rundrive-{version}-{target}.tar.gz" for target in targets),
+            )
+
+    def test_missing_archive_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp) / "dist"
+            dist.mkdir()
+            (dist / "rundrive-x86_64-unknown-linux-gnu.tar.gz").write_bytes(b"x")
+            result = subprocess.run(
+                [
+                    "bash",
+                    str(VERSION_ARCHIVES),
+                    str(dist),
+                    "0.1.0-nightly.20261219.42",
+                ],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("missing nightly archive", result.stderr)
+
+    def test_invalid_nightly_version_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp) / "dist"
+            dist.mkdir()
+            result = subprocess.run(
+                ["bash", str(VERSION_ARCHIVES), str(dist), "1.2.3"],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("invalid nightly version", result.stderr)
 
 
 class AurScriptTests(unittest.TestCase):
