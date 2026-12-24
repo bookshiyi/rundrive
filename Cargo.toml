@@ -77,6 +77,9 @@ self_update = { version = "1.4", default-features = false, features = [
 ] }
 tempfile = "3.23.0"
 wiremock = "0.6.5"
+flate2 = "1"
+sha2 = "0.11"
+tar = "0.4"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 libc = "0.2"
 blake3 = "1.8"

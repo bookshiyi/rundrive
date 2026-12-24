@@ -8,6 +8,8 @@ use tokio::io::{AsyncWriteExt, BufWriter};
 
 enum SinkState {
     Open(BufWriter<File>),
+    /// `finish` is awaiting flush/fsync/rename; Drop must still clean the partial.
+    Closing,
     Committed,
     Aborted,
 }
@@ -62,7 +64,7 @@ impl DownloadSink for PartialFile {
     }
 
     async fn finish(&mut self) -> AppResult<()> {
-        let mut writer = match std::mem::replace(&mut self.state, SinkState::Aborted) {
+        let mut writer = match std::mem::replace(&mut self.state, SinkState::Closing) {
             SinkState::Open(writer) => writer,
             other => {
                 // Preserve Committed/Aborted; a rejected second finish must not
@@ -93,13 +95,14 @@ impl DownloadSink for PartialFile {
             self.state = SinkState::Committed;
             sync_parent(&self.destination).await;
         } else {
+            self.state = SinkState::Aborted;
             let _ = tokio::fs::remove_file(&self.partial).await;
         }
         result
     }
 
     async fn abort(&mut self) {
-        if !matches!(self.state, SinkState::Open(_)) {
+        if !matches!(self.state, SinkState::Open(_) | SinkState::Closing) {
             return;
         }
         // Dropping the writer closes the handle before the unlink on Linux.
@@ -118,7 +121,7 @@ impl DownloadSink for PartialFile {
 
 impl Drop for PartialFile {
     fn drop(&mut self) {
-        if matches!(self.state, SinkState::Open(_)) {
+        if matches!(self.state, SinkState::Open(_) | SinkState::Closing) {
             // `Drop` cannot await. Prefer the runtime so a dropped sink does not
             // block a worker; fall back to a synchronous unlink off-runtime.
             self.state = SinkState::Aborted;

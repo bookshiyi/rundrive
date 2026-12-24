@@ -13,30 +13,32 @@ impl RunDriveApp {
         else {
             return;
         };
-        let services = self.services();
         let Some(handle) = self.window_handle else {
             return;
         };
         cx.spawn(async move |this, cx| {
-            loop {
-                let event = match events.recv().await {
-                    Ok(event) => event,
+            'events: loop {
+                let actions: Vec<UiAction> = match events.recv().await {
+                    Ok(event) => crate::state::action_for_event(&event).into_iter().collect(),
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::warn!(skipped, "UI event stream lagged");
-                        continue;
+                        tracing::warn!(skipped, "UI event stream lagged; resyncing the queue");
+                        // Discard buffered older events before taking the
+                        // authoritative snapshot, otherwise retained progress
+                        // updates could be applied after (and rewind) it.
+                        loop {
+                            match events.try_recv() {
+                                Ok(_)
+                                | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                                Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                                    break 'events;
+                                }
+                            }
+                        }
+                        vec![UiAction::QueueRefreshRequested]
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 };
-                let mut actions: Vec<UiAction> =
-                    crate::state::action_for_event(&event).into_iter().collect();
-                if let Some(services) = services.as_ref()
-                    && matches!(event, AppEvent::TransferQueueChanged)
-                {
-                    actions.push(UiAction::Queue(QueueAction::Refreshed {
-                        transfers: services.transfers(),
-                        status: services.queue_status(),
-                    }));
-                }
                 let updated = cx.update_window(handle, |_, _window, cx| {
                     this.update(cx, |this, cx| {
                         for action in actions {
@@ -58,14 +60,24 @@ impl RunDriveApp {
             return;
         };
         self.state.apply(UiAction::RestoreStarted);
+        let session_id = self.state.session_id();
         cx.notify();
         self.spawn_actions(cx, async move {
             match services.restore_session().await {
                 Ok(Some(account)) => {
+                    let account_id = account.id().clone();
                     let mut actions = vec![UiAction::RestoreFinished(Some(account))];
                     match services.load_drive().await {
-                        Ok(drive) => actions.push(UiAction::DriveLoaded(drive)),
-                        Err(error) => actions.push(UiAction::Failed(error.to_string())),
+                        Ok(drive) => actions.push(UiAction::DriveLoaded {
+                            session_id,
+                            account_id,
+                            drive,
+                        }),
+                        Err(error) => actions.push(UiAction::DriveLoadFailed {
+                            session_id,
+                            account_id,
+                            message: error.to_string(),
+                        }),
                     }
                     actions
                 }
@@ -80,14 +92,24 @@ impl RunDriveApp {
             return;
         };
         self.state.apply(UiAction::SignInStarted);
+        let session_id = self.state.session_id();
         cx.notify();
         self.spawn_actions(cx, async move {
             match services.sign_in().await {
                 Ok(account) => {
+                    let account_id = account.id().clone();
                     let mut actions = vec![UiAction::SignInFinished(account)];
                     match services.load_drive().await {
-                        Ok(drive) => actions.push(UiAction::DriveLoaded(drive)),
-                        Err(error) => actions.push(UiAction::Failed(error.to_string())),
+                        Ok(drive) => actions.push(UiAction::DriveLoaded {
+                            session_id,
+                            account_id,
+                            drive,
+                        }),
+                        Err(error) => actions.push(UiAction::DriveLoadFailed {
+                            session_id,
+                            account_id,
+                            message: error.to_string(),
+                        }),
                     }
                     actions
                 }
@@ -103,13 +125,18 @@ impl RunDriveApp {
         self.state.apply(UiAction::SignOutStarted);
         cx.notify();
         self.spawn_actions(cx, async move {
-            if let Err(error) = services.sign_out().await {
-                // Local credentials are cleared even when a remote/secret step
-                // fails. Treating that as a failed sign-out would strand the UI
-                // half-signed-in, so log the best-effort failure and continue.
-                tracing::warn!(error = %error, "sign-out reported an error");
+            match services.sign_out().await {
+                Ok(()) => vec![UiAction::SignedOut],
+                Err(error) => {
+                    // Local in-memory state is already cleared. Surface the
+                    // cleanup failure so the user knows saved credentials may
+                    // still exist instead of claiming a clean sign-out.
+                    tracing::warn!(error = %error, "sign-out reported an error");
+                    vec![UiAction::SignedOutWithError(format!(
+                        "Signed out locally, but saved credentials could not be fully removed: {error}"
+                    ))]
+                }
             }
-            vec![UiAction::SignedOut]
         });
     }
 }

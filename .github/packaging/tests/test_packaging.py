@@ -26,6 +26,7 @@ PUBLISH_NIGHTLY = ROOT / ".github/packaging/nightly/publish-nightly.sh"
 AUR_PUBLISH = ROOT / ".github/packaging/aur/publish.sh"
 AUR_SETUP_SSH = ROOT / ".github/packaging/aur/setup-ssh.sh"
 INSTALL_TOOLS = ROOT / ".github/packaging/linux/install-tools.sh"
+METADATA_PY = ROOT / ".github/packaging/metadata.py"
 
 sys.path.insert(0, str(ROOT / ".github/packaging"))
 import metadata  # noqa: E402
@@ -44,6 +45,20 @@ def run_script(script: Path, *args: str) -> subprocess.CompletedProcess[str]:
 def write_archive(path: Path, content: bytes) -> str:
     path.write_bytes(content)
     return hashlib.sha256(content).hexdigest()
+
+
+class MetadataCliTests(unittest.TestCase):
+    def test_tarball_files_accepts_zero_or_one_extra_arg(self) -> None:
+        expected = list(metadata.TARBALL_FILES)
+        for extra in ((), ("x86_64-unknown-linux-gnu",)):
+            result = run_script(METADATA_PY, "tarball-files", *extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), expected)
+
+    def test_tarball_files_rejects_too_many_args(self) -> None:
+        result = run_script(METADATA_PY, "tarball-files", "x86_64", "extra")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("usage:", result.stderr)
 
 
 class GenPkgbuildTests(unittest.TestCase):
@@ -96,6 +111,28 @@ class GenPkgbuildTests(unittest.TestCase):
             self.assertIn("\tarch = aarch64", srcinfo)
             self.assertIn(f"\tsha256sums_x86_64 = {x86_64_sha}", srcinfo)
             self.assertIn(f"\tsha256sums_aarch64 = {aarch64_sha}", srcinfo)
+
+    def test_default_repo_comes_from_shared_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dist = tmp_path / "dist"
+            out = tmp_path / "aur"
+            dist.mkdir()
+            write_archive(
+                dist / "rundrive-x86_64-unknown-linux-gnu.tar.gz", b"x86_64"
+            )
+            write_archive(
+                dist / "rundrive-aarch64-unknown-linux-gnu.tar.gz", b"aarch64"
+            )
+
+            result = run_script(GEN_PKGBUILD, str(dist), "1.2.3", str(out))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            pkgbuild = (out / "PKGBUILD").read_text()
+            self.assertIn("pkgname=" + metadata.AUR_PKGNAME, pkgbuild)
+            self.assertIn(
+                f"https://github.com/{metadata.REPO}/releases/download/v1.2.3/",
+                pkgbuild,
+            )
 
     def test_missing_archive_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -625,16 +662,67 @@ class AurScriptTests(unittest.TestCase):
             self.assertIn("already up to date", result.stdout)
             self.assertNotIn("push", log)
 
-    def test_setup_ssh_writes_key_and_config(self) -> None:
+    def test_setup_ssh_writes_key_config_and_pinned_known_hosts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp) / "home"
+            tmp_path = Path(tmp)
+            home = tmp_path / "home"
             home.mkdir()
-            bin_dir = Path(tmp) / "bin"
+            bin_dir = tmp_path / "bin"
             bin_dir.mkdir()
+            keyscan_marker = tmp_path / "keyscan-called"
             keyscan = bin_dir / "ssh-keyscan"
-            keyscan.write_text("#!/usr/bin/env bash\necho 'aur.example ssh-ed25519 AAAA'\n")
+            keyscan.write_text(
+                "#!/usr/bin/env bash\n"
+                f"touch '{keyscan_marker}'\n"
+                "echo 'aur.example ssh-ed25519 AAAA'\n"
+            )
             keyscan.chmod(0o755)
             env = os.environ.copy()
+            env.update(
+                {
+                    "HOME": str(home),
+                    "PATH": f"{bin_dir}:{env['PATH']}",
+                    "AUR_SSH_PRIVATE_KEY": "-----BEGIN KEY-----\nabc\n-----END KEY-----",
+                    "AUR_KNOWN_HOSTS": "aur.pinned ssh-ed25519 BBBB\n",
+                }
+            )
+            result = subprocess.run(
+                ["bash", str(AUR_SETUP_SSH)],
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(keyscan_marker.exists())
+            ssh_dir = home / ".ssh"
+            key = ssh_dir / "aur_key"
+            self.assertIn("BEGIN KEY", key.read_text())
+            self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+            config = (ssh_dir / "config").read_text()
+            self.assertIn("Host aur.archlinux.org", config)
+            self.assertIn("StrictHostKeyChecking yes", config)
+            known_hosts = (ssh_dir / "known_hosts").read_text()
+            self.assertIn("aur.pinned", known_hosts)
+            self.assertNotIn("aur.example", known_hosts)
+
+    def test_setup_ssh_requires_known_hosts_without_keyscan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            home = tmp_path / "home"
+            home.mkdir()
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+            keyscan_marker = tmp_path / "keyscan-called"
+            keyscan = bin_dir / "ssh-keyscan"
+            keyscan.write_text(
+                "#!/usr/bin/env bash\n"
+                f"touch '{keyscan_marker}'\n"
+                "echo 'aur.example ssh-ed25519 AAAA'\n"
+            )
+            keyscan.chmod(0o755)
+            env = os.environ.copy()
+            env.pop("AUR_KNOWN_HOSTS", None)
             env.update(
                 {
                     "HOME": str(home),
@@ -649,13 +737,33 @@ class AurScriptTests(unittest.TestCase):
                 capture_output=True,
                 check=False,
             )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            ssh_dir = home / ".ssh"
-            key = ssh_dir / "aur_key"
-            self.assertIn("BEGIN KEY", key.read_text())
-            self.assertEqual(key.stat().st_mode & 0o777, 0o600)
-            self.assertIn("Host aur.archlinux.org", (ssh_dir / "config").read_text())
-            self.assertIn("aur.example", (ssh_dir / "known_hosts").read_text())
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("AUR_KNOWN_HOSTS", result.stderr)
+            self.assertFalse(keyscan_marker.exists())
+            self.assertFalse((home / ".ssh" / "known_hosts").exists())
+
+    def test_setup_ssh_requires_private_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            env = os.environ.copy()
+            env.update(
+                {
+                    "HOME": str(home),
+                    "AUR_SSH_PRIVATE_KEY": "",
+                    "AUR_KNOWN_HOSTS": "aur.pinned ssh-ed25519 BBBB",
+                    "PATH": "/usr/bin:/bin",
+                }
+            )
+            result = subprocess.run(
+                ["bash", str(AUR_SETUP_SSH)],
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("AUR_SSH_PRIVATE_KEY", result.stderr)
 
 
 class ToolingTests(unittest.TestCase):
@@ -688,7 +796,7 @@ class ToolingTests(unittest.TestCase):
 
 
 class PublishNightlyTests(unittest.TestCase):
-    def _fake_bin(self, tmp: Path, mode: str) -> Path:
+    def _fake_bin(self, tmp: Path) -> Path:
         bin_dir = tmp / "bin"
         bin_dir.mkdir()
         curl = bin_dir / "curl"
@@ -698,33 +806,6 @@ class PublishNightlyTests(unittest.TestCase):
         )
         curl.chmod(0o755)
         gh = bin_dir / "gh"
-        gh.write_text(
-            "#!/usr/bin/env bash\n"
-            "set -euo pipefail\n"
-            "echo \"$*\" >> \"$FAKE_GH_LOG\"\n"
-            "if [ \"$1\" = \"release\" ] && [ \"$2\" = \"view\" ]; then\n"
-            "  if [[ \"$*\" == *\"--json body,assets\"* ]]; then\n"
-            "    printf '%s' '{\"body\":\"\",\"assets\":[{\"name\":\"latest.json\"}]}'\n"
-            "  elif [[ \"$*\" == *\"--json url\"* ]]; then\n"
-            "    echo https://example.test/release\n"
-            "  fi\n"
-            "  exit 0\n"
-            "fi\n"
-            "if [ \"$1\" = \"release\" ] && [ \"$2\" = \"download\" ]; then\n"
-            "  dir=\"\"\n"
-            "  while [ $# -gt 0 ]; do if [ \"$1\" = \"-D\" ]; then dir=\"$2\"; shift 2; else shift; fi; done\n"
-            "  mkdir -p \"$dir\"\n"
-            "  printf '{\"releases\":[{\"version\":\"0.1.0-nightly.20261218.1\"}]}' > \"$dir/latest.json\"\n"
-            "  exit 0\n"
-            "fi\n"
-            "if [ \"$1\" = \"release\" ] && [ \"$2\" = \"view\" ] && [[ \"$*\" == *\"--json assets\"* ]]; then\n"
-            "  printf 'rundrive-0.1.0-nightly.20261217.9-x86_64-unknown-linux-gnu.tar.gz\\n'\n"
-            "  printf 'rundrive-0.1.0-nightly.20261218.1-x86_64-unknown-linux-gnu.tar.gz\\n'\n"
-            "  exit 0\n"
-            "fi\n"
-            "exit 0\n"
-        )
-        # Rewrite for clarity: the generic view handler above must not swallow --json assets.
         gh.write_text(
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
@@ -766,7 +847,7 @@ class PublishNightlyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             dist, version = self._dist(tmp_path)
-            bin_dir = self._fake_bin(tmp_path, "new")
+            bin_dir = self._fake_bin(tmp_path)
             log = tmp_path / "gh.log"
             env = os.environ.copy()
             env.update(
@@ -803,7 +884,7 @@ class PublishNightlyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             dist, version = self._dist(tmp_path)
-            bin_dir = self._fake_bin(tmp_path, "existing")
+            bin_dir = self._fake_bin(tmp_path)
             log = tmp_path / "gh.log"
             env = os.environ.copy()
             env.update(

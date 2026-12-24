@@ -70,7 +70,7 @@ else
 fi
 
 mkdir -p "$out"
-mapfile -t tar_files < <(python3 .github/packaging/metadata.py tarball-files "$target")
+mapfile -t tar_files < <(python3 .github/packaging/metadata.py tarball-files)
 epoch="${SOURCE_DATE_EPOCH:-0}"
 find "$stage" -maxdepth 1 -type f -exec touch -h -d "@${epoch}" {} +
 tar -C "$stage" \

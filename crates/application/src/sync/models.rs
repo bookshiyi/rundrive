@@ -21,7 +21,8 @@ pub struct SyncReport {
     pub faults: usize,
     /// Files that were planned but failed during download.
     pub failed: usize,
-    /// Items tombstoned after repeated 404s (local files are kept).
+    /// Items tombstoned after repeated 404s or missing from a resync (local
+    /// files are kept).
     pub tombstoned: usize,
     /// True when a `410 Gone` forced a full delta rescan.
     pub resynced: bool,
@@ -29,12 +30,6 @@ pub struct SyncReport {
     pub state_reset: bool,
     /// Steps left for the next run because of the per-run limit.
     pub deferred: usize,
-}
-
-impl SyncReport {
-    pub fn is_clean(&self) -> bool {
-        self.faults == 0 && self.failed == 0
-    }
 }
 
 /// Bounds for one sync run.

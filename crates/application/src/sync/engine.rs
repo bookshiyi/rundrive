@@ -67,14 +67,17 @@ impl SyncEngine {
 
     /// Requests cancellation of the current run. A new run starts uncancelled.
     pub fn cancel(&self) {
+        // Hold the token lock while advancing generation and cancelling the
+        // token: a concurrently starting run cannot load the new generation and
+        // install a fresh token before the old token is cancelled.
         if let Ok(token) = self.cancel.lock() {
+            self.generation.fetch_add(1, Ordering::AcqRel);
             token.cancel();
         }
     }
 
     /// Cancels and waits for the current run to leave the gate.
     pub async fn cancel_and_wait(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
         self.cancel();
         self.gate.wait_idle().await;
     }
@@ -84,7 +87,6 @@ impl SyncEngine {
     /// been cleared. Dropping the guard re-opens the engine.
     pub async fn begin_sign_out(&self) -> SyncSignOutGuard<'_> {
         self.signing_out.store(true, Ordering::Release);
-        self.generation.fetch_add(1, Ordering::AcqRel);
         self.cancel();
         let guard = self.gate.acquire().await;
         SyncSignOutGuard {
@@ -144,12 +146,7 @@ impl SyncEngine {
             *current = token.clone();
         }
 
-        std::fs::create_dir_all(local_root).map_err(|error| {
-            AppError::Io(format!(
-                "could not create the sync root {}: {error}",
-                local_root.display()
-            ))
-        })?;
+        self.local.create_root_dir(local_root).await?;
         let canonical_root = self.local.canonicalize(local_root).await?;
         if canonical_root.parent().is_none() {
             return Err(AppError::Configuration(
@@ -243,33 +240,38 @@ impl SyncEngine {
                 return Err(AppError::Cancelled);
             }
             let destination = join_path(local_root, &item.path);
-            match item.kind {
-                SyncItemKind::Folder => {
-                    match self.local.metadata(local_root, &destination).await? {
-                        Some(info) if info.is_dir => {}
-                        Some(_) => {
-                            self.store
-                                .mark_failed(&item.id, "a file is in the way of a synced folder")
-                                .await?;
-                            report.failed += 1;
-                        }
-                        None => {
-                            if repair_budget == 0 {
-                                report.deferred += 1;
-                                continue;
-                            }
-                            repair_budget -= 1;
-                            let dir = PendingDir {
-                                id: item.id,
-                                path: item.path,
-                                revision: item.revision,
-                            };
-                            self.ensure_dir(&dir, local_root, &mut report).await?;
-                        }
-                    }
+            let info = match self.local.metadata(local_root, &destination).await {
+                Ok(info) => info,
+                Err(error) => {
+                    self.store.mark_failed(&item.id, &error.to_string()).await?;
+                    report.failed += 1;
+                    continue;
                 }
+            };
+            match item.kind {
+                SyncItemKind::Folder => match info {
+                    Some(info) if info.is_dir => {}
+                    Some(_) => {
+                        self.store
+                            .mark_failed(&item.id, "a file is in the way of a synced folder")
+                            .await?;
+                        report.failed += 1;
+                    }
+                    None => {
+                        if repair_budget == 0 {
+                            report.deferred += 1;
+                            continue;
+                        }
+                        repair_budget -= 1;
+                        let dir = PendingDir {
+                            id: item.id,
+                            path: item.path,
+                            revision: item.revision,
+                        };
+                        self.ensure_dir(&dir, local_root, &mut report).await?;
+                    }
+                },
                 SyncItemKind::File => {
-                    let info = self.local.metadata(local_root, &destination).await?;
                     if info.is_none() {
                         if repair_budget == 0 {
                             report.deferred += 1;
@@ -312,8 +314,16 @@ impl SyncEngine {
         report: &mut SyncReport,
     ) -> AppResult<()> {
         let mut resynced = false;
+        let mut resync_seen: Option<HashSet<ItemId>> = if self.store.resync_pending().await? {
+            // A previous rescan was interrupted. Restart it from scratch so the
+            // seen set covers the complete drive before reconciling.
+            self.store.clear_cursor().await?;
+            Some(HashSet::new())
+        } else {
+            None
+        };
         let mut pages = 0usize;
-        let mut seen = HashSet::new();
+        let mut seen_cursors = HashSet::new();
 
         loop {
             if self.is_stale(token, generation) {
@@ -328,25 +338,45 @@ impl SyncEngine {
 
             let cursor = self.store.load_cursor().await?;
             if let Some(cursor) = &cursor
-                && !seen.insert(cursor.as_str().to_string())
+                && !seen_cursors.insert(cursor.as_str().to_string())
             {
                 return Err(AppError::Protocol(
                     "the delta cursor repeated without advancing".to_string(),
                 ));
             }
-            match self.gateway.delta(cursor.as_ref()).await {
+            match self.gateway.delta(cursor.as_ref(), token).await {
                 Ok(page) => {
                     if self.is_stale(token, generation) {
                         return Err(AppError::Cancelled);
                     }
                     self.store.apply_page(&page, root_id).await?;
+                    if let Some(seen) = resync_seen.as_mut() {
+                        for change in page.changes() {
+                            match change {
+                                rundrive_domain::RemoteChange::Upsert(item) => {
+                                    seen.insert(item.id().clone());
+                                }
+                                rundrive_domain::RemoteChange::Delete { id } => {
+                                    seen.insert(id.clone());
+                                }
+                            }
+                        }
+                    }
                     match (page.next_link(), page.delta_link()) {
                         (Some(next), _) => {
                             let cursor = DeltaToken::new(next.as_str())?;
                             self.store.save_cursor(&cursor).await?;
                         }
                         (None, Some(delta)) => {
-                            self.store.save_cursor(delta).await?;
+                            if let Some(mut seen) = resync_seen.take() {
+                                seen.insert(root_id.clone());
+                                let seen: Vec<ItemId> = seen.into_iter().collect();
+                                report.tombstoned +=
+                                    self.store.tombstone_unseen(&seen).await? as usize;
+                                self.store.finish_resync(delta).await?;
+                            } else {
+                                self.store.save_cursor(delta).await?;
+                            }
                             return Ok(());
                         }
                         (None, None) => {
@@ -362,8 +392,9 @@ impl SyncEngine {
                     }
                     resynced = true;
                     report.resynced = true;
-                    seen.clear();
-                    self.store.clear_cursor().await?;
+                    seen_cursors.clear();
+                    resync_seen = Some(HashSet::new());
+                    self.store.begin_resync().await?;
                 }
                 Err(error) => return Err(error),
             }
@@ -414,16 +445,13 @@ impl SyncEngine {
         // destination missing and the user's file under `.pre-sync-*`. Restore
         // it before retrying so a failed network transfer still leaves the
         // original file at its path.
-        if self
-            .local
-            .metadata(local_root, &destination)
-            .await?
-            .is_none()
-            && let Some(backup) = self
-                .find_latest_backup(local_root, &file.path, &destination)
-                .await?
+        if let Err(error) = self
+            .restore_crash_backup(file, local_root, &destination)
+            .await
         {
-            self.local.rename(local_root, &backup, &destination).await?;
+            self.store.mark_failed(&file.id, &error.to_string()).await?;
+            report.failed += 1;
+            return Ok(());
         }
 
         let transfer_id = sync_transfer_id()?;
@@ -523,30 +551,28 @@ impl SyncEngine {
 
         if let Err(error) = sink.finish().await {
             sink.abort().await;
-            if let Some(backup) = &backup
-                && let Err(restore) = self.local.rename(local_root, backup, &destination).await
-            {
-                tracing::warn!(
-                    backup = %backup.display(),
-                    destination = %destination.display(),
-                    error = %restore,
-                    "could not restore the local file after a failed commit"
-                );
-            }
+            self.restore_local_backup(local_root, &destination, backup.as_ref())
+                .await;
             self.store.mark_failed(&file.id, &error.to_string()).await?;
             report.failed += 1;
             return Ok(());
         }
-        if backup.is_some() {
-            report.backed_up += 1;
-        }
 
-        let committed = match self.local.metadata(local_root, &destination).await? {
-            Some(info) => info,
-            None => {
+        let committed = match self.local.metadata(local_root, &destination).await {
+            Ok(Some(info)) => info,
+            Ok(None) => {
+                self.rollback_destination(local_root, &destination, backup.as_ref(), "missing")
+                    .await;
                 self.store
                     .mark_failed(&file.id, "the downloaded file is missing")
                     .await?;
+                report.failed += 1;
+                return Ok(());
+            }
+            Err(error) => {
+                self.rollback_destination(local_root, &destination, backup.as_ref(), "stat")
+                    .await;
+                self.store.mark_failed(&file.id, &error.to_string()).await?;
                 report.failed += 1;
                 return Ok(());
             }
@@ -554,18 +580,8 @@ impl SyncEngine {
         // Do not trust the gateway's own byte count alone: a misbehaving
         // transport could report the expected length after a short write.
         if committed.size != file.size {
-            if let Some(backup) = &backup {
-                if let Err(error) = self.local.rename(local_root, backup, &destination).await {
-                    tracing::warn!(
-                        backup = %backup.display(),
-                        destination = %destination.display(),
-                        error = %error,
-                        "could not restore the local file after a size mismatch"
-                    );
-                }
-            } else {
-                self.local.remove_file(local_root, &destination).await?;
-            }
+            self.rollback_destination(local_root, &destination, backup.as_ref(), "size")
+                .await;
             self.store
                 .mark_failed(
                     &file.id,
@@ -589,12 +605,21 @@ impl SyncEngine {
                 "could not set the synced file mtime; using the actual local time"
             );
         }
-        let info = match self.local.metadata(local_root, &destination).await? {
-            Some(info) => info,
-            None => {
+        let info = match self.local.metadata(local_root, &destination).await {
+            Ok(Some(info)) => info,
+            Ok(None) => {
+                self.rollback_destination(local_root, &destination, backup.as_ref(), "missing")
+                    .await;
                 self.store
                     .mark_failed(&file.id, "the downloaded file is missing")
                     .await?;
+                report.failed += 1;
+                return Ok(());
+            }
+            Err(error) => {
+                self.rollback_destination(local_root, &destination, backup.as_ref(), "stat")
+                    .await;
+                self.store.mark_failed(&file.id, &error.to_string()).await?;
                 report.failed += 1;
                 return Ok(());
             }
@@ -602,19 +627,8 @@ impl SyncEngine {
         let local_hash = match self.local.hash_file(local_root, &destination).await {
             Ok(hash) => hash,
             Err(error) => {
-                if let Some(backup) = &backup {
-                    if let Err(restore) = self.local.rename(local_root, backup, &destination).await
-                    {
-                        tracing::warn!(
-                            backup = %backup.display(),
-                            destination = %destination.display(),
-                            error = %restore,
-                            "could not restore the local file after a hash failure"
-                        );
-                    }
-                } else {
-                    let _ = self.local.remove_file(local_root, &destination).await;
-                }
+                self.rollback_destination(local_root, &destination, backup.as_ref(), "hash")
+                    .await;
                 self.store.mark_failed(&file.id, &error.to_string()).await?;
                 report.failed += 1;
                 return Ok(());
@@ -633,15 +647,93 @@ impl SyncEngine {
             .await?
         {
             report.downloaded += 1;
+            match backup.as_ref() {
+                Some(backup) if backup.user_edited => report.backed_up += 1,
+                Some(backup) => {
+                    if let Err(error) = self.local.remove_file(local_root, &backup.path).await {
+                        tracing::warn!(
+                            backup = %backup.path.display(),
+                            error = %error,
+                            "could not remove the temporary rollback copy of an unchanged file"
+                        );
+                    }
+                }
+                None => {}
+            }
         } else {
             // The remote changed while the bytes were in flight. The next plan
             // sees the newer revision and downloads again.
+            self.rollback_destination(local_root, &destination, backup.as_ref(), "revision change")
+                .await;
             self.store
                 .mark_failed(&file.id, "the item changed during download")
                 .await?;
             report.failed += 1;
         }
 
+        Ok(())
+    }
+
+    async fn restore_local_backup(
+        &self,
+        local_root: &Path,
+        destination: &Path,
+        backup: Option<&LocalBackup>,
+    ) {
+        let Some(backup) = backup else {
+            return;
+        };
+        if let Err(error) = self
+            .local
+            .rename(local_root, &backup.path, destination)
+            .await
+        {
+            tracing::warn!(
+                backup = %backup.path.display(),
+                destination = %destination.display(),
+                error = %error,
+                "could not restore the local file after a failed commit"
+            );
+        }
+    }
+
+    async fn rollback_destination(
+        &self,
+        local_root: &Path,
+        destination: &Path,
+        backup: Option<&LocalBackup>,
+        phase: &str,
+    ) {
+        if backup.is_some() {
+            self.restore_local_backup(local_root, destination, backup)
+                .await;
+        } else if let Err(error) = self.local.remove_file(local_root, destination).await {
+            tracing::warn!(
+                path = %destination.display(),
+                phase,
+                error = %error,
+                "could not remove an uncommitted downloaded file"
+            );
+        }
+    }
+
+    async fn restore_crash_backup(
+        &self,
+        file: &PendingFile,
+        local_root: &Path,
+        destination: &Path,
+    ) -> AppResult<()> {
+        if self
+            .local
+            .metadata(local_root, destination)
+            .await?
+            .is_none()
+            && let Some(backup) = self
+                .find_latest_backup(local_root, &file.path, destination)
+                .await?
+        {
+            self.local.rename(local_root, &backup, destination).await?;
+        }
         Ok(())
     }
 
@@ -657,39 +749,42 @@ impl SyncEngine {
         let Some(parent) = destination.parent() else {
             return Ok(None);
         };
-        let prefix = format!("{}.pre-sync-", name.as_str());
         let names = self.local.read_dir_names(local_root, parent).await?;
-        let latest = names
+        let mut candidates: Vec<((u64, u32), String)> = names
             .into_iter()
-            .filter(|candidate| candidate.starts_with(&prefix))
-            .max();
-        let Some(latest) = latest else {
-            return Ok(None);
-        };
-        let candidate = parent.join(latest);
-        if self
-            .local
-            .metadata(local_root, &candidate)
-            .await?
-            .is_some_and(|info| info.is_dir)
-        {
-            return Ok(None);
+            .filter_map(|candidate| {
+                backup_key(&candidate, name.as_str()).map(|key| (key, candidate))
+            })
+            .collect();
+        candidates.sort_by_key(|(key, _)| *key);
+        for (_, latest) in candidates.into_iter().rev() {
+            let candidate = parent.join(latest);
+            if self
+                .local
+                .metadata(local_root, &candidate)
+                .await?
+                .is_some_and(|info| info.is_dir)
+            {
+                continue;
+            }
+            return Ok(Some(candidate));
         }
-        Ok(Some(candidate))
+        Ok(None)
     }
 
-    /// Preserves a local file that differs from the last committed download.
+    /// Preserves an existing local file before the atomic commit.
     ///
-    /// Returns the backup path when a backup was created. A file that matches
-    /// the recorded path, downloaded size, and mtime is considered unchanged
-    /// and may be replaced directly.
+    /// An untouched synced file is moved to a temporary rollback copy that is
+    /// removed after a successful conditional commit; an edited file keeps its
+    /// `.pre-sync-*` backup. Both are restored if validation or the conditional
+    /// mark fails.
     async fn preserve_local(
         &self,
         file: &PendingFile,
         row: &SyncItem,
         local_root: &Path,
         destination: &Path,
-    ) -> AppResult<Option<PathBuf>> {
+    ) -> AppResult<Option<LocalBackup>> {
         let is_symlink = self.local.is_symlink(local_root, destination).await?;
         let Some(info) = self.local.metadata(local_root, destination).await? else {
             return Ok(None);
@@ -709,17 +804,21 @@ impl SyncEngine {
             && row
                 .downloaded_mtime
                 .is_some_and(|mtime| mtime == info.mtime);
-        if fast_match && let Some(stored) = row.downloaded_local_hash.as_deref() {
+        let user_edited = if fast_match && let Some(stored) = row.downloaded_local_hash.as_deref() {
             match self.local.hash_file(local_root, destination).await {
-                Ok(hash) if hash == stored => return Ok(None),
-                Ok(_) => {}
-                Err(error) => tracing::warn!(
-                    path = %destination.display(),
-                    error = %error,
-                    "could not hash the local file; it will be backed up"
-                ),
+                Ok(hash) => hash != stored,
+                Err(error) => {
+                    tracing::warn!(
+                        path = %destination.display(),
+                        error = %error,
+                        "could not hash the local file; it will be backed up"
+                    );
+                    true
+                }
             }
-        }
+        } else {
+            true
+        };
 
         let name = file
             .path
@@ -733,13 +832,77 @@ impl SyncEngine {
                 self.local
                     .rename(local_root, destination, &candidate)
                     .await?;
-                return Ok(Some(candidate));
+                return Ok(Some(LocalBackup {
+                    path: candidate,
+                    user_edited,
+                }));
             }
         }
         Err(AppError::Conflict(
             "could not find a free backup name for a local file".to_string(),
         ))
     }
+}
+
+/// A local file preserved before commit. `user_edited` backups are kept; a
+/// rollback copy of an unchanged synced file is removed after a successful
+/// conditional commit.
+struct LocalBackup {
+    path: PathBuf,
+    user_edited: bool,
+}
+
+/// Parses a generated backup name for `name` into a sortable key.
+///
+/// The generated form is `<base>.pre-sync-<YYYYMMDDHHMMSS>[-<attempt>]` where
+/// `<base>` is `name` or its exact byte-safe truncation for long names.
+/// Unrelated siblings such as `report.pre-sync-...` or
+/// `report.pdf.pre-sync-notes` are ignored.
+fn backup_key(candidate: &str, name: &str) -> Option<(u64, u32)> {
+    const MARKER: &str = ".pre-sync-";
+    for (index, _) in candidate.match_indices(MARKER) {
+        let tail = &candidate[index + MARKER.len()..];
+        let (timestamp, attempt_suffix) = match tail.split_once('-') {
+            Some((timestamp, suffix)) => (timestamp, Some(suffix)),
+            None => (tail, None),
+        };
+        if timestamp.len() != 14 || !timestamp.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let attempt = match attempt_suffix {
+            None => 1,
+            Some(suffix)
+                if !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                let attempt: u32 = suffix.parse().ok()?;
+                if attempt < 2 || suffix != attempt.to_string() {
+                    continue;
+                }
+                attempt
+            }
+            Some(_) => continue,
+        };
+        let suffix_tail = match attempt_suffix {
+            None => format!("pre-sync-{timestamp}"),
+            Some(suffix) => format!("pre-sync-{timestamp}-{suffix}"),
+        };
+        let max_base = 255usize.saturating_sub(suffix_tail.len() + 1).max(1);
+        let raw = name;
+        let mut cut = 0;
+        for (char_index, character) in raw.char_indices() {
+            if char_index + character.len_utf8() > max_base {
+                break;
+            }
+            cut = char_index + character.len_utf8();
+        }
+        let expected = format!("{}.{suffix_tail}", &raw[..cut]);
+        if candidate != expected {
+            continue;
+        }
+        let timestamp: u64 = timestamp.parse().ok()?;
+        return Some((timestamp, attempt));
+    }
+    None
 }
 
 /// A local marker that makes a sync root explicit. The `:` is forbidden in

@@ -30,18 +30,19 @@ fn transfer_states(events: &FakeEvents) -> Vec<TransferState> {
 
 #[tokio::test]
 async fn sign_in_persists_account_and_current_refresh_token() {
-    let auth = Arc::new(FakeAuth::default().with_sign_in(Ok(()), token("refresh-1")));
+    let accounts = Arc::new(FakeAccounts::default());
+    let auth = Arc::new(
+        FakeAuth::default()
+            .with_accounts(accounts.clone())
+            .with_sign_in(Ok(()), token("refresh-1")),
+    );
     let graph = Arc::new(FakeGraph::new(
-        test_profile(),
+        test_account(),
         test_drive(),
         test_item("a", 1),
     ));
-    let accounts = Arc::new(FakeAccounts::default());
 
-    let account = SignIn::new(auth.clone(), graph.clone(), accounts.clone())
-        .execute()
-        .await
-        .unwrap();
+    let account = SignIn::new(auth.clone(), graph).execute().await.unwrap();
 
     assert_eq!(accounts.get().unwrap(), account);
     assert_eq!(
@@ -52,22 +53,20 @@ async fn sign_in_persists_account_and_current_refresh_token() {
 
 #[tokio::test]
 async fn a_token_rotated_during_get_me_is_the_one_persisted() {
+    let accounts = Arc::new(FakeAccounts::default());
     let auth = Arc::new(
         FakeAuth::default()
+            .with_accounts(accounts.clone())
             .with_sign_in(Ok(()), token("refresh-1"))
             .with_current_token(token("refresh-2")),
     );
     let graph = Arc::new(FakeGraph::new(
-        test_profile(),
+        test_account(),
         test_drive(),
         test_item("a", 1),
     ));
-    let accounts = Arc::new(FakeAccounts::default());
 
-    let account = SignIn::new(auth.clone(), graph, accounts)
-        .execute()
-        .await
-        .unwrap();
+    let account = SignIn::new(auth.clone(), graph).execute().await.unwrap();
 
     assert_eq!(
         auth.persisted_token(account.id()).unwrap().expose_secret(),
@@ -81,15 +80,13 @@ async fn sign_in_failure_does_not_persist_anything() {
     let auth =
         Arc::new(FakeAuth::default().with_sign_in(Err(AppError::AuthRequired), token("refresh-1")));
     let graph = Arc::new(FakeGraph::new(
-        test_profile(),
+        test_account(),
         test_drive(),
         test_item("a", 1),
     ));
     let accounts = Arc::new(FakeAccounts::default());
 
-    let result = SignIn::new(auth.clone(), graph, accounts.clone())
-        .execute()
-        .await;
+    let result = SignIn::new(auth.clone(), graph).execute().await;
 
     assert_eq!(result, Err(AppError::AuthRequired));
     assert!(accounts.get().is_none());
@@ -231,7 +228,7 @@ async fn sign_out_clears_local_state_even_if_secret_clear_fails() {
 #[tokio::test]
 async fn load_drive_returns_the_default_drive() {
     let graph = Arc::new(FakeGraph::new(
-        test_profile(),
+        test_account(),
         test_drive(),
         test_item("a", 1),
     ));
@@ -243,7 +240,7 @@ async fn load_drive_returns_the_default_drive() {
 #[tokio::test]
 async fn load_drive_failure_propagates() {
     let graph = Arc::new(FakeGraph::new(
-        test_profile(),
+        test_account(),
         test_drive(),
         test_item("a", 1),
     ));
@@ -257,7 +254,7 @@ async fn load_drive_failure_propagates() {
 #[tokio::test]
 async fn list_folder_passes_the_opaque_page_token() {
     let graph = Arc::new(FakeGraph::new(
-        test_profile(),
+        test_account(),
         test_drive(),
         test_item("a", 1),
     ));
@@ -280,7 +277,7 @@ async fn list_folder_passes_the_opaque_page_token() {
 #[tokio::test]
 async fn refresh_folder_starts_from_the_first_page() {
     let graph = Arc::new(FakeGraph::new(
-        test_profile(),
+        test_account(),
         test_drive(),
         test_item("a", 1),
     ));
@@ -297,7 +294,7 @@ async fn refresh_folder_starts_from_the_first_page() {
 #[tokio::test]
 async fn download_success_streams_commits_and_marks_the_transfer_done() {
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("report.pdf", 6))
+        FakeGraph::new(test_account(), test_drive(), test_item("report.pdf", 6))
             .with_download_chunks(vec![b"abc", b"def"]),
     );
     let local = Arc::new(FakeLocalFiles::default());
@@ -331,7 +328,7 @@ async fn download_success_streams_commits_and_marks_the_transfer_done() {
 #[tokio::test]
 async fn download_larger_than_the_listing_completes_with_the_actual_byte_count() {
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("report.pdf", 8))
+        FakeGraph::new(test_account(), test_drive(), test_item("report.pdf", 8))
             .with_download_chunks(vec![b"12345678", b"90ab"]),
     );
     let local = Arc::new(FakeLocalFiles::default());
@@ -361,7 +358,7 @@ async fn download_larger_than_the_listing_completes_with_the_actual_byte_count()
 #[tokio::test]
 async fn download_progress_is_throttled_but_always_reports_completion() {
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("many.bin", 1000))
+        FakeGraph::new(test_account(), test_drive(), test_item("many.bin", 1000))
             .with_download_chunks(Vec::new()),
     );
     *graph.download_chunks.lock().unwrap() = (0..1000).map(|_| vec![0x41]).collect();
@@ -404,7 +401,7 @@ async fn download_progress_is_throttled_but_always_reports_completion() {
 #[tokio::test]
 async fn download_failure_aborts_the_partial_file_and_marks_failure() {
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("report.pdf", 6))
+        FakeGraph::new(test_account(), test_drive(), test_item("report.pdf", 6))
             .with_download_chunks(vec![b"abc", b"def"]),
     );
     *graph.fail_after_chunks.lock().unwrap() = Some(1);
@@ -435,7 +432,7 @@ async fn download_failure_aborts_the_partial_file_and_marks_failure() {
 #[tokio::test]
 async fn download_pre_cancelled_never_touches_the_network_or_disk() {
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("report.pdf", 6))
+        FakeGraph::new(test_account(), test_drive(), test_item("report.pdf", 6))
             .with_download_chunks(vec![b"abc"]),
     );
     let local = Arc::new(FakeLocalFiles::default());
@@ -464,7 +461,7 @@ async fn download_pre_cancelled_never_touches_the_network_or_disk() {
 #[tokio::test]
 async fn download_cancelled_mid_stream_aborts_without_committing() {
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("report.pdf", 6))
+        FakeGraph::new(test_account(), test_drive(), test_item("report.pdf", 6))
             .with_download_chunks(vec![b"abc", b"def"]),
     );
     let cancel = CancelToken::default();
@@ -493,9 +490,73 @@ async fn download_cancelled_mid_stream_aborts_without_committing() {
 }
 
 #[tokio::test]
+async fn download_cancelled_on_the_last_chunk_does_not_commit() {
+    let graph = Arc::new(
+        FakeGraph::new(test_account(), test_drive(), test_item("report.pdf", 3))
+            .with_download_chunks(vec![b"abc"]),
+    );
+    let cancel = CancelToken::default();
+    let local = Arc::new(FakeLocalFiles::default());
+    let events = Arc::new(FakeEvents::default());
+    *graph.cancel_after_chunks.lock().unwrap() = Some((1, cancel.clone()));
+    let request = DownloadRequest {
+        item_id: ItemId::new("item-1").unwrap(),
+        name: ItemName::new("report.pdf").unwrap(),
+        size: 3,
+        destination: local_path("/tmp/report.pdf"),
+        transfer_id: rundrive_domain::TransferId::new("d-last").unwrap(),
+        cancel,
+    };
+
+    let result = DownloadFile::new(graph, local.clone(), events.clone())
+        .execute(request)
+        .await;
+
+    assert_eq!(result, Err(AppError::Cancelled));
+    let sink = local.sink.snapshot();
+    assert!(sink.aborted);
+    assert!(
+        !sink.finished,
+        "a cancelled download must not commit its sink"
+    );
+}
+
+#[tokio::test]
+async fn download_cancelled_during_a_network_failure_reports_cancelled() {
+    let graph = Arc::new(
+        FakeGraph::new(test_account(), test_drive(), test_item("report.pdf", 3))
+            .with_download_chunks(vec![b"abc"]),
+    );
+    let cancel = CancelToken::default();
+    let local = Arc::new(FakeLocalFiles::default());
+    let events = Arc::new(FakeEvents::default());
+    *graph.cancel_after_chunks.lock().unwrap() = Some((1, cancel.clone()));
+    *graph.fail_after_chunks.lock().unwrap() = Some(1);
+    let request = DownloadRequest {
+        item_id: ItemId::new("item-1").unwrap(),
+        name: ItemName::new("report.pdf").unwrap(),
+        size: 3,
+        destination: local_path("/tmp/report.pdf"),
+        transfer_id: rundrive_domain::TransferId::new("d-race").unwrap(),
+        cancel,
+    };
+
+    let result = DownloadFile::new(graph, local.clone(), events.clone())
+        .execute(request)
+        .await;
+
+    assert_eq!(result, Err(AppError::Cancelled));
+    assert!(!local.sink.snapshot().finished);
+    assert_eq!(
+        transfer_states(&events).last(),
+        Some(&TransferState::Cancelled)
+    );
+}
+
+#[tokio::test]
 async fn small_upload_uses_simple_upload_and_emits_completion() {
     let graph = Arc::new(FakeGraph::new(
-        test_profile(),
+        test_account(),
         test_drive(),
         test_item("a.txt", 5),
     ));
@@ -531,7 +592,7 @@ async fn large_upload_uses_a_session_and_sequential_chunks() {
     let size = rundrive_application::SIMPLE_UPLOAD_LIMIT + 1;
     let data = vec![7u8; size as usize];
     let graph = Arc::new(FakeGraph::new(
-        test_profile(),
+        test_account(),
         test_drive(),
         test_item("big.bin", size),
     ));
@@ -568,7 +629,7 @@ async fn large_upload_uses_a_session_and_sequential_chunks() {
 async fn a_rate_limited_chunk_is_reused_instead_of_restarting_the_session() {
     let size = rundrive_application::SIMPLE_UPLOAD_LIMIT + 1;
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("big.bin", size))
+        FakeGraph::new(test_account(), test_drive(), test_item("big.bin", size))
             .with_chunk_outcomes(vec![Err(AppError::Busy {
                 retry_after_secs: Some(2),
             })]),
@@ -613,7 +674,7 @@ async fn a_chunk_gives_up_after_bounded_rate_limit_retries() {
         })
     };
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("big.bin", size))
+        FakeGraph::new(test_account(), test_drive(), test_item("big.bin", size))
             .with_chunk_outcomes(vec![busy(), busy(), busy(), busy()]),
     );
     *graph.upload_total.lock().unwrap() = size;
@@ -645,7 +706,7 @@ async fn a_chunk_gives_up_after_bounded_rate_limit_retries() {
 async fn cancelling_during_a_rate_limit_pause_stops_before_resending() {
     let size = rundrive_application::SIMPLE_UPLOAD_LIMIT + 1;
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("big.bin", size))
+        FakeGraph::new(test_account(), test_drive(), test_item("big.bin", size))
             .with_chunk_outcomes(vec![Err(AppError::Busy {
                 retry_after_secs: Some(30),
             })]),
@@ -695,7 +756,7 @@ async fn cancelling_during_a_rate_limit_pause_stops_before_resending() {
 async fn cancelling_a_session_upload_cancels_the_remote_session() {
     let size = rundrive_application::SIMPLE_UPLOAD_LIMIT + 1;
     let graph = Arc::new(FakeGraph::new(
-        test_profile(),
+        test_account(),
         test_drive(),
         test_item("big.bin", size),
     ));
@@ -728,7 +789,7 @@ async fn cancelling_a_session_upload_cancels_the_remote_session() {
 async fn expired_upload_session_restarts_from_zero_once() {
     let size = rundrive_application::SIMPLE_UPLOAD_LIMIT + 1;
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("big.bin", size))
+        FakeGraph::new(test_account(), test_drive(), test_item("big.bin", size))
             .with_chunk_outcomes(vec![Err(AppError::UploadSessionExpired)]),
     );
     *graph.upload_total.lock().unwrap() = size;
@@ -762,7 +823,7 @@ async fn expired_session_mid_upload_rewinds_progress_and_cancels_the_old_session
     let chunk = rundrive_application::UPLOAD_CHUNK_SIZE as u64;
     let size = chunk * 2 + 8;
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("big.bin", size))
+        FakeGraph::new(test_account(), test_drive(), test_item("big.bin", size))
             .with_chunk_outcomes(vec![
                 Ok(ChunkOutcome::InProgress { next_offset: None }),
                 Ok(ChunkOutcome::InProgress { next_offset: None }),
@@ -814,7 +875,7 @@ async fn upload_session_seeks_the_source_to_the_range_requested_by_graph() {
     let second_ahead = chunk + 7;
     let rewind_to = 3u64;
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("big.bin", size))
+        FakeGraph::new(test_account(), test_drive(), test_item("big.bin", size))
             .with_chunk_outcomes(vec![
                 Ok(ChunkOutcome::InProgress {
                     next_offset: Some(first_ahead),
@@ -867,7 +928,7 @@ async fn upload_session_seeks_the_source_to_the_range_requested_by_graph() {
 #[tokio::test]
 async fn invalid_upload_names_are_rejected_before_touching_disk_or_network() {
     let graph = Arc::new(FakeGraph::new(
-        test_profile(),
+        test_account(),
         test_drive(),
         test_item("a.txt", 5),
     ));
@@ -895,7 +956,7 @@ async fn invalid_upload_names_are_rejected_before_touching_disk_or_network() {
 async fn a_chunk_that_reports_no_progress_fails_with_a_protocol_error() {
     let size = rundrive_application::SIMPLE_UPLOAD_LIMIT + 1;
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("big.bin", size))
+        FakeGraph::new(test_account(), test_drive(), test_item("big.bin", size))
             .with_chunk_outcomes(vec![Ok(ChunkOutcome::InProgress {
                 next_offset: Some(0),
             })]),
@@ -925,7 +986,7 @@ async fn a_chunk_that_reports_no_progress_fails_with_a_protocol_error() {
 #[tokio::test]
 async fn create_folder_delegates_to_the_gateway() {
     let graph = Arc::new(FakeGraph::new(
-        test_profile(),
+        test_account(),
         test_drive(),
         test_item("a", 1),
     ));
@@ -947,7 +1008,7 @@ async fn create_folder_delegates_to_the_gateway() {
 #[tokio::test]
 async fn create_folder_rejects_names_that_are_invalid_for_onedrive() {
     let graph = Arc::new(FakeGraph::new(
-        test_profile(),
+        test_account(),
         test_drive(),
         test_item("a", 1),
     ));

@@ -10,6 +10,8 @@ use tokio::io::BufWriter;
 
 enum SinkState {
     Open(BufWriter<tokio::fs::File>),
+    /// `finish` is awaiting fsync/rename; Drop must still clean the partial.
+    Closing,
     Committed,
     Aborted,
 }
@@ -42,33 +44,7 @@ impl ContainedPartialFile {
         } else {
             parent
         };
-        let mut current = PathBuf::new();
-        for component in parent.components() {
-            current.push(component.as_os_str());
-            match dir.symlink_metadata(&current) {
-                Ok(metadata) if metadata.is_symlink() => {
-                    return Err(AppError::Conflict(format!(
-                        "refusing to follow the symlink {}",
-                        current.display()
-                    )));
-                }
-                Ok(_) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    break;
-                }
-                Err(error) => {
-                    return Err(AppError::Io(format!(
-                        "could not inspect {}: {error}",
-                        current.display()
-                    )));
-                }
-            }
-        }
+        reject_symlink_components(dir.as_ref(), parent)?;
         dir.create_dir_all(parent).map_err(|error| {
             AppError::Io(format!("could not create {}: {error}", parent.display()))
         })?;
@@ -115,7 +91,7 @@ impl DownloadSink for ContainedPartialFile {
     }
 
     async fn finish(&mut self) -> AppResult<()> {
-        let mut writer = match std::mem::replace(&mut self.state, SinkState::Aborted) {
+        let mut writer = match std::mem::replace(&mut self.state, SinkState::Closing) {
             SinkState::Open(writer) => writer,
             other => {
                 self.state = other;
@@ -130,31 +106,39 @@ impl DownloadSink for ContainedPartialFile {
         };
         drop(writer);
         let result = match flushed {
-            Ok(()) => self
-                .dir
-                .rename(&self.partial, &self.dir, &self.destination)
-                .map_err(|error| {
-                    AppError::Io(format!(
-                        "could not commit {}: {error}",
-                        self.destination.display()
-                    ))
-                }),
+            Ok(()) => {
+                reject_symlink_parent_components(&self.dir, &self.destination).and_then(|()| {
+                    self.dir
+                        .rename(&self.partial, &self.dir, &self.destination)
+                        .map_err(|error| {
+                            AppError::Io(format!(
+                                "could not commit {}: {error}",
+                                self.destination.display()
+                            ))
+                        })
+                })
+            }
             Err(error) => Err(AppError::Io(error.to_string())),
         };
         if result.is_ok() {
-            let _ = self
-                .dir
-                .open(".")
-                .and_then(|directory| directory.sync_all());
+            let parent = self
+                .destination
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            if let Ok(directory) = self.dir.open(parent) {
+                let _ = directory.sync_all();
+            }
             self.state = SinkState::Committed;
         } else {
+            self.state = SinkState::Aborted;
             let _ = self.dir.remove_file(&self.partial);
         }
         result
     }
 
     async fn abort(&mut self) {
-        if !matches!(self.state, SinkState::Open(_)) {
+        if !matches!(self.state, SinkState::Open(_) | SinkState::Closing) {
             return;
         }
         self.state = SinkState::Aborted;
@@ -164,9 +148,51 @@ impl DownloadSink for ContainedPartialFile {
 
 impl Drop for ContainedPartialFile {
     fn drop(&mut self) {
-        if matches!(self.state, SinkState::Open(_)) {
+        if matches!(self.state, SinkState::Open(_) | SinkState::Closing) {
             self.state = SinkState::Aborted;
             let _ = self.dir.remove_file(&self.partial);
         }
     }
+}
+
+/// Refuses any symlink component in `relative` (including the leaf).
+pub(crate) fn reject_symlink_components(dir: &Dir, relative: &Path) -> AppResult<()> {
+    let mut current = PathBuf::new();
+    for component in relative.components() {
+        current.push(component.as_os_str());
+        match dir.symlink_metadata(&current) {
+            Ok(metadata) if metadata.is_symlink() => {
+                return Err(AppError::Conflict(format!(
+                    "refusing to follow the symlink {}",
+                    current.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                break;
+            }
+            Err(error) => {
+                return Err(AppError::Io(format!(
+                    "could not inspect {}: {error}",
+                    current.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuses symlink ancestors, but allows the leaf itself to be a symlink.
+pub(crate) fn reject_symlink_parent_components(dir: &Dir, relative: &Path) -> AppResult<()> {
+    if let Some(parent) = relative.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        reject_symlink_components(dir, parent)?;
+    }
+    Ok(())
 }

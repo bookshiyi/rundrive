@@ -1,7 +1,7 @@
 # RunDrive — Architecture & MVP Plan
 
 Status: implemented (MVP); architecture converged 2026-12-15
-Last updated: 2026-12-19
+Last updated: 2026-12-23
 
 ## 1. Product decisions
 
@@ -168,7 +168,7 @@ Keep the port surface small. These are the only external boundaries for MVP:
 
 ```rust
 trait GraphGateway {
-    async fn get_me(&self) -> Result<UserProfile>;
+    async fn get_me(&self) -> Result<Account>;
     async fn get_default_drive(&self) -> Result<Drive>;
     async fn list_children(&self, request: ListChildrenRequest)
         -> Result<FolderPage>;
@@ -335,7 +335,7 @@ If `oo7` integration causes trouble, fall back to `keyring` 4.x with the Linux n
 
 Plan C keeps a small JSON `account.json` under XDG data with the account id
 and display name, and stores the refresh token in Secret Service. Phase 2 adds
-a separate SQLite sync state database (`sync-state.sqlite3`, WAL, schema v4)
+a separate SQLite sync state database (`sync-state.sqlite3`, WAL, schema v5)
 behind the sync ports; see `docs/SYNC_PLAN.md`.
 
 Use `directories` or `xdg` to resolve:

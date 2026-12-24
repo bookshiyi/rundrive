@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -16,7 +16,7 @@ use rundrive_application::{
 };
 use rundrive_domain::{
     Account, AccountId, AppError, Drive, DriveItem, DriveQuota, FolderPage, ItemId, ItemName,
-    PageToken, RefreshToken, TransferId, TransferState, UserProfile,
+    PageToken, RefreshToken, TransferId, TransferState,
 };
 
 pub fn test_time() -> DateTime<Utc> {
@@ -25,14 +25,6 @@ pub fn test_time() -> DateTime<Utc> {
 
 pub fn test_account() -> Account {
     Account::new(
-        AccountId::new("account-1").unwrap(),
-        "Ada Lovelace".to_string(),
-    )
-    .unwrap()
-}
-
-pub fn test_profile() -> UserProfile {
-    UserProfile::new(
         AccountId::new("account-1").unwrap(),
         "Ada Lovelace".to_string(),
     )
@@ -68,6 +60,8 @@ pub struct FakeAuth {
     current: Mutex<Option<RefreshToken>>,
     persisted: Mutex<Option<(AccountId, RefreshToken)>>,
     restore: Mutex<AppResult<()>>,
+    session_epoch: AtomicU64,
+    accounts: Mutex<Option<Arc<FakeAccounts>>>,
     pub restored_tokens: Mutex<Vec<RefreshToken>>,
     pub sign_out_called: AtomicBool,
 }
@@ -79,6 +73,8 @@ impl Default for FakeAuth {
             current: Mutex::new(None),
             persisted: Mutex::new(None),
             restore: Mutex::new(Err(AppError::AuthRequired)),
+            session_epoch: AtomicU64::new(0),
+            accounts: Mutex::new(None),
             restored_tokens: Mutex::new(Vec::new()),
             sign_out_called: AtomicBool::new(false),
         }
@@ -89,6 +85,11 @@ impl FakeAuth {
     pub fn with_sign_in(self, result: AppResult<()>, current: RefreshToken) -> Self {
         *self.sign_in.lock().unwrap() = Some(result);
         *self.current.lock().unwrap() = Some(current);
+        self
+    }
+
+    pub fn with_accounts(self, accounts: Arc<FakeAccounts>) -> Self {
+        *self.accounts.lock().unwrap() = Some(accounts);
         self
     }
 
@@ -115,12 +116,17 @@ impl FakeAuth {
 
 #[async_trait]
 impl AuthGateway for FakeAuth {
-    async fn sign_in(&self) -> AppResult<()> {
+    async fn sign_in(&self) -> AppResult<u64> {
         self.sign_in
             .lock()
             .unwrap()
             .take()
-            .unwrap_or_else(|| Err(AppError::Other("no fake sign-in configured".to_string())))
+            .unwrap_or_else(|| Err(AppError::Other("no fake sign-in configured".to_string())))?;
+        Ok(self.session_epoch.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+
+    fn session_epoch(&self) -> u64 {
+        self.session_epoch.load(Ordering::SeqCst)
     }
 
     async fn restore(&self, refresh_token: &RefreshToken) -> AppResult<()> {
@@ -131,19 +137,27 @@ impl AuthGateway for FakeAuth {
         self.restore.lock().unwrap().clone()
     }
 
-    async fn persist_refresh_token(&self, account_id: &AccountId) -> AppResult<()> {
+    async fn complete_sign_in(&self, account: &Account, expected_epoch: u64) -> AppResult<()> {
+        if self.session_epoch() != expected_epoch {
+            return Err(AppError::AuthRequired);
+        }
         let token = self
             .current
             .lock()
             .unwrap()
             .clone()
             .ok_or(AppError::AuthRequired)?;
-        *self.persisted.lock().unwrap() = Some((account_id.clone(), token));
+        let accounts = self.accounts.lock().unwrap().clone();
+        if let Some(accounts) = accounts {
+            accounts.save(account).await?;
+        }
+        *self.persisted.lock().unwrap() = Some((account.id().clone(), token));
         Ok(())
     }
 
     async fn sign_out(&self) -> AppResult<()> {
         self.sign_out_called.store(true, Ordering::SeqCst);
+        self.session_epoch.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -531,7 +545,7 @@ impl LocalFileStore for FakeLocalFiles {
 }
 
 pub struct FakeGraph {
-    pub profile: UserProfile,
+    pub profile: Account,
     pub drive: Drive,
     pub page: FolderPage,
     pub listed: Mutex<Vec<ListChildrenRequest>>,
@@ -568,7 +582,7 @@ pub struct FakeGraph {
 }
 
 impl FakeGraph {
-    pub fn new(profile: UserProfile, drive: Drive, item: DriveItem) -> Self {
+    pub fn new(profile: Account, drive: Drive, item: DriveItem) -> Self {
         Self {
             profile,
             drive,
@@ -651,7 +665,7 @@ impl FakeGraph {
 
 #[async_trait]
 impl GraphGateway for FakeGraph {
-    async fn get_me(&self) -> AppResult<UserProfile> {
+    async fn get_me(&self) -> AppResult<Account> {
         if let Some(err) = self.me_error.lock().unwrap().clone() {
             return Err(err);
         }
@@ -732,6 +746,7 @@ impl GraphGateway for FakeGraph {
         _parent_id: &ItemId,
         name: &ItemName,
         data: bytes::Bytes,
+        _cancel: &CancelToken,
     ) -> AppResult<DriveItem> {
         self.upload_small_calls
             .lock()
@@ -744,6 +759,7 @@ impl GraphGateway for FakeGraph {
         &self,
         _parent_id: &ItemId,
         _name: &ItemName,
+        _cancel: &CancelToken,
     ) -> AppResult<UploadSession> {
         self.sessions_created.fetch_add(1, Ordering::SeqCst);
         Ok(UploadSession::new(format!(
@@ -758,6 +774,7 @@ impl GraphGateway for FakeGraph {
         offset: u64,
         _total: u64,
         data: bytes::Bytes,
+        _cancel: &CancelToken,
     ) -> AppResult<ChunkOutcome> {
         self.chunk_data
             .lock()
@@ -787,7 +804,11 @@ impl GraphGateway for FakeGraph {
         }
     }
 
-    async fn cancel_upload_session(&self, _session: &UploadSession) -> AppResult<()> {
+    async fn cancel_upload_session(
+        &self,
+        _session: &UploadSession,
+        _cancel: &CancelToken,
+    ) -> AppResult<()> {
         self.sessions_cancelled.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }

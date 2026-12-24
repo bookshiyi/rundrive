@@ -4,21 +4,19 @@
 //! type the GPUI layer holds.
 
 mod browser;
-mod downloads;
 mod queue;
 mod session;
 mod settings;
 mod update;
 
 pub use browser::{BreadcrumbSegment, BrowserAction, BrowserState, FolderStatus};
-pub use downloads::PendingDownloads;
 pub use queue::{QueueAction, QueueState};
-pub use session::{Screen, SessionStatus};
+pub use session::{Screen, SessionStatus, UiSessionId};
 pub use settings::{SettingsAction, SettingsState, ThemeChoice};
 pub use update::{UpdateAction, UpdateState, UpdateStatus};
 
-use rundrive_application::AppEvent;
-use rundrive_domain::{Account, Drive, Transfer};
+use rundrive_application::{AppEvent, TransferQueueStatus};
+use rundrive_domain::{Account, AccountId, Drive, Transfer};
 
 use crate::components::format::format_bytes;
 
@@ -35,13 +33,32 @@ pub enum UiAction {
     SignInFinished(Account),
     SignOutStarted,
     SignedOut,
-    DriveLoaded(Drive),
+    SignedOutWithError(String),
+    DriveLoaded {
+        session_id: UiSessionId,
+        account_id: AccountId,
+        drive: Drive,
+    },
+    DriveLoadFailed {
+        session_id: UiSessionId,
+        account_id: AccountId,
+        message: String,
+    },
     TransferUpdated(Transfer),
     Failed(String),
     ShowScreen(Screen),
     /// Collapse the shell sidebar to icons, or expand it again.
     ToggleSidebar,
     Browser(BrowserAction),
+    /// Re-read the authoritative queue on the foreground.
+    QueueRefreshRequested,
+    /// Authoritative queue snapshot tagged with the session that requested it.
+    QueueRefreshed {
+        session_id: UiSessionId,
+        transfers: Vec<Transfer>,
+        status: TransferQueueStatus,
+    },
+    /// Local, synchronous queue actions (not snapshots from another session).
     Queue(QueueAction),
     Settings(SettingsAction),
     Update(UpdateAction),
@@ -54,6 +71,7 @@ pub enum UiAction {
 /// without a window, executor, or network.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiState {
+    session_id: UiSessionId,
     status: SessionStatus,
     drive: Option<Drive>,
     message: Option<String>,
@@ -68,6 +86,7 @@ pub struct UiState {
 impl Default for UiState {
     fn default() -> Self {
         Self {
+            session_id: UiSessionId::default(),
             status: SessionStatus::Checking,
             drive: None,
             message: None,
@@ -97,9 +116,21 @@ impl UiState {
     /// Test/constructor helper for a ready browser with a signed-in account.
     pub fn signed_in(account: Account, drive: Drive) -> Self {
         let mut state = Self::default();
+        let account_id = account.id().clone();
         state.apply(UiAction::RestoreFinished(Some(account)));
-        state.apply(UiAction::DriveLoaded(drive));
+        let session_id = state.session_id();
+        state.apply(UiAction::DriveLoaded {
+            session_id,
+            account_id,
+            drive,
+        });
         state
+    }
+
+    /// Id of the current session lifecycle. Async drive/queue results must
+    /// carry the value that was current when they were requested.
+    pub fn session_id(&self) -> UiSessionId {
+        self.session_id
     }
 
     pub fn status(&self) -> &SessionStatus {
@@ -160,8 +191,25 @@ impl UiState {
     pub fn can_sign_in(&self) -> bool {
         matches!(
             self.status,
-            SessionStatus::SignedOut | SessionStatus::Error(_)
+            SessionStatus::SignedOut
+                | SessionStatus::Error(_)
+                | SessionStatus::SignedOutWithError(_)
         )
+    }
+
+    fn bump_session(&mut self) {
+        self.session_id = self.session_id.next();
+    }
+
+    fn reset_session(&mut self, status: SessionStatus) {
+        self.bump_session();
+        self.status = status;
+        self.drive = None;
+        self.message = None;
+        self.screen = Screen::Files;
+        self.browser.clear();
+        self.queue.clear();
+        // Settings are app-wide (theme) and survive sign-out.
     }
 
     pub fn status_text(&self) -> String {
@@ -177,6 +225,9 @@ impl UiState {
                 format!("Signed in as {}.", account.display_name())
             }
             SessionStatus::Error(_) => "Sign-in could not be completed.".to_string(),
+            SessionStatus::SignedOutWithError(_) => {
+                "Signed out locally, but saved credentials could not be fully removed.".to_string()
+            }
         }
     }
 
@@ -192,45 +243,80 @@ impl UiState {
     pub fn apply(&mut self, action: UiAction) {
         match action {
             UiAction::RestoreStarted => {
+                self.bump_session();
                 self.status = SessionStatus::Checking;
                 self.message = None;
             }
             UiAction::RestoreFinished(Some(account)) => {
+                // Do not bump here: the same restore flow immediately delivers
+                // `DriveLoaded` tagged with the id captured at `RestoreStarted`.
                 self.status = SessionStatus::SignedIn(account);
                 self.message = None;
             }
             UiAction::RestoreFinished(None) => {
+                self.bump_session();
                 self.status = SessionStatus::SignedOut;
                 self.message = None;
             }
             UiAction::RestoreFailed(message) => {
+                self.bump_session();
                 self.status = SessionStatus::Error(message);
                 self.message = None;
             }
             UiAction::SignInStarted => {
+                self.bump_session();
                 self.status = SessionStatus::SigningIn;
                 self.message = None;
             }
             UiAction::SignInFinished(account) => {
+                // Do not bump here: the same sign-in flow immediately delivers
+                // `DriveLoaded` tagged with the id captured at `SignInStarted`.
                 self.status = SessionStatus::SignedIn(account);
                 self.message = None;
             }
             UiAction::SignOutStarted => {
+                // Invalidate any in-flight drive/queue work as soon as sign-out
+                // begins, not only when cleanup finishes.
+                self.bump_session();
                 self.message = None;
             }
             UiAction::SignedOut => {
-                self.status = SessionStatus::SignedOut;
-                self.drive = None;
-                self.message = None;
-                self.screen = Screen::Files;
-                self.browser.clear();
-                self.queue.clear();
-                // Settings are app-wide (theme) and survive sign-out.
+                self.reset_session(SessionStatus::SignedOut);
             }
-            UiAction::DriveLoaded(drive) => {
-                // A drive load can finish after sign-out (for example a retry
-                // still in flight). Never repopulate a signed-out session.
-                if !self.is_signed_in() {
+            UiAction::SignedOutWithError(message) => {
+                self.reset_session(SessionStatus::SignedOutWithError(message));
+            }
+            UiAction::DriveLoadFailed {
+                session_id,
+                account_id,
+                message,
+            } => {
+                if session_id != self.session_id {
+                    return;
+                }
+                let Some(current) = self.account() else {
+                    return;
+                };
+                if current.id() != &account_id {
+                    return;
+                }
+                self.message = Some(message);
+            }
+            UiAction::DriveLoaded {
+                session_id,
+                account_id,
+                drive,
+            } => {
+                // A drive load can finish after sign-out and a quick sign-in,
+                // even as the same account. Only accept a result for the
+                // current session and account.
+                if session_id != self.session_id {
+                    return;
+                }
+                let Some(current) = self.account() else {
+                    return;
+                };
+                if current.id() != &account_id {
                     return;
                 }
                 self.browser.set_drive(&drive);
@@ -257,9 +343,22 @@ impl UiState {
             UiAction::ShowScreen(screen) => self.screen = screen,
             UiAction::ToggleSidebar => self.sidebar_collapsed = !self.sidebar_collapsed,
             UiAction::Browser(action) => self.browser.apply(action),
+            UiAction::QueueRefreshRequested => {}
+            UiAction::QueueRefreshed {
+                session_id,
+                transfers,
+                status,
+            } => {
+                if !self.is_signed_in() || session_id != self.session_id {
+                    return;
+                }
+                self.queue
+                    .apply(QueueAction::Refreshed { transfers, status });
+            }
             UiAction::Queue(action) => {
-                // The queue snapshot is only meaningful for a signed-in session.
-                if !self.is_signed_in() {
+                // Snapshots must go through `QueueRefreshed` so they carry the
+                // session generation; only local actions are allowed here.
+                if !self.is_signed_in() || matches!(&action, QueueAction::Refreshed { .. }) {
                     return;
                 }
                 self.queue.apply(action);
@@ -282,11 +381,11 @@ impl UiState {
 ///
 /// Session and drive transitions arrive as return values from `AppServices`, so
 /// only transfer progress flows through this channel. `TransferQueueChanged`
-/// carries no payload: the view re-reads the authoritative snapshot.
+/// carries no payload: the foreground re-reads the authoritative snapshot.
 pub fn action_for_event(event: &AppEvent) -> Option<UiAction> {
     match event {
         AppEvent::TransferUpdated { transfer } => Some(UiAction::TransferUpdated(transfer.clone())),
-        AppEvent::TransferQueueChanged => None,
+        AppEvent::TransferQueueChanged => Some(UiAction::QueueRefreshRequested),
     }
 }
 
@@ -374,7 +473,12 @@ mod tests {
     fn drive_is_loaded_and_cleared_on_sign_out() {
         let mut state = UiState::new();
         state.apply(UiAction::RestoreFinished(Some(account())));
-        state.apply(UiAction::DriveLoaded(drive()));
+        let session_id = state.session_id();
+        state.apply(UiAction::DriveLoaded {
+            session_id,
+            account_id: account().id().clone(),
+            drive: drive(),
+        });
         assert_eq!(state.drive().unwrap(), &drive());
         assert_eq!(state.quota_text().as_deref(), Some("90 B free of 100 B"));
 
@@ -421,8 +525,156 @@ mod tests {
     #[test]
     fn a_drive_loaded_after_sign_out_is_ignored() {
         let mut state = UiState::signed_in(account(), drive());
+        let session_id = state.session_id();
         state.apply(UiAction::SignedOut);
-        state.apply(UiAction::DriveLoaded(drive()));
+        state.apply(UiAction::DriveLoaded {
+            session_id,
+            account_id: account().id().clone(),
+            drive: drive(),
+        });
+        assert!(state.drive().is_none());
+        assert!(!state.browser().has_drive());
+    }
+
+    #[test]
+    fn a_stale_drive_load_failure_after_sign_out_is_ignored() {
+        let mut state = UiState::signed_in(account(), drive());
+        let session_id = state.session_id();
+        let account_id = account().id().clone();
+        state.apply(UiAction::SignedOut);
+        state.apply(UiAction::DriveLoadFailed {
+            session_id,
+            account_id,
+            message: "offline".to_string(),
+        });
+        assert_eq!(state.status(), &SessionStatus::SignedOut);
+        assert!(state.message().is_none());
+    }
+
+    #[test]
+    fn a_stale_same_account_drive_loaded_after_quick_re_sign_in_is_ignored() {
+        let mut state = UiState::signed_in(account(), drive());
+        state.apply(UiAction::SignOutStarted);
+        let stale_session = state.session_id();
+        state.apply(UiAction::SignedOut);
+        state.apply(UiAction::SignInStarted);
+        state.apply(UiAction::SignInFinished(account()));
+        assert_ne!(stale_session, state.session_id());
+
+        state.apply(UiAction::DriveLoaded {
+            session_id: stale_session,
+            account_id: account().id().clone(),
+            drive: drive(),
+        });
+
+        assert!(state.drive().is_none());
+        assert!(!state.browser().has_drive());
+
+        state.apply(UiAction::DriveLoaded {
+            session_id: state.session_id(),
+            account_id: account().id().clone(),
+            drive: drive(),
+        });
+        assert_eq!(state.drive().unwrap(), &drive());
+    }
+
+    #[test]
+    fn a_stale_same_account_drive_failure_after_quick_re_sign_in_is_ignored() {
+        let mut state = UiState::new();
+        state.apply(UiAction::SignInStarted);
+        let stale_session = state.session_id();
+        state.apply(UiAction::SignInFinished(account()));
+        state.apply(UiAction::SignedOut);
+        state.apply(UiAction::SignInStarted);
+        state.apply(UiAction::SignInFinished(account()));
+        assert_ne!(stale_session, state.session_id());
+
+        state.apply(UiAction::DriveLoadFailed {
+            session_id: stale_session,
+            account_id: account().id().clone(),
+            message: "offline".to_string(),
+        });
+        assert!(state.message().is_none());
+
+        state.apply(UiAction::DriveLoadFailed {
+            session_id: state.session_id(),
+            account_id: account().id().clone(),
+            message: "offline".to_string(),
+        });
+        assert_eq!(state.message(), Some("offline"));
+    }
+
+    #[test]
+    fn a_stale_queue_snapshot_after_a_session_transition_is_ignored() {
+        use rundrive_application::TransferQueueStatus;
+        use rundrive_domain::{ItemName, TransferDirection, TransferId};
+
+        let transfer = || {
+            let mut transfer = Transfer::new(
+                TransferId::new("t1").unwrap(),
+                TransferDirection::Download,
+                None,
+                ItemName::new("report.pdf").unwrap(),
+                100,
+            );
+            transfer.start().unwrap();
+            transfer.advance(10).unwrap();
+            transfer
+        };
+        let status = || TransferQueueStatus {
+            manually_paused: false,
+            running: 0,
+            max_concurrent: 3,
+            rate_limited_until: None,
+        };
+
+        let mut state = UiState::new();
+        state.apply(UiAction::RestoreFinished(Some(account())));
+        let stale_session = state.session_id();
+        state.apply(UiAction::SignedOut);
+        state.apply(UiAction::SignInStarted);
+        state.apply(UiAction::SignInFinished(account()));
+        assert_ne!(stale_session, state.session_id());
+
+        state.apply(UiAction::QueueRefreshed {
+            session_id: stale_session,
+            transfers: vec![transfer()],
+            status: status(),
+        });
+        assert!(state.queue().transfers().is_empty());
+
+        state.apply(UiAction::QueueRefreshed {
+            session_id: state.session_id(),
+            transfers: vec![transfer()],
+            status: status(),
+        });
+        assert_eq!(state.queue().transfers().len(), 1);
+    }
+
+    #[test]
+    fn a_sign_out_cleanup_failure_is_visible_and_retryable() {
+        let mut state = UiState::signed_in(account(), drive());
+        state.apply(UiAction::SignedOutWithError(
+            "could not clear keyring".to_string(),
+        ));
+        assert!(!state.is_signed_in());
+        assert!(state.drive().is_none());
+        assert!(state.can_sign_in());
+        assert_eq!(state.status().error(), Some("could not clear keyring"));
+        assert!(state.status_text().contains("Signed out locally"));
+    }
+
+    #[test]
+    fn a_drive_loaded_for_a_previous_account_is_ignored() {
+        let mut state = UiState::new();
+        state.apply(UiAction::RestoreFinished(Some(account())));
+        let session_id = state.session_id();
+        let other = AccountId::new("account-2").unwrap();
+        state.apply(UiAction::DriveLoaded {
+            session_id,
+            account_id: other,
+            drive: drive(),
+        });
         assert!(state.drive().is_none());
         assert!(!state.browser().has_drive());
     }

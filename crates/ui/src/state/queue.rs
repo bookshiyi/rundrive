@@ -85,9 +85,7 @@ impl QueueState {
     /// True when an update restart would interrupt work. Failed transfers stay
     /// retryable but do not block an update.
     pub fn has_active_transfers(&self) -> bool {
-        self.transfers
-            .iter()
-            .any(|transfer| transfer.state().is_active())
+        self.active_count() > 0
     }
 
     pub fn has_finished(&self) -> bool {

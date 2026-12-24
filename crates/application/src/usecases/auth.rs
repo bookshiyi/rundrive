@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use rundrive_domain::Account;
+use rundrive_domain::{Account, AppError};
 
 use crate::AppResult;
 use crate::ports::{AccountStore, AuthGateway, GraphGateway, SecretStore};
@@ -9,31 +9,27 @@ use crate::ports::{AccountStore, AuthGateway, GraphGateway, SecretStore};
 pub struct SignIn {
     auth: Arc<dyn AuthGateway>,
     graph: Arc<dyn GraphGateway>,
-    accounts: Arc<dyn AccountStore>,
 }
 
 impl SignIn {
-    pub fn new(
-        auth: Arc<dyn AuthGateway>,
-        graph: Arc<dyn GraphGateway>,
-        accounts: Arc<dyn AccountStore>,
-    ) -> Self {
-        Self {
-            auth,
-            graph,
-            accounts,
-        }
+    pub fn new(auth: Arc<dyn AuthGateway>, graph: Arc<dyn GraphGateway>) -> Self {
+        Self { auth, graph }
     }
 
     pub async fn execute(&self) -> AppResult<Account> {
-        self.auth.sign_in().await?;
-        let profile = self.graph.get_me().await?;
-        let account = account_from_profile(profile)?;
+        let session_epoch = self.auth.sign_in().await?;
+        if self.auth.session_epoch() != session_epoch {
+            return Err(AppError::AuthRequired);
+        }
+        let account = self.graph.get_me().await?;
+        if self.auth.session_epoch() != session_epoch {
+            return Err(AppError::AuthRequired);
+        }
 
         // `/me` may have rotated the refresh token (for example after a 401),
-        // so persist the token the gateway actually holds *after* the call.
-        self.accounts.save(&account).await?;
-        self.auth.persist_refresh_token(account.id()).await?;
+        // so the gateway persists the token it actually holds *after* the call
+        // together with the account metadata.
+        self.auth.complete_sign_in(&account, session_epoch).await?;
         Ok(account)
     }
 }
@@ -118,11 +114,4 @@ impl SignOut {
             None => Ok(()),
         }
     }
-}
-
-fn account_from_profile(profile: rundrive_domain::UserProfile) -> AppResult<Account> {
-    Ok(Account::new(
-        profile.id().clone(),
-        profile.display_name().to_string(),
-    )?)
 }

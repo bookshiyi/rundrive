@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use rundrive_domain::{
-    AppError, ItemId, ItemName, Transfer, TransferDirection, TransferId, TransferState,
+    AppError, ItemId, ItemName, LocalPath, Transfer, TransferDirection, TransferId, TransferState,
 };
 
 use crate::events::AppEvent;
@@ -153,6 +153,9 @@ impl EventSink for QueueEventSink {
                 }
                 job.transfer = transfer.clone();
             }
+            // Release the queue lock before invoking an injected downstream
+            // sink: a sink that reads queue status must not deadlock, and a slow
+            // sink must not block queue commands.
         }
         self.downstream.emit(event);
     }
@@ -248,17 +251,36 @@ impl TransferQueue {
     pub fn retry_transfer(&self, id: &TransferId) -> bool {
         let transfer = {
             let mut state = self.lock();
-            let Some(job) = state.jobs.iter_mut().find(|job| job.id == *id) else {
+            let Some(index) = state.jobs.iter().position(|job| job.id == *id) else {
                 return false;
             };
-            if job.active
-                || !matches!(
-                    job.transfer.state(),
-                    TransferState::Failed | TransferState::Cancelled
-                )
             {
-                return false;
+                let job = &state.jobs[index];
+                if job.active
+                    || !matches!(
+                        job.transfer.state(),
+                        TransferState::Failed | TransferState::Cancelled
+                    )
+                {
+                    return false;
+                }
             }
+            if let JobKind::Download(request) = &state.jobs[index].kind {
+                let destination = &request.destination;
+                let conflict = state.jobs.iter().enumerate().any(|(other_index, other)| {
+                    other_index != index
+                        && other.transfer.state().is_active()
+                        && matches!(
+                            &other.kind,
+                            JobKind::Download(other_request)
+                                if &other_request.destination == destination
+                        )
+                });
+                if conflict {
+                    return false;
+                }
+            }
+            let job = &mut state.jobs[index];
             job.busy_retries = 0;
             job.cancel_requested = false;
             job.kind = job.kind.with_new_cancel();
@@ -329,6 +351,21 @@ impl TransferQueue {
             .iter()
             .map(|job| job.transfer.clone())
             .collect()
+    }
+
+    /// True while a queued or running transfer is targeting `destination`.
+    ///
+    /// The queue is the single source of truth for this check, so a reopened
+    /// window cannot enqueue a second download to a destination that is still
+    /// in progress.
+    pub fn has_active_download(&self, destination: &LocalPath) -> bool {
+        self.lock().jobs.iter().any(|job| {
+            job.transfer.state().is_active()
+                && matches!(
+                    &job.kind,
+                    JobKind::Download(request) if &request.destination == destination
+                )
+        })
     }
 
     pub fn set_paused(&self, paused: bool) {

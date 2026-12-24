@@ -82,7 +82,11 @@ impl FakeGateway {
 
 #[async_trait]
 impl SyncGateway for FakeGateway {
-    async fn delta(&self, _cursor: Option<&DeltaToken>) -> AppResult<DeltaPage> {
+    async fn delta(
+        &self,
+        _cursor: Option<&DeltaToken>,
+        _cancel: &CancelToken,
+    ) -> AppResult<DeltaPage> {
         self.pages
             .lock()
             .unwrap()

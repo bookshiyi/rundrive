@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -10,7 +11,7 @@ use rundrive_application::{
     SyncGateway, UploadSession,
 };
 use rundrive_domain::{
-    AppError, DeltaPage, DeltaToken, Drive, DriveItem, FolderPage, ItemId, ItemName, UserProfile,
+    Account, AppError, DeltaPage, DeltaToken, Drive, DriveItem, FolderPage, ItemId, ItemName,
 };
 use url::Url;
 
@@ -54,36 +55,47 @@ impl GraphClient {
         self.base.as_str().trim_end_matches('/')
     }
 
-    async fn send_authorized<F>(&self, build: F) -> AppResult<reqwest::Response>
+    async fn send_authorized<F>(
+        &self,
+        cancel: &CancelToken,
+        build: F,
+    ) -> AppResult<reqwest::Response>
     where
         F: Fn() -> reqwest::RequestBuilder,
     {
         let mut refreshed = false;
         loop {
+            if cancel.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
             let token = match self.tokens.access_token().await {
                 Some(token) => token,
                 None => {
                     if refreshed {
                         return Err(AppError::AuthRequired);
                     }
-                    self.refresher.refresh_access_token(None).await?;
+                    cancel_guard(cancel, self.refresher.refresh_access_token(None)).await?;
                     refreshed = true;
                     continue;
                 }
             };
-            let response = build()
-                .bearer_auth(&token)
-                .send()
-                .await
-                .map_err(map_reqwest)?;
+            let request = build().bearer_auth(&token);
+            let response =
+                cancel_guard(
+                    cancel,
+                    async move { request.send().await.map_err(map_reqwest) },
+                )
+                .await?;
             if response.status() == StatusCode::UNAUTHORIZED && !refreshed {
                 refreshed = true;
-                self.refresher
-                    .refresh_access_token(Some(token.as_str()))
-                    .await?;
+                cancel_guard(
+                    cancel,
+                    self.refresher.refresh_access_token(Some(token.as_str())),
+                )
+                .await?;
                 continue;
             }
-            return check_status(response).await;
+            return check_status(response, cancel).await;
         }
     }
 
@@ -117,57 +129,61 @@ impl GraphClient {
 
 #[async_trait]
 impl GraphGateway for GraphClient {
-    async fn get_me(&self) -> AppResult<UserProfile> {
+    async fn get_me(&self) -> AppResult<Account> {
         let url = endpoints::me(self.base_url());
+        let cancel = CancelToken::new();
         let response = self
-            .send_authorized(|| {
+            .send_authorized(&cancel, || {
                 self.http
                     .get(&url)
                     .query(&[("$select", endpoints::ME_SELECT)])
             })
             .await?;
-        let dto: UserDto = decode_json(response).await?;
+        let dto: UserDto = decode_json(response, &cancel).await?;
         dto.into_domain()
     }
 
     async fn get_default_drive(&self) -> AppResult<Drive> {
+        let cancel = CancelToken::new();
         let url = endpoints::drive(self.base_url());
         let response = self
-            .send_authorized(|| {
+            .send_authorized(&cancel, || {
                 self.http
                     .get(&url)
                     .query(&[("$select", endpoints::DRIVE_SELECT)])
             })
             .await?;
-        let dto: DriveDto = decode_json(response).await?;
+        let dto: DriveDto = decode_json(response, &cancel).await?;
 
         // A separate root request is more stable than nested `$expand`
         // projection syntax across Graph versions.
         let root_url = endpoints::default_drive_root(self.base_url());
         let root_response = self
-            .send_authorized(|| {
+            .send_authorized(&cancel, || {
                 self.http
                     .get(&root_url)
                     .query(&[("$select", endpoints::ROOT_SELECT)])
             })
             .await?;
-        let root: DriveRootDto = decode_json(root_response).await?;
+        let root: DriveRootDto = decode_json(root_response, &cancel).await?;
         dto.into_domain(ItemId::new(root.id)?)
     }
 
     async fn list_children(&self, request: ListChildrenRequest) -> AppResult<FolderPage> {
+        let cancel = CancelToken::new();
         let response = match &request.page {
             Some(page) => {
                 let url = page.as_str().to_string();
                 self.ensure_trusted_page_url(&url)?;
-                self.send_authorized(|| self.http.get(&url)).await?
+                self.send_authorized(&cancel, || self.http.get(&url))
+                    .await?
             }
             None => {
                 let url = match &request.folder_id {
                     Some(folder_id) => endpoints::item_children(self.base_url(), folder_id),
                     None => endpoints::root_children(self.base_url()),
                 };
-                self.send_authorized(|| {
+                self.send_authorized(&cancel, || {
                     self.http.get(&url).query(&[
                         ("$select", endpoints::ITEM_SELECT),
                         ("$top", endpoints::CHILDREN_TOP),
@@ -176,7 +192,7 @@ impl GraphGateway for GraphClient {
                 .await?
             }
         };
-        let dto: ChildrenDto = decode_json(response).await?;
+        let dto: ChildrenDto = decode_json(response, &cancel).await?;
         dto.into_domain()
     }
 
@@ -190,19 +206,22 @@ impl GraphGateway for GraphClient {
             return Err(AppError::Cancelled);
         }
         let url = endpoints::item_content(self.base_url(), item_id);
-        let response = self.send_authorized(|| self.http.get(&url)).await?;
+        let response = self.send_authorized(cancel, || self.http.get(&url)).await?;
 
-        let mut stream = response.bytes_stream();
-        let mut written = 0u64;
-        while let Some(chunk) = stream.next().await {
-            if cancel.is_cancelled() {
-                return Err(AppError::Cancelled);
+        cancel_guard(cancel, async {
+            let mut stream = response.bytes_stream();
+            let mut written = 0u64;
+            while let Some(chunk) = stream.next().await {
+                if cancel.is_cancelled() {
+                    return Err(AppError::Cancelled);
+                }
+                let chunk = chunk.map_err(map_reqwest)?;
+                sink.write_chunk(&chunk).await?;
+                written += chunk.len() as u64;
             }
-            let chunk = chunk.map_err(map_reqwest)?;
-            sink.write_chunk(&chunk).await?;
-            written += chunk.len() as u64;
-        }
-        Ok(written)
+            Ok(written)
+        })
+        .await
     }
 
     async fn upload_small(
@@ -210,10 +229,11 @@ impl GraphGateway for GraphClient {
         parent_id: &ItemId,
         name: &ItemName,
         data: bytes::Bytes,
+        cancel: &CancelToken,
     ) -> AppResult<DriveItem> {
         let url = endpoints::simple_upload(self.base_url(), parent_id, name);
         let response = self
-            .send_authorized(|| {
+            .send_authorized(cancel, || {
                 self.http
                     .put(&url)
                     // Match the upload-session and folder-create paths: an
@@ -223,7 +243,7 @@ impl GraphGateway for GraphClient {
                     .body(data.clone())
             })
             .await?;
-        let dto: ItemDto = decode_json(response).await?;
+        let dto: ItemDto = decode_json(response, cancel).await?;
         dto.into_domain()
     }
 
@@ -231,6 +251,7 @@ impl GraphGateway for GraphClient {
         &self,
         parent_id: &ItemId,
         name: &ItemName,
+        cancel: &CancelToken,
     ) -> AppResult<UploadSession> {
         let url = endpoints::create_upload_session(self.base_url(), parent_id, name);
         let body = serde_json::json!({
@@ -240,9 +261,9 @@ impl GraphGateway for GraphClient {
             }
         });
         let response = self
-            .send_authorized(|| self.http.post(&url).json(&body))
+            .send_authorized(cancel, || self.http.post(&url).json(&body))
             .await?;
-        let dto: UploadSessionDto = decode_json(response).await?;
+        let dto: UploadSessionDto = decode_json(response, cancel).await?;
         Ok(UploadSession::new(dto.upload_url))
     }
 
@@ -252,6 +273,7 @@ impl GraphGateway for GraphClient {
         offset: u64,
         total_bytes: u64,
         data: bytes::Bytes,
+        cancel: &CancelToken,
     ) -> AppResult<ChunkOutcome> {
         if data.is_empty() {
             return Err(AppError::Protocol(
@@ -268,7 +290,8 @@ impl GraphGateway for GraphClient {
             .header(CONTENT_RANGE, content_range)
             .header(CONTENT_TYPE, "application/octet-stream")
             .body(data);
-        let response = request.send().await.map_err(map_reqwest)?;
+        let response =
+            cancel_guard(cancel, async { request.send().await.map_err(map_reqwest) }).await?;
         match response.status() {
             StatusCode::NOT_FOUND => Err(AppError::UploadSessionExpired),
             // A 416 means the offset this client sent is no longer where the
@@ -276,41 +299,48 @@ impl GraphGateway for GraphClient {
             // the range that is still needed; resuming from it is cheaper than
             // throwing the whole session away.
             StatusCode::RANGE_NOT_SATISFIABLE => {
-                match decode_json::<ChunkProgressDto>(response).await {
+                match decode_json::<ChunkProgressDto>(response, cancel).await {
                     Ok(dto) => match dto.next_offset() {
                         Some(next_offset) => Ok(ChunkOutcome::InProgress {
                             next_offset: Some(next_offset),
                         }),
                         None => Err(AppError::UploadSessionExpired),
                     },
+                    Err(AppError::Cancelled) => Err(AppError::Cancelled),
                     Err(_) => Err(AppError::UploadSessionExpired),
                 }
             }
             status if status == StatusCode::ACCEPTED => {
-                let dto: ChunkProgressDto = decode_json(response).await?;
+                let dto: ChunkProgressDto = decode_json(response, cancel).await?;
                 Ok(ChunkOutcome::InProgress {
                     next_offset: dto.next_offset(),
                 })
             }
             status if status.is_success() => {
-                let dto: ItemDto = decode_json(response).await?;
+                let dto: ItemDto = decode_json(response, cancel).await?;
                 Ok(ChunkOutcome::Complete(dto.into_domain()?))
             }
-            _ => Err(error_from_response(response).await),
+            _ => Err(error_from_response(response, cancel).await?),
         }
     }
 
-    async fn cancel_upload_session(&self, session: &UploadSession) -> AppResult<()> {
-        let response = self
-            .http
-            .delete(session.expose_url())
-            .send()
-            .await
-            .map_err(map_reqwest)?;
+    async fn cancel_upload_session(
+        &self,
+        session: &UploadSession,
+        cancel: &CancelToken,
+    ) -> AppResult<()> {
+        let response = cancel_guard(cancel, async {
+            self.http
+                .delete(session.expose_url())
+                .send()
+                .await
+                .map_err(map_reqwest)
+        })
+        .await?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(());
         }
-        check_status(response).await.map(|_| ())
+        check_status(response, cancel).await.map(|_| ())
     }
 
     async fn create_folder(&self, parent_id: &ItemId, name: &ItemName) -> AppResult<DriveItem> {
@@ -320,17 +350,25 @@ impl GraphGateway for GraphClient {
             "folder": {},
             "@microsoft.graph.conflictBehavior": "rename"
         });
+        let cancel = CancelToken::new();
         let response = self
-            .send_authorized(|| self.http.post(&url).json(&body))
+            .send_authorized(&cancel, || self.http.post(&url).json(&body))
             .await?;
-        let dto: ItemDto = decode_json(response).await?;
+        let dto: ItemDto = decode_json(response, &cancel).await?;
         dto.into_domain()
     }
 }
 
 #[async_trait]
 impl SyncGateway for GraphClient {
-    async fn delta(&self, cursor: Option<&DeltaToken>) -> AppResult<DeltaPage> {
+    async fn delta(
+        &self,
+        cursor: Option<&DeltaToken>,
+        cancel: &CancelToken,
+    ) -> AppResult<DeltaPage> {
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
         let (url, first) = match cursor {
             Some(token) => {
                 self.ensure_trusted_page_url(token.as_str())?;
@@ -339,7 +377,7 @@ impl SyncGateway for GraphClient {
             None => (endpoints::root_delta(self.base_url()), true),
         };
         let response = match self
-            .send_authorized(|| {
+            .send_authorized(cancel, || {
                 let request = self.http.get(&url);
                 if first {
                     // Do not project the delta feed: the response must include
@@ -357,7 +395,7 @@ impl SyncGateway for GraphClient {
             Err(AppError::NotFound(_)) if !first => return Err(AppError::ResyncRequired),
             Err(error) => return Err(error),
         };
-        let dto: DeltaDto = decode_json(response).await?;
+        let dto: DeltaDto = decode_json(response, cancel).await?;
         dto.into_domain()
     }
 
@@ -375,7 +413,30 @@ impl SyncGateway for GraphClient {
 /// bodies have their own, smaller cap in `graph_error_detail`.
 const RESPONSE_BODY_LIMIT: usize = 8 * 1024 * 1024;
 
-async fn decode_json<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> AppResult<T> {
+/// Polls `future` until it finishes or the token is cancelled. Dropping the
+/// future on cancellation aborts the in-flight reqwest request or response
+/// stream instead of waiting for a read timeout.
+async fn cancel_guard<T, F>(cancel: &CancelToken, future: F) -> AppResult<T>
+where
+    F: Future<Output = AppResult<T>>,
+{
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(AppError::Cancelled),
+        result = future => result,
+    }
+}
+
+async fn decode_json<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+    cancel: &CancelToken,
+) -> AppResult<T> {
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
     if let Some(length) = response.content_length()
         && length > RESPONSE_BODY_LIMIT as u64
     {
@@ -383,29 +444,39 @@ async fn decode_json<T: serde::de::DeserializeOwned>(response: reqwest::Response
             "the Graph response is too large".to_string(),
         ));
     }
-    let mut stream = response.bytes_stream();
-    let mut body = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(map_reqwest)?;
-        if body.len() + chunk.len() > RESPONSE_BODY_LIMIT {
-            return Err(AppError::Protocol(
-                "the Graph response is too large".to_string(),
-            ));
+    let body = cancel_guard(cancel, async {
+        let mut stream = response.bytes_stream();
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(map_reqwest)?;
+            if body.len() + chunk.len() > RESPONSE_BODY_LIMIT {
+                return Err(AppError::Protocol(
+                    "the Graph response is too large".to_string(),
+                ));
+            }
+            body.extend_from_slice(&chunk);
         }
-        body.extend_from_slice(&chunk);
-    }
+        Ok(body)
+    })
+    .await?;
     serde_json::from_slice(&body)
         .map_err(|_| AppError::Protocol("could not decode Graph response".to_string()))
 }
 
-async fn check_status(response: reqwest::Response) -> AppResult<reqwest::Response> {
+async fn check_status(
+    response: reqwest::Response,
+    cancel: &CancelToken,
+) -> AppResult<reqwest::Response> {
     if response.status().is_success() {
         return Ok(response);
     }
-    Err(error_from_response(response).await)
+    Err(error_from_response(response, cancel).await?)
 }
 
-async fn error_from_response(response: reqwest::Response) -> AppError {
+async fn error_from_response(
+    response: reqwest::Response,
+    cancel: &CancelToken,
+) -> AppResult<AppError> {
     let status = response.status();
     let retry_after_ms = response
         .headers()
@@ -427,7 +498,7 @@ async fn error_from_response(response: reqwest::Response) -> AppError {
             })
     });
 
-    match status {
+    Ok(match status {
         StatusCode::UNAUTHORIZED => AppError::AuthRequired,
         status
             if status == StatusCode::TOO_MANY_REQUESTS
@@ -442,44 +513,53 @@ async fn error_from_response(response: reqwest::Response) -> AppError {
             }
         }
         StatusCode::INSUFFICIENT_STORAGE => AppError::QuotaExceeded,
-        StatusCode::FORBIDDEN => AppError::PermissionDenied(graph_error_detail(response).await),
+        StatusCode::FORBIDDEN => {
+            AppError::PermissionDenied(graph_error_detail(response, cancel).await?)
+        }
         StatusCode::GONE => AppError::ResyncRequired,
-        StatusCode::NOT_FOUND => AppError::NotFound(graph_error_detail(response).await),
-        StatusCode::CONFLICT => AppError::Conflict(graph_error_detail(response).await),
+        StatusCode::NOT_FOUND => AppError::NotFound(graph_error_detail(response, cancel).await?),
+        StatusCode::CONFLICT => AppError::Conflict(graph_error_detail(response, cancel).await?),
         _ => AppError::Protocol(format!(
             "Graph request failed with HTTP {status}: {}",
-            graph_error_detail(response).await
+            graph_error_detail(response, cancel).await?
         )),
-    }
+    })
 }
 
 /// Reads at most [`ERROR_BODY_LIMIT`] bytes of an error body so a large or
 /// garbage response cannot be buffered in full.
 const ERROR_BODY_LIMIT: usize = 4 * 1024;
 
-async fn graph_error_detail(response: reqwest::Response) -> String {
-    let mut stream = response.bytes_stream();
-    let mut body = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let Ok(chunk) = chunk else { break };
-        let remaining = ERROR_BODY_LIMIT.saturating_sub(body.len());
-        if remaining == 0 {
-            break;
+async fn graph_error_detail(
+    response: reqwest::Response,
+    cancel: &CancelToken,
+) -> AppResult<String> {
+    let body = cancel_guard(cancel, async {
+        let mut stream = response.bytes_stream();
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let Ok(chunk) = chunk else { break };
+            let remaining = ERROR_BODY_LIMIT.saturating_sub(body.len());
+            if remaining == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            if body.len() >= ERROR_BODY_LIMIT {
+                break;
+            }
         }
-        body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-        if body.len() >= ERROR_BODY_LIMIT {
-            break;
-        }
-    }
+        Ok(body)
+    })
+    .await?;
     let body = String::from_utf8_lossy(&body);
     let parsed = serde_json::from_str::<GraphErrorEnvelope>(&body).ok();
     if let Some(error) = parsed.and_then(|envelope| envelope.error) {
         let code = error.code.unwrap_or_else(|| "unknown".to_string());
         let message = error.message.unwrap_or_default();
         let detail = format!("{code}: {message}");
-        return truncate(&detail, 300);
+        return Ok(truncate(&detail, 300));
     }
-    truncate(body.trim(), 300)
+    Ok(truncate(body.trim(), 300))
 }
 
 fn truncate(value: &str, max: usize) -> String {

@@ -9,44 +9,20 @@ impl RunDriveApp {
     /// traffic does not compete with session restore; automatic failures stay
     /// silent and retry on the next launch.
     pub(crate) fn start_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
-        let Some(services) = self.services() else {
-            if manual {
-                let generation = self.state.update().generation();
-                self.state
-                    .apply(UiAction::Update(UpdateAction::CheckFailed {
-                        generation,
-                        message: "Updates are only available in packaged builds.".to_string(),
-                    }));
-                cx.notify();
-            }
+        let Some(services) = self.services().filter(|services| services.has_updater()) else {
+            self.fail_update_check(manual, "Updates are only available in packaged builds.", cx);
             return;
         };
-        if !services.has_updater() {
-            if manual {
-                let generation = self.state.update().generation();
-                self.state
-                    .apply(UiAction::Update(UpdateAction::CheckFailed {
-                        generation,
-                        message: "Updates are only available in packaged builds.".to_string(),
-                    }));
-                cx.notify();
-            }
-            return;
-        }
         if !self.state.update().can_check() {
             return;
         }
         // Never let a development build replace itself unless explicitly asked.
         if !self.environment.updates_enabled {
-            if manual {
-                let generation = self.state.update().generation();
-                self.state
-                    .apply(UiAction::Update(UpdateAction::CheckFailed {
-                        generation,
-                        message: "Update checks are disabled in development builds.".to_string(),
-                    }));
-                cx.notify();
-            }
+            self.fail_update_check(
+                manual,
+                "Update checks are disabled in development builds.",
+                cx,
+            );
             return;
         }
 
@@ -77,6 +53,25 @@ impl RunDriveApp {
         });
     }
 
+    fn fail_update_check(&mut self, manual: bool, message: &str, cx: &mut Context<Self>) {
+        if !manual {
+            return;
+        }
+        let channel = self.state.update().channel();
+        self.state
+            .apply(UiAction::Update(UpdateAction::CheckStarted {
+                manual: true,
+                channel,
+            }));
+        let generation = self.state.update().generation();
+        self.state
+            .apply(UiAction::Update(UpdateAction::CheckFailed {
+                generation,
+                message: message.to_string(),
+            }));
+        cx.notify();
+    }
+
     /// Downloads and installs the known release, streaming progress into the UI.
     /// A successful install restarts the app after a short delay.
     pub(crate) fn install_update(&mut self, cx: &mut Context<Self>) {
@@ -90,8 +85,13 @@ impl RunDriveApp {
             return;
         }
         // Replacing the binary restarts the process, so let queued/running
-        // transfers finish instead of silently losing them.
-        if self.state.queue().has_active_transfers() {
+        // transfers finish instead of silently losing them. Query the queue
+        // directly so a stale UI snapshot can never restart mid-transfer.
+        if services
+            .transfers()
+            .iter()
+            .any(|transfer| transfer.state().is_active())
+        {
             self.state
                 .apply(UiAction::Update(UpdateAction::InstallFailed(
                     "Wait for active transfers to finish, or cancel them, before updating."

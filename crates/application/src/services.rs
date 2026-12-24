@@ -2,7 +2,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use rundrive_domain::{
-    Account, AppError, Drive, DriveItem, FolderPage, ItemId, ItemName, Transfer, TransferId,
+    Account, AppError, Drive, DriveItem, FolderPage, ItemId, ItemName, LocalPath, Transfer,
+    TransferId,
 };
 
 use crate::AppResult;
@@ -131,7 +132,7 @@ impl AppServices {
     }
 
     pub async fn sign_in(&self) -> AppResult<Account> {
-        SignIn::new(self.auth.clone(), self.graph.clone(), self.accounts.clone())
+        SignIn::new(self.auth.clone(), self.graph.clone())
             .execute()
             .await
     }
@@ -213,6 +214,10 @@ impl AppServices {
 
     pub fn transfers(&self) -> Vec<Transfer> {
         self.queue.transfers()
+    }
+
+    pub fn has_active_download(&self, destination: &LocalPath) -> bool {
+        self.queue.has_active_download(destination)
     }
 
     pub fn set_paused(&self, paused: bool) {

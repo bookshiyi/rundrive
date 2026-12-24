@@ -227,6 +227,65 @@ fn assert_workspace_kit_override(crate_dir: &str) {
     }
 }
 
+fn mentions_direct_filesystem_io(source: &str) -> bool {
+    source.lines().any(|line| {
+        let code = line.split("//").next().unwrap_or("").trim();
+        if code.contains("std::fs") || code.contains("tokio::fs") {
+            return true;
+        }
+        let is_import = code.starts_with("use std::") || code.starts_with("use tokio::");
+        is_import
+            && code
+                .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+                .any(|token| token == "fs")
+    })
+}
+
+/// Filesystem access belongs to infrastructure adapters; domain and
+/// application sync code must use the ports instead of `std::fs`/`tokio::fs`.
+#[test]
+fn application_and_domain_do_not_touch_the_filesystem_directly() {
+    fn rust_files(dir: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                files.extend(rust_files(&path));
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                files.push(path);
+            }
+        }
+        files
+    }
+
+    for crate_dir in ["domain", "application"] {
+        let src = workspace_root().join("crates").join(crate_dir).join("src");
+        for file in rust_files(&src) {
+            let source = std::fs::read_to_string(&file).unwrap();
+            assert!(
+                !mentions_direct_filesystem_io(&source),
+                "{} must use a port instead of direct filesystem access",
+                file.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn filesystem_scan_ignores_comments_and_catches_grouped_imports() {
+    assert!(!mentions_direct_filesystem_io(
+        "/// never use std::fs here\nfn ok() {}"
+    ));
+    assert!(mentions_direct_filesystem_io("use std::{fs, path::Path};"));
+    assert!(mentions_direct_filesystem_io(
+        "use tokio::{fs::File, sync::Mutex};"
+    ));
+    assert!(mentions_direct_filesystem_io(
+        "let _ = std::fs::read(path);"
+    ));
+}
+
 #[test]
 fn gpui_kit_is_pinned_to_the_wayland_only_feature_set() {
     let root = read_toml(&workspace_root().join("Cargo.toml"));

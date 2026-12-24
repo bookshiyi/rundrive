@@ -1,6 +1,10 @@
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::{Context, Poll, Waker};
 
 use chrono::{DateTime, Utc};
 use rundrive_domain::{DriveItem, ItemId, ItemName, LocalPath, PageToken, Transfer, TransferId};
@@ -100,9 +104,30 @@ pub struct ListChildrenRequest {
     pub page: Option<PageToken>,
 }
 
-/// Cooperative cancellation flag shared with the infrastructure streaming loop.
-#[derive(Debug, Clone, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
+/// Cooperative cancellation handle shared with infrastructure network work.
+///
+/// Clones share one state. Cancelling is idempotent, and [`cancelled`] returns
+/// an executor-agnostic future that wakes promptly when `cancel` is called, so
+/// adapters can abort an in-flight request or body stream without polling.
+///
+/// [`cancelled`]: CancelToken::cancelled
+#[derive(Clone, Default)]
+pub struct CancelToken(Arc<CancelState>);
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: AtomicBool,
+    next_waiter_id: AtomicU64,
+    waiters: Mutex<Vec<(u64, Waker)>>,
+}
+
+impl fmt::Debug for CancelToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("CancelToken")
+            .field(&self.is_cancelled())
+            .finish()
+    }
+}
 
 impl CancelToken {
     pub fn new() -> Self {
@@ -110,11 +135,86 @@ impl CancelToken {
     }
 
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        // Store the flag before taking the waiter lock: a waiter that
+        // registers after this store rechecks the flag under the lock and
+        // resolves immediately instead of missing the wake-up.
+        self.0.cancelled.store(true, Ordering::Release);
+        let waiters = {
+            let mut waiters = self
+                .0
+                .waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *waiters)
+        };
+        for (_, waker) in waiters {
+            waker.wake();
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Resolves immediately when already cancelled, otherwise when `cancel`
+    /// is called. Dropping the future unregisters its waker.
+    pub fn cancelled(&self) -> impl Future<Output = ()> + '_ {
+        CancelWaiter {
+            token: self,
+            waiter_id: None,
+        }
+    }
+}
+
+struct CancelWaiter<'a> {
+    token: &'a CancelToken,
+    waiter_id: Option<u64>,
+}
+
+impl Future for CancelWaiter<'_> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.token.is_cancelled() {
+            return Poll::Ready(());
+        }
+        let waiter_id = match self.waiter_id {
+            Some(id) => id,
+            None => {
+                let id = self.token.0.next_waiter_id.fetch_add(1, Ordering::Relaxed);
+                self.waiter_id = Some(id);
+                id
+            }
+        };
+        let mut waiters = self
+            .token
+            .0
+            .waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Recheck after locking: `cancel` sets the flag before draining the
+        // list, so either we see the flag here or we are in the list it drains.
+        if self.token.is_cancelled() {
+            return Poll::Ready(());
+        }
+        if let Some((_, waker)) = waiters.iter_mut().find(|(id, _)| *id == waiter_id) {
+            if !waker.will_wake(cx.waker()) {
+                *waker = cx.waker().clone();
+            }
+        } else {
+            waiters.push((waiter_id, cx.waker().clone()));
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for CancelWaiter<'_> {
+    fn drop(&mut self) {
+        if let Some(waiter_id) = self.waiter_id
+            && let Ok(mut waiters) = self.token.0.waiters.lock()
+        {
+            waiters.retain(|(id, _)| *id != waiter_id);
+        }
     }
 }
 
@@ -257,6 +357,40 @@ mod tests {
         assert!(!clone.is_cancelled());
         token.cancel();
         assert!(clone.is_cancelled());
+    }
+
+    #[test]
+    fn cancelling_a_token_is_idempotent() {
+        let token = CancelToken::new();
+        token.cancel();
+        token.cancel();
+        assert!(token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn cancelled_future_wakes_when_another_clone_cancels() {
+        let token = CancelToken::new();
+        let canceller = token.clone();
+        let wait = tokio::spawn(async move {
+            canceller.cancelled().await;
+            canceller.is_cancelled()
+        });
+        tokio::task::yield_now().await;
+        token.cancel();
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(1), wait)
+            .await
+            .expect("cancelled future did not wake promptly")
+            .unwrap();
+        assert!(observed);
+    }
+
+    #[tokio::test]
+    async fn cancelled_future_resolves_immediately_for_a_cancelled_token() {
+        let token = CancelToken::new();
+        token.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(1), token.cancelled())
+            .await
+            .expect("an already-cancelled token must resolve immediately");
     }
 
     #[test]

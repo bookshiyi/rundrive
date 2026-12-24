@@ -1,9 +1,9 @@
 use chrono::{DateTime, Utc};
 use rundrive_application::AppResult;
 use rundrive_domain::{
-    AccountId, AppError, ContentHash, DeltaPage, DeltaToken, Drive, DriveItem, DriveQuota,
+    Account, AccountId, AppError, ContentHash, DeltaPage, DeltaToken, Drive, DriveItem, DriveQuota,
     FolderPage, ItemId, ItemKind, ItemName, PageToken, RemoteChange, RemoteItem, RemoteVersion,
-    SyncItemKind, UserProfile,
+    SyncItemKind,
 };
 use serde::Deserialize;
 
@@ -15,11 +15,8 @@ pub struct UserDto {
 }
 
 impl UserDto {
-    pub fn into_domain(self) -> AppResult<UserProfile> {
-        Ok(UserProfile::new(
-            AccountId::new(self.id)?,
-            self.display_name,
-        )?)
+    pub fn into_domain(self) -> AppResult<Account> {
+        Ok(Account::new(AccountId::new(self.id)?, self.display_name)?)
     }
 }
 

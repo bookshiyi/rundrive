@@ -30,8 +30,8 @@ use rundrive_domain::{DriveItem, ItemId, ItemName, LocalPath, TransferId};
 
 use crate::components::files_table::FilesTableDelegate;
 use crate::state::{
-    BrowserAction, PendingDownloads, QueueAction, Screen, SettingsAction, ThemeChoice, UiAction,
-    UiState, UpdateAction,
+    BrowserAction, QueueAction, Screen, SettingsAction, ThemeChoice, UiAction, UiState,
+    UpdateAction,
 };
 
 /// One local file that passed the OneDrive name rules and may be enqueued.
@@ -133,12 +133,8 @@ pub struct RunDriveApp {
     backend: Option<Backend>,
     environment: UiEnvironment,
     window_handle: Option<AnyWindowHandle>,
-    table: Option<Entity<TableState<FilesTableDelegate>>>,
+    table: Entity<TableState<FilesTableDelegate>>,
     search_input: Option<Entity<InputState>>,
-    folder_input: Option<Entity<InputState>>,
-    /// Destinations with a queued/running download, so two transfers never
-    /// share one `.partial` file.
-    pending_downloads: PendingDownloads,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -197,10 +193,8 @@ impl RunDriveApp {
             }),
             environment,
             window_handle: None,
-            table: Some(table),
+            table,
             search_input: Some(search_input),
-            folder_input: None,
-            pending_downloads: PendingDownloads::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -214,10 +208,8 @@ impl RunDriveApp {
             backend: None,
             environment: UiEnvironment::default(),
             window_handle: None,
-            table: Some(table),
+            table,
             search_input: None,
-            folder_input: None,
-            pending_downloads: PendingDownloads::new(),
             _subscriptions: Vec::new(),
         };
         app.sync_table(cx);
@@ -235,10 +227,7 @@ impl RunDriveApp {
 
     #[cfg(test)]
     pub(crate) fn table_row_count(&self, cx: &gpui_kit::App) -> usize {
-        self.table
-            .as_ref()
-            .map(|table| table.read(cx).delegate().items().len())
-            .unwrap_or(0)
+        self.table.read(cx).delegate().items().len()
     }
 
     pub(crate) fn environment(&self) -> &UiEnvironment {
@@ -249,8 +238,8 @@ impl RunDriveApp {
         self.search_input.as_ref()
     }
 
-    pub(crate) fn table(&self) -> Option<&Entity<TableState<FilesTableDelegate>>> {
-        self.table.as_ref()
+    pub(crate) fn table(&self) -> &Entity<TableState<FilesTableDelegate>> {
+        &self.table
     }
 
     /// False in headless tests, where no backend is wired.
@@ -698,7 +687,9 @@ mod tests {
         cx.update(init);
         let mut state = signed_in_state();
         state.apply(UiAction::ShowScreen(Screen::Transfers));
-        state.apply(UiAction::Queue(QueueAction::Refreshed {
+        let session_id = state.session_id();
+        state.apply(UiAction::QueueRefreshed {
+            session_id,
             transfers: vec![],
             status: TransferQueueStatus {
                 manually_paused: false,
@@ -706,7 +697,7 @@ mod tests {
                 running: 0,
                 max_concurrent: 3,
             },
-        }));
+        });
         let (view, cx) =
             cx.add_window_view(|window, cx| RunDriveApp::with_state(state, window, cx));
 
@@ -732,16 +723,17 @@ mod tests {
         cx.update(|window, cx| {
             use gpui_kit::test::TestWindowExt as _;
             view.update(cx, |view, cx| {
-                view.state_mut()
-                    .apply(UiAction::Queue(QueueAction::Refreshed {
-                        transfers: vec![],
-                        status: TransferQueueStatus {
-                            manually_paused: true,
-                            rate_limited_until: None,
-                            running: 0,
-                            max_concurrent: 3,
-                        },
-                    }));
+                let session_id = view.state().session_id();
+                view.state_mut().apply(UiAction::QueueRefreshed {
+                    session_id,
+                    transfers: vec![],
+                    status: TransferQueueStatus {
+                        manually_paused: true,
+                        rate_limited_until: None,
+                        running: 0,
+                        max_concurrent: 3,
+                    },
+                });
                 cx.notify();
             });
             draw_frame(window, cx);
@@ -880,6 +872,24 @@ mod tests {
         assert_eq!(
             view.read_with(cx, |view, _| view.state().screen()),
             Screen::Settings
+        );
+    }
+
+    #[gpui_kit::test]
+    fn manual_update_check_without_an_updater_reports_failure(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(init);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            RunDriveApp::with_state(UiState::signed_out(), window, cx)
+        });
+        view.update(cx, |view, cx| {
+            view.start_update_check(true, cx);
+        });
+        let update = view.read_with(cx, |view, _| view.state().update().clone());
+        assert!(
+            matches!(update.status(), crate::state::UpdateStatus::CheckFailed(message)
+                if message.contains("packaged builds")),
+            "{:?}",
+            update.status()
         );
     }
 

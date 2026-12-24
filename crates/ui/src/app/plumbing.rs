@@ -5,22 +5,6 @@ impl RunDriveApp {
     // Plumbing
     // -----------------------------------------------------------------------
 
-    /// Keeps the destination reservations in step with the queue.
-    pub(super) fn reconcile_pending_downloads(&mut self, action: &UiAction) {
-        match action {
-            UiAction::Queue(QueueAction::Refreshed { transfers, .. }) => {
-                self.pending_downloads.retain_live(transfers);
-            }
-            UiAction::TransferUpdated(transfer) => {
-                if transfer.state().is_terminal() {
-                    self.pending_downloads.release(transfer.id());
-                }
-            }
-            UiAction::SignedOut => self.pending_downloads.clear(),
-            _ => {}
-        }
-    }
-
     pub(super) fn spawn_actions<F>(&mut self, cx: &mut Context<Self>, future: F)
     where
         F: Future<Output = Vec<UiAction>> + Send + 'static,
@@ -64,7 +48,24 @@ impl RunDriveApp {
     }
 
     pub(super) fn apply_ui_action(&mut self, action: UiAction, cx: &mut Context<Self>) {
-        let load_first_page = matches!(action, UiAction::DriveLoaded(_));
+        if matches!(action, UiAction::QueueRefreshRequested) {
+            self.refresh_queue(cx);
+            return;
+        }
+        let current_session = self.state.session_id();
+        let load_first_page = matches!(
+            &action,
+            UiAction::DriveLoaded { session_id, account_id, .. }
+                if *session_id == current_session
+                    && self
+                        .state
+                        .account()
+                        .is_some_and(|account| account.id() == account_id)
+        );
+        let session_ready = matches!(
+            action,
+            UiAction::RestoreFinished(Some(_)) | UiAction::SignInFinished(_)
+        );
         let update_installed = matches!(&action, UiAction::Update(UpdateAction::Installed));
         let saved_channel = match &action {
             UiAction::Settings(SettingsAction::SaveSucceeded { update_channel, .. }) => {
@@ -76,21 +77,43 @@ impl RunDriveApp {
 
         let browser_changed = matches!(
             action,
-            UiAction::Browser(_) | UiAction::DriveLoaded(_) | UiAction::SignedOut
+            UiAction::Browser(_)
+                | UiAction::DriveLoaded { .. }
+                | UiAction::SignedOut
+                | UiAction::SignedOutWithError(_)
         );
         let finished_upload = match &action {
             UiAction::TransferUpdated(transfer) => {
                 transfer.state() == rundrive_domain::TransferState::Done
                     && transfer.direction() == rundrive_domain::TransferDirection::Upload
             }
+            UiAction::QueueRefreshed {
+                session_id,
+                transfers,
+                ..
+            } if *session_id == current_session && self.state.is_signed_in() => {
+                let previous = self.state.queue().transfers();
+                transfers.iter().any(|transfer| {
+                    transfer.state() == rundrive_domain::TransferState::Done
+                        && transfer.direction() == rundrive_domain::TransferDirection::Upload
+                        && !previous.iter().any(|old| {
+                            old.id() == transfer.id()
+                                && old.state() == rundrive_domain::TransferState::Done
+                        })
+                })
+            }
             _ => false,
         };
 
-        self.reconcile_pending_downloads(&action);
         self.state.apply(action);
 
         if browser_changed {
             self.sync_table(cx);
+        }
+        if session_ready {
+            // A reopened window (or a restored session) must show transfers that
+            // were already running in the backend before it appeared.
+            self.refresh_queue(cx);
         }
         if load_first_page && self.state.is_signed_in() {
             self.load_folder(cx);
@@ -113,9 +136,7 @@ impl RunDriveApp {
     }
 
     pub(super) fn sync_table(&mut self, cx: &mut Context<Self>) {
-        let Some(table) = self.table.clone() else {
-            return;
-        };
+        let table = self.table.clone();
         let rows: Vec<DriveItem> = self
             .state
             .browser()

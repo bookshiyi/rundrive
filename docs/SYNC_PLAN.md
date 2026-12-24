@@ -1,7 +1,7 @@
 # RunDrive — sync engine plan
 
-Status: S0 implemented and tested 2026-12-17; S0.5 UI/trigger next
-Last updated: 2026-12-17
+Status: S0 implemented and tested 2026-12-17; governance pass 2026-12-23; review fixes 2026-12-24
+Last updated: 2026-12-24
 
 This document is the executable plan for the independent OneDrive sync engine.
 It is deliberately narrower than the research survey in
@@ -40,9 +40,6 @@ crates/application/src/sync/ports.rs
 
 crates/application/src/sync/engine.rs
     SyncEngine, SyncReport, run_once
-
-crates/domain/src/sync.rs
-    plan_mirror (S0), later plan_sync (S2)
 
 crates/infrastructure/src/graph/{dto,client,endpoints}.rs
     delta DTOs, endpoint builders, GraphClient impl of SyncGateway
@@ -118,8 +115,6 @@ pub struct SyncItem {
     pub revision: String,
     pub size: u64,
     pub mtime: DateTime<Utc>,
-    pub hash: Option<ContentHash>,
-    pub ctag: Option<String>,
     pub deleted: bool,
     pub downloaded_revision: Option<String>,
     pub downloaded_size: Option<u64>,
@@ -147,7 +142,7 @@ A folder is pending when `deleted = false`, `kind = Folder`, and
 - `ItemName` already rejects `/`, `\`, `.`, `..`, control characters, and
   names longer than 255 characters. The sync path builder reuses it.
 
-## 4. SQLite schema (version 4)
+## 4. SQLite schema (version 5)
 
 ```sql
 PRAGMA journal_mode = WAL;
@@ -166,8 +161,6 @@ CREATE TABLE items (
     revision            TEXT NOT NULL,
     size                INTEGER NOT NULL,
     mtime               TEXT NOT NULL,
-    hash                TEXT,
-    ctag                TEXT,
     deleted             INTEGER NOT NULL DEFAULT 0,
     downloaded_revision TEXT,
     downloaded_size     INTEGER,
@@ -186,19 +179,26 @@ CREATE INDEX items_pending_dirs
     ON items(kind, deleted, dir_ready_revision);
 ```
 
-`meta` keys: `delta_link`, `account_id`, and `root_id`. The schema version is
+`meta` keys: `delta_link`, `account_id`, `root_id`, `local_root` (the canonical
+sync root), and an optional `resync_pending` marker. The schema version is
 stored in `PRAGMA user_version` (v1→v2 adds `downloaded_path`, v2→v3 adds
-`downloaded_local_hash`, v3→v4 adds `not_found_count`). Every migration also
-ensures `meta`/`items`/indexes exist. The first run
-binds the database to one account and one root; a different account or root
-clears the items and cursor (local files are untouched) and forces a full
-rescan.
+`downloaded_local_hash`, v3→v4 adds `not_found_count`, v4→v5 removes the
+unused `hash`/`ctag` columns from fresh databases). Every migration also
+ensures `meta`/`items`/indexes exist. The first run binds the database to one
+account, one root, and one canonical local root; a different account, root, or
+local root clears the items and cursor (local files are untouched) and forces a
+full rescan.
 
 Rules:
 
-- `apply_page` runs in one transaction per page. Upsert preserves the
-  `downloaded_*` columns only when `revision` is unchanged; otherwise it clears
-  them so the file is downloaded again.
+- `apply_page` runs in one transaction per page. Upsert keeps the
+  `downloaded_*` baseline across revision changes; the planner schedules a new
+  download because `downloaded_revision != revision`, and the preserved
+  baseline lets overwrite protection distinguish an untouched synced file from
+  a local edit.
+- After a `410` resync completes, `tombstone_unseen` marks live rows that the
+  full enumeration did not return as deleted (local files stay). An initial
+  enumeration never applies this rule.
 - A delete is an `UPDATE ... SET deleted = 1` (insert a tombstone if the item is
   new). The local file is not touched in S0.
 - `save_cursor` is called after each successfully applied page (the stored
@@ -230,9 +230,15 @@ run_once(account_id, root_id, local_root):
         if page.delta_link: store.save_cursor(delta_link); break
         if neither: return Protocol error (do not save a cursor)
     on 410:
-        store.clear_cursor()
+        store.begin_resync()  // clears cursor + durable resync_pending marker
         if this was already a resync: return the error
-        cursor = None; retry the loop once
+        cursor = None; collect seen item ids during the full rescan
+        after the rescan deltaLink:
+            tombstone live rows not seen (local files untouched)
+            store.finish_resync(deltaLink)
+        retry the loop once
+    at run start, if store.resync_pending():
+        clear any saved nextLink and restart the full rescan
 
     items  = store.load_items()
     plan   = plan_mirror(root_id, &items)  // pure, tested
@@ -291,7 +297,7 @@ The backup is kept; S0 never deletes it. A later phase can add a retention rule.
 
 | Failure | Behavior |
 |---|---|
-| `410 Gone` | clear cursor, full rescan once |
+| `410 Gone` | clear cursor, full rescan once; tombstone live rows missing from the rescan (local files kept) |
 | `429` / 5xx | stop this run, keep cursor at the last complete page set, retry later |
 | `401` | propagate `AuthRequired`; the auth layer handles refresh |
 | invalid delta item | skip it with a warning; the page continues (a per-item `last_error` is a follow-up) |
@@ -382,7 +388,11 @@ pub trait SyncStateStore: Send + Sync {
     async fn load_cursor(&self) -> AppResult<Option<DeltaToken>>;
     async fn save_cursor(&self, cursor: &DeltaToken) -> AppResult<()>;
     async fn clear_cursor(&self) -> AppResult<()>;
+    async fn begin_resync(&self) -> AppResult<()>;
+    async fn resync_pending(&self) -> AppResult<bool>;
+    async fn finish_resync(&self, cursor: &DeltaToken) -> AppResult<()>;
     async fn apply_page(&self, page: &DeltaPage, root_id: &ItemId) -> AppResult<()>;
+    async fn tombstone_unseen(&self, seen: &[ItemId]) -> AppResult<u32>;
     async fn load_items(&self) -> AppResult<Vec<SyncItem>>;
     async fn mark_dir_ready_if_revision(
         &self,
@@ -405,6 +415,7 @@ pub trait SyncStateStore: Send + Sync {
 
 #[async_trait]
 pub trait SyncLocalStore: Send + Sync {
+    async fn create_root_dir(&self, path: &Path) -> AppResult<()>;
     async fn create_dir_all(&self, root: &Path, path: &Path) -> AppResult<()>;
     async fn canonicalize(&self, path: &Path) -> AppResult<PathBuf>;
     async fn is_symlink(&self, root: &Path, path: &Path) -> AppResult<bool>;
@@ -484,7 +495,7 @@ correctly and preserves the local file/backup.
 | domain | `DeltaToken` redaction; revision precedence; path cycles/orphans; backup naming; `plan_mirror` ordering |
 | application | fake gateway + in-memory store + tempdir: first sync, incremental, deletion stays local, 410 rescan, cursor after pages, failed download retry, local backup, short body rejected, folder rename, single-flight, local-delete repair, bounded 404 retry/tombstone, repeated cursor, post-commit size mismatch, failed-commit restore, sign-out gate |
 | Graph | wiremock: first delta, nextLink, deltaLink, 410→ResyncRequired, untrusted host/userinfo/path, deleted facet, missing name/id, QuickXorHash mapping, HTTP-date Retry-After |
-| SQLite | migration (v0/v1/v2/v3→v4), upsert preserves/clears downloaded state/path, parent COALESCE, tombstone, orphan parent, oversized-size skip, corrupt-row skip, private file/dir modes, conditional mark, bounded 404 counter |
+| SQLite | migration (v0/v1/v2/v3/v4→v5), upsert preserves the downloaded baseline and parent COALESCE, tombstone, resync marker, orphan parent, oversized-size skip, corrupt-row skip, private file/dir modes, conditional mark, bounded 404 counter |
 | local | cap-std tempdir: create dirs, contained partial commit, backup rename, set mtime, symlink detection/escape, nofollow mtime |
 | app | services wire without a live account |
 
@@ -514,8 +525,8 @@ tokens, URLs, or file contents.
 13. A second concurrent `run_once` returns `Busy` without touching the disk.
 14. A second process cannot open the state database (`flock`); the lock is
     released on drop.
-15. A different account or root clears the rows/cursor and forces a full rescan;
-    the local files remain.
+15. A different account, root, or canonical local root clears the rows/cursor
+    and forces a full rescan; the local files remain.
 16. A non-empty root without the `.rundrive-sync:root` marker is refused.
 17. A numeric-string delta size is accepted.
 18. `cargo test --workspace` and `cargo clippy --workspace --all-targets -D warnings`
@@ -526,8 +537,9 @@ tokens, URLs, or file contents.
 - Whether to store a materialized path for large drives; S0 loads the snapshot
   and derives paths in Rust, which should be measured at 100k items before S1.
 - A crash between the preserve rename and the commit is recovered by restoring
-  the newest `.pre-sync-*` sibling when the destination is missing; a full
-  startup scan for orphaned backups is still future work.
+  the newest exact generated `.pre-sync-<timestamp>[-attempt]` sibling when the
+  destination is missing; a full startup scan for orphaned backups is still
+  future work.
 - Older kernels without `openat2` fall back to cap-std's userspace resolver;
   it is not atomic against a same-directory racer. Current Wayland targets use
   `openat2`. Existing symlink components are refused, but a concurrent swap

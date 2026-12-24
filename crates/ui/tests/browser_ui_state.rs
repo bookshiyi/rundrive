@@ -3,17 +3,15 @@
 //! These exercise the view model without GPUI, a window, or a network. They are
 //! written before the reducer exists so the failures are meaningful.
 
-use std::path::PathBuf;
-
 use chrono::{TimeZone, Utc};
 use rundrive_application::{TransferQueueStatus, UpdateChannel};
 use rundrive_domain::{
-    Account, AccountId, Drive, DriveItem, DriveQuota, ItemId, ItemName, LocalPath, PageToken,
-    Transfer, TransferDirection, TransferId, TransferState,
+    Account, AccountId, Drive, DriveItem, DriveQuota, ItemId, ItemName, PageToken, Transfer,
+    TransferDirection, TransferId, TransferState,
 };
 use rundrive_ui::state::{
-    BrowserAction, BrowserState, FolderStatus, PendingDownloads, QueueAction, QueueState, Screen,
-    SettingsAction, SettingsState, ThemeChoice, UiAction, UiState,
+    BrowserAction, BrowserState, FolderStatus, QueueAction, QueueState, Screen, SettingsAction,
+    SettingsState, ThemeChoice, UiAction, UiState,
 };
 
 fn item_id(raw: &str) -> ItemId {
@@ -556,75 +554,6 @@ fn search_without_matches_keeps_the_items_and_reports_no_matches() {
 }
 
 // ---------------------------------------------------------------------------
-// Download destinations
-// ---------------------------------------------------------------------------
-
-fn destination(raw: &str) -> LocalPath {
-    LocalPath::new(PathBuf::from(raw)).unwrap()
-}
-
-#[test]
-fn a_second_download_to_the_same_destination_is_rejected_until_the_first_finishes() {
-    let mut pending = PendingDownloads::new();
-    let path = destination("/tmp/report.pdf");
-    let first = TransferId::new("download-1").unwrap();
-    let second = TransferId::new("download-2").unwrap();
-
-    assert!(pending.is_empty());
-    assert!(pending.reserve(&path, first.clone()));
-    assert!(pending.contains(&path));
-    assert_eq!(pending.len(), 1);
-
-    assert!(
-        !pending.reserve(&path, second),
-        "two downloads must not share one destination/partial file"
-    );
-    assert_eq!(pending.len(), 1);
-
-    pending.release(&first);
-    assert!(!pending.contains(&path));
-    assert!(pending.reserve(&path, TransferId::new("download-3").unwrap()));
-}
-
-#[test]
-fn pending_destinations_are_reconciled_with_the_authoritative_queue() {
-    let mut pending = PendingDownloads::new();
-    let running = TransferId::new("download-1").unwrap();
-    let finished = TransferId::new("download-2").unwrap();
-    pending.reserve(&destination("/tmp/a.bin"), running.clone());
-    pending.reserve(&destination("/tmp/b.bin"), finished.clone());
-
-    let mut live = Transfer::new(
-        running.clone(),
-        TransferDirection::Download,
-        None,
-        ItemName::new("a.bin").unwrap(),
-        10,
-    );
-    live.start().unwrap();
-    live.advance(5).unwrap();
-    let mut done = Transfer::new(
-        finished.clone(),
-        TransferDirection::Download,
-        None,
-        ItemName::new("b.bin").unwrap(),
-        10,
-    );
-    done.start().unwrap();
-    done.complete().unwrap();
-    pending.retain_live(&[live, done]);
-
-    // `download-2` is terminal in the authoritative queue, so its destination
-    // frees up.
-    assert_eq!(pending.len(), 1);
-    assert!(pending.contains(&destination("/tmp/a.bin")));
-    assert!(!pending.contains(&destination("/tmp/b.bin")));
-
-    pending.clear();
-    assert!(pending.is_empty());
-}
-
-// ---------------------------------------------------------------------------
 // Shell: collapsible sidebar
 // ---------------------------------------------------------------------------
 
@@ -647,7 +576,12 @@ fn toggling_the_sidebar_collapses_and_expands_it() {
 fn collapsing_the_sidebar_preserves_navigation_and_browser_state() {
     let mut state = UiState::new();
     state.apply(UiAction::RestoreFinished(Some(account())));
-    state.apply(UiAction::DriveLoaded(drive()));
+    let session_id = state.session_id();
+    state.apply(UiAction::DriveLoaded {
+        session_id,
+        account_id: account().id().clone(),
+        drive: drive(),
+    });
     let generation = state.browser().generation();
     state.apply(UiAction::Browser(BrowserAction::LoadSucceeded {
         generation,
@@ -884,7 +818,12 @@ fn resuming_manually_never_clears_an_active_rate_limit() {
 fn screens_switch_without_losing_browser_state() {
     let mut state = UiState::new();
     state.apply(UiAction::RestoreFinished(Some(account())));
-    state.apply(UiAction::DriveLoaded(drive()));
+    let session_id = state.session_id();
+    state.apply(UiAction::DriveLoaded {
+        session_id,
+        account_id: account().id().clone(),
+        drive: drive(),
+    });
     let generation = state.browser().generation();
     state.apply(UiAction::Browser(BrowserAction::LoadSucceeded {
         generation,
@@ -904,7 +843,12 @@ fn screens_switch_without_losing_browser_state() {
 fn signing_out_resets_the_browser_queue_and_screen() {
     let mut state = UiState::new();
     state.apply(UiAction::RestoreFinished(Some(account())));
-    state.apply(UiAction::DriveLoaded(drive()));
+    let session_id = state.session_id();
+    state.apply(UiAction::DriveLoaded {
+        session_id,
+        account_id: account().id().clone(),
+        drive: drive(),
+    });
     let generation = state.browser().generation();
     state.apply(UiAction::Browser(BrowserAction::LoadSucceeded {
         generation,
@@ -931,7 +875,12 @@ fn signing_out_resets_the_browser_queue_and_screen() {
 fn loading_the_drive_seeds_the_browser_root() {
     let mut state = UiState::new();
     state.apply(UiAction::RestoreFinished(Some(account())));
-    state.apply(UiAction::DriveLoaded(drive()));
+    let session_id = state.session_id();
+    state.apply(UiAction::DriveLoaded {
+        session_id,
+        account_id: account().id().clone(),
+        drive: drive(),
+    });
 
     assert!(state.browser().has_drive());
     assert_eq!(state.browser().root_item_id(), Some(&item_id("root-1")));
@@ -942,7 +891,12 @@ fn loading_the_drive_seeds_the_browser_root() {
 fn a_failed_browser_load_while_signed_in_stays_in_the_shell() {
     let mut state = UiState::new();
     state.apply(UiAction::RestoreFinished(Some(account())));
-    state.apply(UiAction::DriveLoaded(drive()));
+    let session_id = state.session_id();
+    state.apply(UiAction::DriveLoaded {
+        session_id,
+        account_id: account().id().clone(),
+        drive: drive(),
+    });
     let generation = state.browser().generation();
     state.apply(UiAction::Browser(BrowserAction::LoadFailed {
         generation,
@@ -1213,10 +1167,11 @@ fn a_signed_out_ui_ignores_late_transfer_events_and_queue_refreshes() {
         TransferState::Cancelled,
         10,
     )));
-    state.apply(UiAction::Queue(QueueAction::Refreshed {
+    state.apply(UiAction::QueueRefreshed {
+        session_id: state.session_id(),
         transfers: vec![transfer(TransferState::Cancelled, 10)],
         status: queue_status(),
-    }));
+    });
 
     assert!(state.queue().transfers().is_empty());
     assert!(!state.is_signed_in());

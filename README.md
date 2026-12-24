@@ -110,7 +110,11 @@ Release artifacts for both architectures:
 
 Arch Linux users can also install the `rundrive-bin` package from the AUR. The
 release workflow publishes it automatically when the repository secrets
-`AUR_USERNAME`, `AUR_EMAIL`, and `AUR_SSH_PRIVATE_KEY` are configured.
+`AUR_USERNAME`, `AUR_EMAIL`, `AUR_SSH_PRIVATE_KEY`, and `AUR_KNOWN_HOSTS` are
+configured; it skips with a notice when `AUR_SSH_PRIVATE_KEY` is empty. When a
+key is configured, `AUR_KNOWN_HOSTS` is required and must pin the AUR SSH host
+key (for example the output of `ssh-keyscan aur.archlinux.org`); publishing
+fails closed instead of scanning the host at publish time.
 
 Nightly builds are rolling pre-releases at the fixed `nightly` tag. They contain
 only the x86_64/aarch64 tar.gz archives used by the in-app updater, `SHA256SUMS`,
