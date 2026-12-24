@@ -86,6 +86,7 @@ TARBALL_FILES = (
     "INSTALL.txt",
     "README.md",
     "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
 )
 
 # (source key, path inside package root, octal mode)
@@ -95,6 +96,7 @@ PACKAGE_LAYOUT = (
     ("icon", "usr/share/icons/hicolor/256x256/apps/rundrive.png", 0o644),
     ("readme", "usr/share/doc/rundrive/README.md", 0o644),
     ("license", "usr/share/doc/rundrive/LICENSE", 0o644),
+    ("notices", "usr/share/doc/rundrive/THIRD_PARTY_NOTICES.md", 0o644),
     ("install", "usr/share/doc/rundrive/INSTALL.txt", 0o644),
 )
 

@@ -34,6 +34,13 @@ Requirements
   * xdg-desktop-portal plus a desktop portal backend (native file dialogs; zenity or kdialog also work)
   * Secret Service (gnome-keyring, KWallet, or the desktop secret portal)
 
+Third-party notices
+-------------------
+  * RunDrive bundles CPUI (cpui, cpui-desktop), licensed under the Apache
+    License 2.0. Its attribution and license text are in
+    THIRD_PARTY_NOTICES.md (installed under /usr/share/doc/rundrive/ on
+    packaged installs).
+
 Where files go
 --------------
   * Configuration: ~/.config/rundrive/

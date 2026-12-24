@@ -437,8 +437,9 @@ Development is test-driven: write a failing test first, implement the smallest c
   the closed-sink state machine.
 - UI: pure reducer tests plus headless CPUI smoke tests via `cpui-test`. Do not
   pixel-test by default.
-- Architecture fitness tests assert crate dependency direction and the CPUI-only
-  UI boundary (no GPUI dependencies).
+- Architecture fitness tests assert crate dependency direction, the CPUI-only
+  UI boundary (`cpui`/`cpui-desktop` only in `ui`), and that no GPUI/GPUI Kit or
+  `ksni` dependencies remain in any manifest.
 - Async tests: `#[tokio::test]`.
 - Optional manual integration test against a real personal OneDrive account,
   ignored by default. Never commit tokens.

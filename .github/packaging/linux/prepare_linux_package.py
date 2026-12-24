@@ -41,6 +41,7 @@ def prepare_nfpm(
         "icon": ROOT / ".github/packaging/linux/rundrive.png",
         "readme": ROOT / "README.md",
         "license": ROOT / "LICENSE",
+        "notices": ROOT / "THIRD_PARTY_NOTICES.md",
         "install": ROOT / ".github/packaging/linux/INSTALL.txt",
     }
     root = stage / "pkgroot"
@@ -85,6 +86,7 @@ def prepare_appdir(binary: Path, stage: Path) -> None:
         "icon": ROOT / ".github/packaging/linux/rundrive.png",
         "readme": ROOT / "README.md",
         "license": ROOT / "LICENSE",
+        "notices": ROOT / "THIRD_PARTY_NOTICES.md",
         "install": ROOT / ".github/packaging/linux/INSTALL.txt",
     }
     copy_layout(source_map, appdir)

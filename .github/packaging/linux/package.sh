@@ -58,7 +58,7 @@ stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 
 install -m 0755 "$binary" "$stage/rundrive"
-install -m 0644 README.md LICENSE .github/packaging/linux/INSTALL.txt "$stage/"
+install -m 0644 README.md LICENSE THIRD_PARTY_NOTICES.md .github/packaging/linux/INSTALL.txt "$stage/"
 install -m 0644 .github/packaging/linux/rundrive.desktop "$stage/"
 install -m 0644 .github/packaging/linux/rundrive.png "$stage/"
 

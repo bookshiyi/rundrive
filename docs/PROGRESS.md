@@ -22,6 +22,21 @@ This is the current status. The phase-by-phase TDD/change log is archived in
 - [ ] Phase 3: CPUI tests, architecture/CI/packaging/docs
 - [ ] Phase 4: full verification and live GUI smoke check
 
+## CPUI Phase 3 support (2026-12-25)
+
+- `crates/app/tests/architecture.rs` now guards the CPUI boundary: the workspace
+  pins `cpui`, `cpui-desktop`, and `cpui-test` to 0.4.3; `crates/ui` inherits
+  them via `{ workspace = true }`; `app` keeps CPUI types behind the
+  `rundrive_ui` launch entry; and every workspace manifest is scanned for
+  residual `gpui`/`gpui-kit`/`ksni` dependencies. The retired Wayland-only
+  feature assertion is removed (CPUI supports Wayland and X11).
+- Added `THIRD_PARTY_NOTICES.md` with CPUI's Apache-2.0 NOTICE and LICENSE, and
+  shipped it in the Linux tar.gz, deb/rpm/Arch/AppImage layouts, and AUR
+  PKGBUILD.
+- Packaging tests: 31 passed
+  (`python3 -m unittest discover -s .github/packaging/tests -v`). Cargo
+  architecture tests are rerun once the Phase 1 manifest/source rewrites land.
+
 ## Checklist
 
 - [x] Phase 0: Wayland-only `gpui-kit` spike; no X11 backend; file dialog API; `oo7` smoke test

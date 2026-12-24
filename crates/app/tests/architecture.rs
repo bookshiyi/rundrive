@@ -99,7 +99,7 @@ fn domain_stays_pure() {
             "serde_json",
             "reqwest",
             "tokio",
-            "gpui-kit",
+            "cpui",
             "rusqlite",
         ],
     );
@@ -119,12 +119,7 @@ fn application_depends_on_ports_not_implementations() {
     );
     assert_absent(
         "application",
-        &[
-            "rundrive-infrastructure",
-            "rundrive-ui",
-            "gpui-kit",
-            "rusqlite",
-        ],
+        &["rundrive-infrastructure", "rundrive-ui", "cpui", "rusqlite"],
     );
 }
 
@@ -132,7 +127,7 @@ fn application_depends_on_ports_not_implementations() {
 fn infrastructure_never_depends_on_the_ui() {
     let dependencies = dependency_names(&manifest("infrastructure"));
     assert!(dependencies.contains("rundrive-application"));
-    assert_absent("infrastructure", &["rundrive-ui", "gpui-kit"]);
+    assert_absent("infrastructure", &["rundrive-ui", "cpui", "gpui"]);
 }
 
 #[test]
@@ -145,7 +140,9 @@ fn ui_never_reaches_past_the_application_facade() {
             "chrono",
             "tracing",
             "tokio",
-            "gpui-kit",
+            "cpui",
+            "cpui-desktop",
+            "open",
         ],
     );
     assert_absent(
@@ -155,6 +152,8 @@ fn ui_never_reaches_past_the_application_facade() {
             "reqwest",
             "oauth2",
             "oo7",
+            "gpui",
+            "gpui-kit",
             "ksni",
             "self_update",
             "rusqlite",
@@ -172,20 +171,17 @@ fn only_the_composition_root_wires_every_layer() {
             "rundrive-infrastructure",
             "rundrive-ui",
             "directories",
-            "ksni",
             "tokio",
             "tracing",
-            "gpui-kit",
         ],
     );
+    assert_absent("app", &["gpui", "gpui-kit", "ksni", "cpui"]);
 }
 
-/// Every declaration of `gpui-kit` outside the workspace table must be
-/// `{ workspace = true }` plus optional non-x11 features (the UI dev-dep adds
-/// `test-support`). A plain version string would re-enable default features
-/// (in 1.x that includes `x11`). The `gpui-pre` feature name is retained and
-/// selects the official GPUI backend.
-fn assert_workspace_kit_override(crate_dir: &str) {
+/// Every declaration of a CPUI crate outside the workspace table must inherit
+/// it with `{ workspace = true }`. CPUI supports both Wayland and X11, so no
+/// x11/wayland feature restriction is enforced (Wayland-only is retired).
+fn assert_cpui_workspace_override(crate_dir: &str) {
     let manifest = manifest(crate_dir);
     let mut tables = vec![
         manifest.get("dependencies"),
@@ -200,31 +196,43 @@ fn assert_workspace_kit_override(crate_dir: &str) {
         }
     }
     for table in tables.into_iter().flatten() {
-        let Some(kit) = table.get("gpui-kit") else {
-            continue;
-        };
-        let kit = kit.as_table().unwrap_or_else(|| {
-            panic!("{crate_dir} must declare gpui-kit as {{ workspace = true }}, not a version")
-        });
-        assert_eq!(
-            kit.get("workspace").and_then(toml::Value::as_bool),
-            Some(true),
-            "{crate_dir} must inherit gpui-kit from the workspace"
-        );
-        assert_ne!(
-            kit.get("default-features").and_then(toml::Value::as_bool),
-            Some(true),
-            "{crate_dir} must not re-enable gpui-kit default features"
-        );
-        if let Some(features) = kit.get("features").and_then(toml::Value::as_array) {
-            assert!(
-                !features
-                    .iter()
-                    .any(|feature| feature.as_str() == Some("x11")),
-                "{crate_dir} must not add the gpui-kit x11 feature"
+        for name in ["cpui", "cpui-desktop", "cpui-test"] {
+            let Some(cpui) = table.get(name) else {
+                continue;
+            };
+            let cpui = cpui.as_table().unwrap_or_else(|| {
+                panic!("{crate_dir} must declare {name} as {{ workspace = true }}, not a version")
+            });
+            assert_eq!(
+                cpui.get("workspace").and_then(toml::Value::as_bool),
+                Some(true),
+                "{crate_dir} must inherit {name} from the workspace"
             );
         }
     }
+}
+
+fn all_manifests() -> Vec<PathBuf> {
+    fn collect(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let name = entry.file_name();
+            if name == "target" || name == ".git" {
+                continue;
+            }
+            if path.is_dir() {
+                collect(&path, found);
+            } else if name == "Cargo.toml" {
+                found.push(path);
+            }
+        }
+    }
+
+    let mut found = Vec::new();
+    collect(&workspace_root(), &mut found);
+    found.sort();
+    found
 }
 
 fn mentions_direct_filesystem_io(source: &str) -> bool {
@@ -287,37 +295,73 @@ fn filesystem_scan_ignores_comments_and_catches_grouped_imports() {
 }
 
 #[test]
-fn gpui_kit_is_pinned_to_the_wayland_only_feature_set() {
+fn cpui_is_pinned_in_the_workspace_and_only_ui_depends_on_it() {
     let root = read_toml(&workspace_root().join("Cargo.toml"));
-    let kit = root
+    let dependencies = root
         .get("workspace")
         .and_then(|workspace| workspace.get("dependencies"))
-        .and_then(|dependencies| dependencies.get("gpui-kit"))
-        .expect("gpui-kit is declared in the workspace manifest");
-    assert_eq!(
-        kit.get("default-features").and_then(toml::Value::as_bool),
-        Some(false)
-    );
-    let features: Vec<&str> = kit
-        .get("features")
-        .and_then(toml::Value::as_array)
-        .expect("gpui-kit features are declared")
-        .iter()
-        .filter_map(toml::Value::as_str)
-        .collect();
-    for feature in ["gpui-pre", "component", "assets"] {
+        .and_then(toml::Value::as_table)
+        .expect("workspace dependencies are declared");
+    for forbidden in ["gpui", "gpui-kit", "ksni"] {
         assert!(
-            features.contains(&feature),
-            "gpui-kit must enable {feature}"
+            !dependencies.contains_key(forbidden),
+            "workspace must not declare {forbidden}"
         );
     }
-    assert!(
-        !features.contains(&"x11"),
-        "RunDrive is Wayland-only; gpui-kit must not enable x11"
-    );
+    for name in ["cpui", "cpui-desktop", "cpui-test"] {
+        let value = dependencies
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} is declared in the workspace manifest"));
+        let version = value
+            .as_str()
+            .or_else(|| value.get("version").and_then(toml::Value::as_str))
+            .unwrap_or_else(|| panic!("{name} must declare an explicit workspace version"));
+        assert_eq!(version, "0.4.3", "{name} must be pinned to CPUI 0.4.3");
+    }
 
-    for crate_dir in ["ui", "app"] {
-        assert_workspace_kit_override(crate_dir);
+    let ui = manifest("ui");
+    for (table_name, name) in [
+        ("dependencies", "cpui"),
+        ("dependencies", "cpui-desktop"),
+        ("dev-dependencies", "cpui-test"),
+    ] {
+        assert!(
+            ui.get(table_name)
+                .and_then(|table| table.get(name))
+                .is_some(),
+            "crates/ui must declare {name} in [{table_name}]"
+        );
+    }
+    assert_cpui_workspace_override("ui");
+}
+
+#[test]
+fn no_gpui_or_gpui_kit_remains_in_any_manifest() {
+    let manifests = all_manifests();
+    assert!(!manifests.is_empty());
+    for path in manifests {
+        let parsed = read_toml(&path);
+        let dependencies = all_dependency_names(&parsed);
+        for forbidden in ["gpui", "gpui-kit", "ksni"] {
+            assert!(
+                !dependencies.contains(forbidden),
+                "{} must not depend on {forbidden}, even in tests or target tables",
+                path.display()
+            );
+        }
+        if let Some(workspace_dependencies) = parsed
+            .get("workspace")
+            .and_then(|workspace| workspace.get("dependencies"))
+        {
+            let names = table_names(Some(workspace_dependencies));
+            for forbidden in ["gpui", "gpui-kit", "ksni"] {
+                assert!(
+                    !names.contains(forbidden),
+                    "{} workspace dependencies must not declare {forbidden}",
+                    path.display()
+                );
+            }
+        }
     }
 }
 

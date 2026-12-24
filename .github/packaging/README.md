@@ -84,7 +84,7 @@ Release。如果配置了 `AUR_SSH_PRIVATE_KEY` 但缺少 `AUR_KNOWN_HOSTS`，�
 使用这些文件的 workflow：
 
 - `.github/workflows/integrity.yml`：fmt + 打包脚本测试 + clippy + doc + test
-  + Wayland feature 检查
+  + CPUI dependency 检查
 - `.github/workflows/build.yml`：Linux x86_64/aarch64 构建；release 时打包
   所有 Linux 格式
 - `.github/workflows/ci.yml`：分支/PR 验证（integrity 与多架构 build 并行）

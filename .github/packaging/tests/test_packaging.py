@@ -61,6 +61,15 @@ class MetadataCliTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("usage:", result.stderr)
 
+    def test_third_party_notices_cover_cpui_and_ship_in_packages(self) -> None:
+        notices = (ROOT / "THIRD_PARTY_NOTICES.md").read_text()
+        self.assertIn("CPUI", notices)
+        self.assertIn("Apache License", notices)
+        self.assertIn("DEEIX AI", notices)
+        self.assertIn("THIRD_PARTY_NOTICES.md", metadata.TARBALL_FILES)
+        kinds = {kind for kind, _path, _mode in metadata.PACKAGE_LAYOUT}
+        self.assertIn("notices", kinds)
+
 
 class GenPkgbuildTests(unittest.TestCase):
     def test_generates_pkgbuild_and_srcinfo_for_both_arches(self) -> None:
@@ -101,6 +110,7 @@ class GenPkgbuildTests(unittest.TestCase):
             self.assertIn(f"sha256sums_aarch64=('{aarch64_sha}')", pkgbuild)
             self.assertIn('$srcdir/rundrive.png', pkgbuild)
             self.assertIn('$srcdir/LICENSE', pkgbuild)
+            self.assertIn('$srcdir/THIRD_PARTY_NOTICES.md', pkgbuild)
             for dep in metadata.PACKAGE_DEPENDS["archlinux"]:
                 self.assertIn(f"'{dep}'", pkgbuild)
             for opt in metadata.AUR_OPTDEPENDS:
@@ -406,6 +416,7 @@ class PackageScriptTests(unittest.TestCase):
                     "INSTALL.txt",
                     "LICENSE",
                     "README.md",
+                    "THIRD_PARTY_NOTICES.md",
                     "rundrive",
                     "rundrive.desktop",
                     "rundrive.png",
@@ -490,6 +501,9 @@ class PackageScriptTests(unittest.TestCase):
             config = config_copy.read_text()
             self.assertIn('version: "1.2.3"', config)
             self.assertIn("arch: amd64", config)
+            self.assertIn(
+                "usr/share/doc/rundrive/THIRD_PARTY_NOTICES.md", config
+            )
             for deps in metadata.PACKAGE_DEPENDS.values():
                 for dep in deps:
                     self.assertIn(f"- {dep}", config)

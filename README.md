@@ -139,8 +139,8 @@ git push origin v0.1.0
 
 Tarballs are named after the target triple, for example
 `rundrive-x86_64-unknown-linux-gnu.tar.gz`, and contain the binary, a
-`.desktop` file, the application icon, `INSTALL.txt`, `README.md`, and
-`LICENSE`. Verify downloads with `SHA256SUMS` or:
+`.desktop` file, the application icon, `INSTALL.txt`, `README.md`, `LICENSE`,
+and `THIRD_PARTY_NOTICES.md`. Verify downloads with `SHA256SUMS` or:
 
 ```bash
 gh attestation verify rundrive-x86_64-unknown-linux-gnu.tar.gz --repo bookshiyi/rundrive
@@ -167,4 +167,5 @@ cargo test --workspace --all-targets --locked   # includes the crate-boundary te
 
 ## License
 
-MIT. See `LICENSE`.
+MIT. See `LICENSE`. Third-party component attribution and license text (including
+CPUI's Apache-2.0 notice) are in `THIRD_PARTY_NOTICES.md`.
