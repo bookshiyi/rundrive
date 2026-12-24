@@ -16,7 +16,7 @@ This is the current status. The phase-by-phase TDD/change log is archived in
 
 - [x] CPUI migration plan written: `docs/CPUI_MIGRATION_PLAN.md`; AGENTS.md and GOAL.md updated to the CPUI stack
 - [ ] Phase 0A: verified CPUI 0.4.3 integration notes (`docs/cpui-integration.md`) — subagent running
-- [ ] Phase 0B: UI behavior / 16-test parity checklist (`docs/CPUI_UI_PARITY_CHECKLIST.md`) — subagent running
+- [x] Phase 0B: UI behavior / 16-test parity checklist (`docs/CPUI_UI_PARITY_CHECKLIST.md`) — 69 behavior items, 16 GPUI tests mapped, 84 pure UI tests retained
 - [ ] Phase 1: dependencies + CPUI app shell + async bridge + tray + dialogs + theme
 - [ ] Phase 2: views and components rewritten for CPUI
 - [ ] Phase 3: CPUI tests, architecture/CI/packaging/docs
