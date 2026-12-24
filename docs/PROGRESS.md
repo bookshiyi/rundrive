@@ -17,10 +17,10 @@ This is the current status. The phase-by-phase TDD/change log is archived in
 - [x] CPUI migration plan written: `docs/CPUI_MIGRATION_PLAN.md`; AGENTS.md and GOAL.md updated to the CPUI stack
 - [x] Phase 0A: verified CPUI 0.4.3 integration notes (`docs/cpui-integration.md`) — probe compiled and 10 cpui-test tests passed; no URL API, file dialog/tray gaps documented
 - [x] Phase 0B: UI behavior / 16-test parity checklist (`docs/CPUI_UI_PARITY_CHECKLIST.md`) — 69 behavior items, 16 GPUI tests mapped, 84 pure UI tests retained
-- [ ] Phase 1: dependencies + CPUI app shell + async bridge + tray + dialogs + theme
-- [ ] Phase 2: views and components rewritten for CPUI
-- [ ] Phase 3: CPUI tests, architecture/CI/packaging/docs
-- [ ] Phase 4: full verification and live GUI smoke check
+- [x] Phase 1: dependencies + CPUI app shell + async bridge + tray + dialogs + theme
+- [x] Phase 2: views and components rewritten for CPUI
+- [x] Phase 3: CPUI tests, architecture/CI/packaging/docs
+- [x] Phase 4: full verification and live GUI smoke check (CPUI window rendered real signed-in shell; tray SNI registered; Quit menu exited cleanly; dialogs/theme/transfer controls covered by headless CPUI tests)
 
 ## CPUI Phase 3 support (2026-12-25)
 
@@ -81,7 +81,7 @@ This is the current status. The phase-by-phase TDD/change log is archived in
   chunk is retried in place, so the session and its committed bytes survive.
 - Settings: theme and update channel. The Microsoft registration is compiled into the binary
   from `config/app.toml`; users do not configure a client id.
-- Tray (`ksni`): show/focus and quit. Missing StatusNotifier host falls back to
+- Tray (`cpui-desktop`): show/focus and quit. Missing StatusNotifier host falls back to
   closing the window and quitting.
 - In-app updates: static `latest.json` (stable + rolling `nightly` channel),
   SHA-256 verification, exact-version install, binary replacement, restart. No
@@ -104,10 +104,10 @@ This is the current status. The phase-by-phase TDD/change log is archived in
 ## Workspace
 
 ```text
-crates/domain          pure models and state machines; no serde/reqwest/tokio/gpui
+crates/domain          pure models and state machines; no serde/reqwest/tokio/cpui
 crates/application     ports, use cases, transfer queue, AppServices facade
 crates/infrastructure  Graph, OAuth, keyring, HTTP, filesystem, updates
-crates/ui              GPUI Kit views and pure reducers
+crates/ui              CPUI views and pure reducers
 crates/app             composition root and main()
 ```
 
@@ -131,26 +131,36 @@ cargo fmt --all -- --check                              # exit 0
 cargo check --workspace --all-targets --locked          # Finished
 cargo clippy --workspace --all-targets --locked -D warnings  # Finished
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked  # Finished
-cargo test --workspace --all-targets --locked           # 443 passed, 0 failed, 1 ignored
-python3 -m unittest discover -s .github/packaging/tests -v  # 30 passed
+cargo test --workspace --all-targets --locked           # 466 passed, 0 failed, 1 ignored
+python3 -m unittest discover -s .github/packaging/tests -v  # 31 passed
 cargo build -p rundrive --locked                        # Finished
-ldd target/debug/rundrive | grep -i x11                  # no output
+cargo tree -i cpui --locked                             # cpui 0.4.3 present
+! cargo tree -i gpui --locked                           # gpui gone
 ```
 
-Test breakdown: app 13 (4 unit + 9 architecture), application 114 (9 unit +
+Test breakdown: app 14 (4 unit + 10 architecture), application 114 (9 unit +
 48 sync + 21 queue + 36 use-case), domain 49 (35 unit + 14 integration),
-infrastructure 167 passed + 1 ignored, ui 100 (48 unit + 52 reducer); packaging
-scripts 30.
+infrastructure 167 passed + 1 ignored, ui 122 (70 unit + 52 reducer); packaging
+scripts 31. Total: 466 passed, 0 failed, 1 ignored.
 
-Wayland:
+Linux desktop (Wayland and X11 via CPUI):
 
 ```text
 XDG_SESSION_TYPE=wayland
-cargo tree -i x11rb    # not in the graph
-cargo tree -i x11-dl   # not in the graph
+cargo tree -i cpui     # cpui 0.4.3 present (cpui-desktop/cpui-test)
+cargo tree -i gpui     # package not found
 timeout 8 ./target/debug/rundrive
-# tray started, Intel Vulkan adapter selected, Wayland window created
+# CPUI window created; see Phase 4 smoke note
 ```
+
+CPUI live smoke (2026-12-25, Plasma Wayland): the window rendered the real
+signed-in shell (sidebar, toolbar, file table with 21 items, status bar) at
+1120x760. The tray registered as
+`org.kde.StatusNotifierItem-<pid>-1` with tooltip `RunDrive` and menu
+`Show RunDrive` / separator / `Quit`; invoking the D-Bus `Quit` menu event
+exited with status 0. A second concurrent RunDrive instance logs the expected
+sync-state flock warning and disables the sync engine; normal single-instance
+runs are unaffected.
 
 The only ignored test is the live Secret Service round-trip; run it with a
 keyring daemon via
@@ -166,19 +176,19 @@ keyring daemon via
   exponential backoff or jitter.
 - Download follows reqwest redirects and accepts direct `200` and `302`
   pre-authenticated responses; no separate 2027 migration path is exercised.
-- `gpui-kit` emits a harmless placeholder-font warning; the theme resolves to an
-  installed system font.
-- `cargo tree` under the test profile shows `test-support` due to
-  dev-dependency feature unification; release builds do not enable it.
+- CPUI renders on the CPU and needs no GPU driver; Linux builds use both the
+  Wayland and X11 backends supported by CPUI.
+- `cpui-test` is a dev-dependency; release builds do not include it.
 - The public client registration is compiled from `config/app.toml`; there is no
   runtime client-id override or user-facing registration step.
-- The tray uses the freedesktop `folder` icon name, not a bundled asset.
-- Pagination is button-driven: the virtualised table can call its delegate
-  during the app entity's render, where a re-entrant `Entity::update` would
-  borrow-conflict.
+- The tray and window icon use the embedded RunDrive PNG bitmap.
+- Pagination is button-driven; CPUI's virtualised table has no built-in
+  paging, so the explicit "Load more" action remains.
 - Search filters loaded pages client-side; it does not query Graph.
-- The `cx.on_window_closed` subscription is deliberately leaked so it outlives
-  the startup closure; it is one small subscription.
+- The CPUI file dialog reports `Unavailable` without an error detail string;
+  RunDrive shows a generic "system file dialog is unavailable" banner.
+- CPUI has no URL-opening API, so release notes use the existing `open` crate
+  (`open::that`).
 - The update install path replaces the running binary, so a real packaged-archive
   install remains a manual check. No tag has been pushed, so the release
   workflow (checkout, packaging, manifest, digest verification) has not run
@@ -190,8 +200,8 @@ keyring daemon via
   `ssh-keyscan` fallback. Nightly publishes `rundrive-nightly-bin`; stable
   `rundrive-bin` publishes only from pushed `v*` tags.
 - AppImage bundles the binary, desktop file, and icon, but relies on the host
-  Wayland/Vulkan/fontconfig stack (the same runtime dependencies as the
-  packages); no bundled libraries are added.
+  Wayland/X11/fontconfig stack (the same runtime dependencies as the packages);
+  no bundled libraries are added.
 - The `nightly.yml` schedule/manual workflow and channel-switch install path
   are covered by script/reducer tests (marker/gate, versioned manifest assets,
   archives-only packaging, manifest verification, state reducers) and local

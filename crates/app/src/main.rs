@@ -1,19 +1,11 @@
 //! RunDrive composition root.
 //!
 //! This is the only place where concrete infrastructure, application services,
-//! and the GPUI UI are wired together.
+//! and the CPUI UI are wired together.
 
-mod tray;
-
-use std::cell::RefCell;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, QuitMode, TaskExt, TitlebarOptions, WindowBounds,
-    WindowOptions, px, size,
-};
 use rundrive_application::{
     AccountStore, AppDependencies, AppEvent, AppResult, AppServices, AuthGateway, Clock,
     SecretStore, SettingsStore, SyncEngine, SyncGateway, SyncLocalStore, TaskSpawner, Timer,
@@ -32,8 +24,7 @@ use rundrive_infrastructure::stores::{JsonAccountStore, SecretServiceStore};
 use rundrive_infrastructure::sync::{SqliteSyncStore, TokioRunGate};
 use rundrive_infrastructure::token::TokenManager;
 use rundrive_infrastructure::update::{GitHubUpdater, app_version, updates_enabled};
-use rundrive_ui::{RunDriveApp, ThemeChoice, UiEnvironment};
-use tray::TrayAction;
+use rundrive_ui::{ThemeChoice, UiEnvironment, UiLaunch};
 
 fn main() {
     let paths = match AppPaths::discover() {
@@ -76,9 +67,9 @@ fn main() {
         }
     };
 
-    // Fan application events out to whichever window is open. A closed window
-    // is dropped and a reopened one subscribes again.
-    let (event_tx, _) = tokio::sync::broadcast::channel::<AppEvent>(256);
+    // Fan application events out to the UI. The CPUI app keeps one receiver for
+    // its lifetime, including while only the tray icon is left.
+    let (event_tx, event_rx) = tokio::sync::broadcast::channel::<AppEvent>(256);
     let forward_tx = event_tx.clone();
     spawner.spawn(Box::pin(async move {
         let mut receiver = event_receiver;
@@ -104,95 +95,16 @@ fn main() {
         updates_enabled: updates_enabled(),
     };
 
-    let (tray_handle, tray_actions) = match tray::spawn_tray() {
-        Ok((handle, actions)) => {
-            tracing::info!("RunDrive tray started");
-            (Some(handle), Some(actions))
-        }
-        Err(error) => {
-            tracing::warn!(%error, "running without a tray icon; closing the window quits");
-            (None, None)
-        }
+    let launch = UiLaunch {
+        services,
+        spawner,
+        events: event_rx,
+        environment,
     };
-    let quit_mode = if tray_handle.is_some() {
-        QuitMode::Explicit
-    } else {
-        QuitMode::LastWindowClosed
-    };
-
-    let window_handle: Rc<RefCell<Option<AnyWindowHandle>>> = Rc::new(RefCell::new(None));
-    let opener: Rc<dyn Fn(&mut gpui_kit::App)> = {
-        let services = services.clone();
-        let spawner = spawner.clone();
-        let event_tx = event_tx.clone();
-        let environment = environment.clone();
-        let window_handle = window_handle.clone();
-        Rc::new(move |cx: &mut gpui_kit::App| {
-            open_main_window(
-                cx,
-                services.clone(),
-                spawner.clone(),
-                event_tx.subscribe(),
-                environment.clone(),
-                window_handle.clone(),
-            );
-        })
-    };
-
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            cx.set_app_identity("io.github.bookshiyi.rundrive", "RunDrive");
-            cx.set_quit_mode(quit_mode);
-            rundrive_ui::theme::apply(theme, None, cx);
-
-            {
-                let window_handle = window_handle.clone();
-                let subscription = cx.on_window_closed(move |_cx, _id| {
-                    *window_handle.borrow_mut() = None;
-                });
-                // The observer must outlive this startup closure.
-                std::mem::forget(subscription);
-            }
-
-            opener(cx);
-
-            if let Some(actions) = tray_actions {
-                let opener = opener.clone();
-                let window_handle = window_handle.clone();
-                cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
-                    // Dropping the handle stops the tray service, so it lives
-                    // as long as this pump task does.
-                    let _tray_handle = tray_handle;
-                    let mut actions = actions;
-                    while let Some(action) = actions.recv().await {
-                        match action {
-                            TrayAction::Show => {
-                                let handle = *window_handle.borrow();
-                                match handle {
-                                    Some(handle) => {
-                                        let activated = handle.update(cx, |_, window, _| {
-                                            window.activate_window();
-                                            window.refresh();
-                                        });
-                                        if activated.is_err() {
-                                            cx.update(|cx| opener(cx));
-                                        }
-                                    }
-                                    None => cx.update(|cx| opener(cx)),
-                                }
-                            }
-                            TrayAction::Quit => {
-                                cx.update(|cx| cx.quit());
-                                break;
-                            }
-                        }
-                    }
-                })
-                .detach();
-            }
-        });
+    if let Err(error) = rundrive_ui::run(launch) {
+        eprintln!("RunDrive could not start its window: {error}");
+        std::process::exit(1);
+    }
 }
 
 fn download_directory() -> PathBuf {
@@ -204,37 +116,6 @@ fn download_directory() -> PathBuf {
             )
         })
         .unwrap_or_else(std::env::temp_dir)
-}
-
-fn open_main_window(
-    cx: &mut gpui_kit::App,
-    services: Arc<AppServices>,
-    spawner: Arc<dyn TaskSpawner>,
-    events: tokio::sync::broadcast::Receiver<AppEvent>,
-    environment: UiEnvironment,
-    window_handle: Rc<RefCell<Option<AnyWindowHandle>>>,
-) {
-    let bounds = Bounds::centered(None, size(px(1120.), px(760.)), cx);
-    gpui_kit::open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("RunDrive".into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        cx,
-        move |window, cx| {
-            *window_handle.borrow_mut() = Some(window.window_handle());
-            cx.new(|cx| {
-                let mut app = RunDriveApp::new(services, spawner, events, environment, window, cx);
-                app.start(window, cx);
-                app
-            })
-        },
-    )
-    .detach_and_log_err(cx);
 }
 
 fn build_services_with_events(
@@ -362,6 +243,6 @@ mod tests {
 
     #[test]
     fn the_tray_actions_are_the_two_menu_entries() {
-        assert_ne!(TrayAction::Show, TrayAction::Quit);
+        assert_ne!(rundrive_ui::TrayAction::Show, rundrive_ui::TrayAction::Quit);
     }
 }

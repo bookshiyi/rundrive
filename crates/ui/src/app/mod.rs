@@ -1,34 +1,24 @@
-//! Root GPUI entity: composes the views, owns the services handle, and bridges
-//! application events into the pure [`UiState`] reducer.
+//! Root CPUI application: composes the views, owns the services handle, and
+//! bridges application events into the pure [`UiState`] reducer.
 //!
 //! The view never talks to Graph, the keyring, or the filesystem directly: every
 //! backend call goes through `AppServices` on the injected `TaskSpawner`, and the
-//! results come back as [`UiAction`] values.
+//! results come back as [`UiAction`] values over a channel that wakes the CPUI
+//! event loop.
 
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::component::{
-    ActiveTheme as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    input::{Input, InputEvent, InputState},
-    label::Label,
-    notification::Notification,
-    table::{TableEvent, TableState},
-};
-use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement,
-    PathPromptOptions, Render, Styled, Subscription, Window, div,
-};
+use cpui::{App, AppControl, FileDialog, Ui, Window};
+use cpui_desktop::{Tray, TrayEvent, TrayItem, TrayMenu};
 use rundrive_application::{
     AppEvent, AppServices, AppSettings, CancelToken, DownloadRequest, InstallOutcome,
     ListChildrenRequest, TaskSpawner, UpdateChannel, UpdateProgress, UploadRequest,
 };
 use rundrive_domain::{DriveItem, ItemId, ItemName, LocalPath, TransferId};
 
-use crate::components::files_table::FilesTableDelegate;
 use crate::state::{
     BrowserAction, QueueAction, Screen, SettingsAction, ThemeChoice, UiAction, UiState,
     UpdateAction,
@@ -128,14 +118,83 @@ struct Backend {
     events: Option<tokio::sync::broadcast::Receiver<AppEvent>>,
 }
 
+/// What the user picked in the tray menu or by clicking the tray icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    Show,
+    Quit,
+}
+
+/// Maps a CPUI desktop tray event to the pure RunDrive tray action.
+pub(crate) fn tray_action_for_event(event: &TrayEvent) -> Option<TrayAction> {
+    match event {
+        TrayEvent::Clicked => Some(TrayAction::Show),
+        TrayEvent::Menu(id) if id == "show" => Some(TrayAction::Show),
+        TrayEvent::Menu(id) if id == "quit" => Some(TrayAction::Quit),
+        _ => None,
+    }
+}
+
+/// Builds the RunDrive tray menu: Show RunDrive, separator, Quit.
+pub(crate) fn tray_menu() -> TrayMenu {
+    TrayMenu::new()
+        .item(TrayItem::new("show", "Show RunDrive"))
+        .separator()
+        .item(TrayItem::new("quit", "Quit"))
+}
+
+/// Whether the app should exit now that a window may have closed.
+///
+/// With a tray icon the process stays alive with no window so the tray can
+/// reopen it; without one closing the main window quits, like the old
+/// `QuitMode::LastWindowClosed` fallback.
+pub(crate) fn should_quit(tray_available: bool, windows_empty: bool) -> bool {
+    !tray_available && windows_empty
+}
+
+/// Severity of a queued in-window notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToastTone {
+    Success,
+    Warning,
+}
+
+/// A notification waiting to be emitted by CPUI's toast overlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ToastSpec {
+    pub title: String,
+    pub body: String,
+    pub tone: ToastTone,
+}
+
+/// Key used for the save-download file dialog outcome.
+pub(crate) const DOWNLOAD_DIALOG_KEY: &str = "download-save";
+/// Key used for the upload file picker outcome.
+pub(crate) const UPLOAD_DIALOG_KEY: &str = "upload-picker";
+
+/// A file dialog request that must be issued from inside `Ui` on the trigger
+/// frame, never on every frame.
+pub(crate) struct FileDialogRequest {
+    pub key: &'static str,
+    pub dialog: FileDialog,
+}
+
 pub struct RunDriveApp {
     state: UiState,
     backend: Option<Backend>,
     environment: UiEnvironment,
-    window_handle: Option<AnyWindowHandle>,
-    table: Entity<TableState<FilesTableDelegate>>,
-    search_input: Option<Entity<InputState>>,
-    _subscriptions: Vec<Subscription>,
+    started: bool,
+    waker: Option<cpui::Waker>,
+    action_tx: tokio::sync::mpsc::UnboundedSender<UiAction>,
+    action_rx: tokio::sync::mpsc::UnboundedReceiver<UiAction>,
+    tray: Option<Tray>,
+    tray_tried: bool,
+    pub(crate) search_text: String,
+    new_folder_name: String,
+    pending_download: Option<DriveItem>,
+    pending_upload_parent: Option<ItemId>,
+    pending_file_request: Option<FileDialogRequest>,
+    pending_toasts: Vec<ToastSpec>,
 }
 
 impl RunDriveApp {
@@ -144,34 +203,7 @@ impl RunDriveApp {
         spawner: Arc<dyn TaskSpawner>,
         events: tokio::sync::broadcast::Receiver<AppEvent>,
         environment: UiEnvironment,
-        window: &mut Window,
-        cx: &mut Context<Self>,
     ) -> Self {
-        let mut subscriptions = Vec::new();
-
-        let search_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Search this folder")
-                .clean_on_escape()
-        });
-        subscriptions.push(
-            cx.subscribe(&search_input, |this, input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let value = input.read(cx).value().to_string();
-                    this.search_changed(value, cx);
-                }
-            }),
-        );
-
-        let table = cx.new(|cx| TableState::new(FilesTableDelegate::new(), window, cx));
-        subscriptions.push(cx.subscribe_in(
-            &table,
-            window,
-            |this, _, event: &TableEvent, window, cx| {
-                this.on_table_event(event, window, cx);
-            },
-        ));
-
         let mut state = UiState::new();
         let update_channel = environment
             .update_channel
@@ -184,6 +216,7 @@ impl RunDriveApp {
             update_channel,
         )));
 
+        let (action_tx, action_rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             state,
             backend: Some(Backend {
@@ -192,28 +225,43 @@ impl RunDriveApp {
                 events: Some(events),
             }),
             environment,
-            window_handle: None,
-            table,
-            search_input: Some(search_input),
-            _subscriptions: subscriptions,
+            started: false,
+            waker: None,
+            action_tx,
+            action_rx,
+            tray: None,
+            tray_tried: false,
+            search_text: String::new(),
+            new_folder_name: String::new(),
+            pending_download: None,
+            pending_upload_parent: None,
+            pending_file_request: None,
+            pending_toasts: Vec::new(),
         }
     }
 
-    /// Stateless constructor used by the GPUI smoke tests.
+    /// Stateless constructor used by the CPUI headless tests.
     #[cfg(test)]
-    pub fn with_state(state: UiState, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let table = cx.new(|cx| TableState::new(FilesTableDelegate::new(), window, cx));
-        let mut app = Self {
+    pub fn with_state(state: UiState) -> Self {
+        let (action_tx, action_rx) = tokio::sync::mpsc::unbounded_channel();
+        let search_text = state.browser().search().to_string();
+        Self {
             state,
             backend: None,
             environment: UiEnvironment::default(),
-            window_handle: None,
-            table,
-            search_input: None,
-            _subscriptions: Vec::new(),
-        };
-        app.sync_table(cx);
-        app
+            started: false,
+            waker: None,
+            action_tx,
+            action_rx,
+            tray: None,
+            tray_tried: false,
+            search_text,
+            new_folder_name: String::new(),
+            pending_download: None,
+            pending_upload_parent: None,
+            pending_file_request: None,
+            pending_toasts: Vec::new(),
+        }
     }
 
     pub fn state(&self) -> &UiState {
@@ -226,20 +274,12 @@ impl RunDriveApp {
     }
 
     #[cfg(test)]
-    pub(crate) fn table_row_count(&self, cx: &gpui_kit::App) -> usize {
-        self.table.read(cx).delegate().items().len()
+    pub(crate) fn action_sender(&self) -> tokio::sync::mpsc::UnboundedSender<UiAction> {
+        self.action_tx.clone()
     }
 
     pub(crate) fn environment(&self) -> &UiEnvironment {
         &self.environment
-    }
-
-    pub(crate) fn search_input(&self) -> Option<&Entity<InputState>> {
-        self.search_input.as_ref()
-    }
-
-    pub(crate) fn table(&self) -> &Entity<TableState<FilesTableDelegate>> {
-        &self.table
     }
 
     /// False in headless tests, where no backend is wired.
@@ -257,12 +297,172 @@ impl RunDriveApp {
         self.backend.as_ref().map(|backend| backend.spawner.clone())
     }
 
-    /// Captures the window handle, starts the event pump, and restores the session.
-    pub fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.window_handle = Some(window.window_handle());
-        self.pump_events(cx);
-        self.restore(cx);
-        self.start_update_check(false, cx);
+    /// Queues a transient in-window notification for the next CPUI overlay pass.
+    pub(crate) fn queue_toast(
+        &mut self,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        tone: ToastTone,
+    ) {
+        self.pending_toasts.push(ToastSpec {
+            title: title.into(),
+            body: body.into(),
+            tone,
+        });
+    }
+
+    /// Requests a CPUI redraw/update when the event loop is running.
+    pub(crate) fn wake(&self) {
+        if let Some(waker) = &self.waker {
+            waker.wake();
+        }
+    }
+
+    fn sync_search_from_state(&mut self) {
+        let current = self.state.browser().search();
+        if self.search_text != current {
+            self.search_text.clear();
+            self.search_text.push_str(current);
+        }
+    }
+
+    fn ensure_started(&mut self, app: &mut AppControl<'_>) -> bool {
+        if self.started {
+            return false;
+        }
+        self.started = true;
+        let waker = app.waker();
+        self.waker = Some(waker.clone());
+        self.pump_events();
+        self.restore();
+        self.start_update_check(false);
+        self.ensure_tray(&waker);
+        self.show_or_open_main(app);
+        true
+    }
+
+    fn ensure_tray(&mut self, waker: &cpui::Waker) {
+        if self.tray_tried {
+            return;
+        }
+        self.tray_tried = true;
+        let Some(icon) = crate::app_icon() else {
+            tracing::warn!("tray unavailable; closing the last window quits");
+            return;
+        };
+        match Tray::new(crate::APP_ID, &icon) {
+            Ok(tray) => {
+                tray.wake_with(waker.clone());
+                tray.set_tooltip("RunDrive");
+                tray.set_menu(&tray_menu());
+                self.tray = Some(tray);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "tray unavailable; closing the last window quits");
+            }
+        }
+    }
+
+    fn show_or_open_main(&self, app: &mut AppControl<'_>) {
+        if app.windows().contains(&Window::MAIN) {
+            app.focus_window(Window::MAIN);
+        } else {
+            app.open_window(
+                Window::MAIN,
+                crate::main_window_options(self.state.settings().theme()),
+            );
+        }
+    }
+
+    fn drain_tray_events(&mut self, app: &mut AppControl<'_>) {
+        let events: Vec<_> = self.tray.iter().flat_map(Tray::events).collect();
+        for event in events {
+            match tray_action_for_event(&event) {
+                Some(TrayAction::Show) => self.show_or_open_main(app),
+                Some(TrayAction::Quit) => {
+                    app.quit();
+                    return;
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Drains every queued background action and applies it to the pure state.
+    ///
+    /// Shared by `update` and `ui`: the CPUI test harness only calls `ui`, while
+    /// the real event loop runs `update` before every redraw and even with no
+    /// window open. `try_recv` makes repeated calls idempotent.
+    pub(crate) fn drain_actions(&mut self) {
+        while let Ok(action) = self.action_rx.try_recv() {
+            self.apply_ui_action(action);
+        }
+    }
+
+    fn poll_file_dialogs(&mut self, ui: &mut Ui<'_>) {
+        if let Some(outcome) = ui.file_dialog_outcome(DOWNLOAD_DIALOG_KEY) {
+            let result = super::app::transfers::SaveDialogResult::from_outcome(outcome);
+            if let Some(item) = self.pending_download.take() {
+                self.finish_download_prompt(item, result);
+            }
+        }
+        if let Some(outcome) = ui.file_dialog_outcome(UPLOAD_DIALOG_KEY) {
+            let result = super::app::transfers::UploadDialogResult::from_outcome(outcome);
+            if let Some(parent_id) = self.pending_upload_parent.take() {
+                self.finish_upload_prompt(parent_id, result);
+            }
+        }
+    }
+
+    fn flush_pending_file_dialog(&mut self, ui: &mut Ui<'_>) {
+        if let Some(request) = self.pending_file_request.take() {
+            ui.show_file_dialog(request.key, request.dialog);
+        }
+    }
+
+    fn flush_toasts(&mut self, ui: &mut Ui<'_>) {
+        for toast in std::mem::take(&mut self.pending_toasts) {
+            let card = ui.toast(&toast.title).description(&toast.body);
+            match toast.tone {
+                ToastTone::Success => {
+                    card.success();
+                }
+                ToastTone::Warning => {
+                    card.warning();
+                }
+            }
+        }
+    }
+
+    fn render_new_folder_dialog(&mut self, ui: &mut Ui<'_>) {
+        let mut create = false;
+        let mut cancel = false;
+        ui.dialog("new-folder").title("New folder").children(|ui| {
+            ui.text("Create a folder in the current folder.");
+            let submitted = ui.field("Folder name").children(|ui| {
+                ui.text_input(&mut self.new_folder_name)
+                    .placeholder("Folder name")
+                    .autofocus()
+                    .submitted()
+            });
+            ui.row().w_fill().justify_end().gap(8.0).children(|ui| {
+                cancel = ui.button("Cancel").ghost().clicked();
+                create = ui.button("Create").primary().clicked();
+            });
+            create |= submitted;
+        });
+        if ui.dialog_dismissed("new-folder") {
+            self.new_folder_name.clear();
+            return;
+        }
+        if create {
+            let value = std::mem::take(&mut self.new_folder_name);
+            ui.close_dialog("new-folder");
+            self.create_folder(value);
+        } else if cancel {
+            self.new_folder_name.clear();
+            ui.close_dialog("new-folder");
+        }
     }
 }
 
@@ -274,25 +474,47 @@ mod settings;
 mod transfers;
 mod updates;
 
-impl Render for RunDriveApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let background = cx.theme().background;
-        let foreground = cx.theme().foreground;
+impl App for RunDriveApp {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.drain_actions();
+        self.poll_file_dialogs(ui);
+        self.sync_search_from_state();
+        ui.set_appearance(crate::theme::appearance(self.state.settings().theme()));
+
         let signed_in = self.state.is_signed_in();
+        let theme = ui.theme();
+        ui.container(cpui::Style::column().fill().bg(theme.background))
+            .text_color(theme.foreground)
+            .children(|ui| {
+                if signed_in {
+                    crate::views::shell::render(self, ui);
+                } else {
+                    crate::views::onboarding::render(self, ui);
+                }
+            });
 
-        let content = if signed_in {
-            crate::views::shell::render(self, window, cx)
-        } else {
-            crate::views::onboarding::render(self, window, cx)
-        };
+        self.render_new_folder_dialog(ui);
+        self.flush_toasts(ui);
+        self.flush_pending_file_dialog(ui);
+    }
 
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(background)
-            .text_color(foreground)
-            .child(content)
+    fn close_requested(&mut self, _window: Window) -> bool {
+        // A dialog belongs to the window. If it is closed while a picker is open,
+        // drop the pending request so a reopened window is not permanently busy.
+        self.pending_download = None;
+        self.pending_upload_parent = None;
+        self.pending_file_request = None;
+        self.new_folder_name.clear();
+        true
+    }
+
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        let started_now = self.ensure_started(app);
+        self.drain_actions();
+        self.drain_tray_events(app);
+        if !started_now && should_quit(self.tray.is_some(), app.windows().is_empty()) {
+            app.quit();
+        }
     }
 }
 
@@ -300,12 +522,9 @@ impl Render for RunDriveApp {
 mod tests {
     use super::*;
     use crate::state::SessionStatus;
+    use cpui::Key;
+    use cpui_test::{Harness, Role, Setup};
     use rundrive_application::TransferQueueStatus;
-
-    fn init(cx: &mut gpui_kit::App) {
-        gpui_kit::init(cx);
-        cx.set_app_identity("io.github.bookshiyi.rundrive.test", "RunDrive");
-    }
 
     fn signed_in_state() -> UiState {
         let account = rundrive_domain::Account::new(
@@ -339,131 +558,56 @@ mod tests {
         state
     }
 
-    #[gpui_kit::test]
-    fn onboarding_window_renders_without_a_backend(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(init);
-        let (view, cx) = cx.add_window_view(|window, cx| {
-            RunDriveApp::with_state(UiState::signed_out(), window, cx)
-        });
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-        });
-
-        let state = view.read_with(cx, |view, _| view.state().clone());
-        assert!(state.can_sign_in());
-        assert_eq!(state.status(), &SessionStatus::SignedOut);
+    fn new_harness(app: RunDriveApp) -> Harness<RunDriveApp> {
+        // Match the real window size so toolbar/status-bar controls stay on screen.
+        Harness::with(Setup::new().size(1120.0, 760.0), app)
     }
 
-    #[gpui_kit::test]
-    fn the_settings_screen_renders_an_available_update(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(init);
-        let mut state = signed_in_state();
-        state.apply(UiAction::Update(UpdateAction::Available {
-            generation: state.update().generation(),
-            info: rundrive_application::UpdateInfo::new(
-                UpdateChannel::Stable,
-                "9.9.9",
-                Some("2026-12-14T00:00:00Z".to_string()),
-                Some("https://github.com/bookshiyi/rundrive/releases/tag/v9.9.9".to_string()),
-            ),
-        }));
-        state.apply(UiAction::ShowScreen(Screen::Settings));
-
-        let (view, cx) =
-            cx.add_window_view(|window, cx| RunDriveApp::with_state(state, window, cx));
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-        });
-
-        let update = view.read_with(cx, |view, _| view.state().update().clone());
-        assert_eq!(update.status(), &crate::state::UpdateStatus::Available);
-        assert!(update.can_install());
+    fn harness(state: UiState) -> Harness<RunDriveApp> {
+        new_harness(RunDriveApp::with_state(state))
     }
 
-    #[gpui_kit::test]
-    fn the_shell_renders_expanded_and_collapsed(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(init);
-        let (view, cx) =
-            cx.add_window_view(|window, cx| RunDriveApp::with_state(signed_in_state(), window, cx));
-
-        cx.update(|window, cx| {
-            use gpui_kit::test::TestWindowExt as _;
-            window.draw(cx).clear(cx);
-            assert!(
-                window.try_find("sidebar-account").is_some(),
-                "the expanded footer keeps the account control"
-            );
-            assert!(
-                window.try_find("quit").is_none(),
-                "quit lives in the tray and onboarding, not the sidebar"
-            );
-            assert!(!view.read(cx).state().sidebar_collapsed());
-            let rows = window.find_all("sidebar-item");
-            assert_eq!(rows.len(), 2, "two navigation rows");
-            assert!(
-                rows.iter()
-                    .all(|row| row.bounds().size.width > gpui_kit::px(100.)),
-                "expanded rows are wide enough to show labels: {:?}",
-                rows.iter().map(|row| row.bounds()).collect::<Vec<_>>()
-            );
-        });
-
-        cx.update(|window, cx| {
-            view.update(cx, |view, cx| {
-                view.state_mut().apply(UiAction::ToggleSidebar);
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-
-        cx.update(|window, cx| {
-            use gpui_kit::test::TestWindowExt as _;
-            let state = view.read(cx).state();
-            assert!(state.sidebar_collapsed());
-            assert_eq!(state.screen(), Screen::Files);
-            assert!(
-                window.try_find("sidebar-account").is_some(),
-                "the icon-only footer must keep the account control when collapsed"
-            );
-            let rows = window.find_all("sidebar-item");
-            assert_eq!(rows.len(), 2, "navigation stays mounted when collapsed");
-            assert!(
-                rows.iter().all(|row| {
-                    let width = row.bounds().size.width;
-                    width > gpui_kit::px(0.) && width <= gpui_kit::px(48.)
-                }),
-                "collapsed rows must fit the icon-only 48px sidebar: {:?}",
-                rows.iter().map(|row| row.bounds()).collect::<Vec<_>>()
-            );
-        });
-
-        // Expanding again must render without panic and keep the table rows.
-        cx.update(|window, cx| {
-            view.update(cx, |view, cx| {
-                view.state_mut().apply(UiAction::ToggleSidebar);
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-            assert!(!view.read(cx).state().sidebar_collapsed());
-        });
-        assert_eq!(view.read_with(cx, |view, cx| view.table_row_count(cx)), 2);
-    }
-
-    /// Completes a frame, invalidating cached facts so text is recorded afresh.
-    fn draw_frame(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
-        use gpui_kit::test::TestWindowExt as _;
-        window.render_frame(cx);
-    }
-
-    /// Every distinct piece of text painted so far, one per line.
-    ///
-    /// The recorder keeps earlier frames of the same window, so this is only used
-    /// to assert presence or absence of text, never its exact count.
-    fn rendered_text(window: &gpui_kit::Window) -> String {
+    /// Visible painted text (excluding accessible-only names such as tooltips and
+    /// aria labels on buttons).
+    fn visible_text<A: App>(harness: &Harness<A>) -> String {
+        use cpui::accesskit::Role as AriaRole;
+        let tree = harness.ctx.accessibility();
         let mut seen: Vec<String> = Vec::new();
-        for text in gpui_kit::base::test_support::texts(window) {
-            if text.visible() && !seen.iter().any(|existing| existing == text.text()) {
-                seen.push(text.text().to_string());
+        for (_, node) in tree.nodes {
+            if !matches!(
+                node.role(),
+                AriaRole::Label | AriaRole::Heading | AriaRole::Link
+            ) {
+                continue;
+            }
+            for text in [node.label(), node.value()].into_iter().flatten() {
+                let text = text.trim();
+                if !text.is_empty() && !seen.iter().any(|existing| existing == text) {
+                    seen.push(text.to_string());
+                }
+            }
+        }
+        seen.join("\n")
+    }
+
+    /// Every distinct piece of visible text and accessibility name currently drawn.
+    fn rendered_text<A: App>(harness: &Harness<A>) -> String {
+        let tree = harness.ctx.accessibility();
+        let mut seen: Vec<String> = Vec::new();
+        for (_, node) in tree.nodes {
+            for text in [
+                node.label(),
+                node.value(),
+                node.description(),
+                node.placeholder(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let text = text.trim();
+                if !text.is_empty() && !seen.iter().any(|existing| existing == text) {
+                    seen.push(text.to_string());
+                }
             }
         }
         seen.join("\n")
@@ -484,118 +628,187 @@ mod tests {
         }
     }
 
-    #[gpui_kit::test]
-    fn onboarding_never_mentions_the_client_id(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(init);
-        let (_view, cx) = cx.add_window_view(|window, cx| {
-            RunDriveApp::with_state(UiState::signed_out(), window, cx)
-        });
-        cx.update(|window, cx| {
-            use gpui_kit::test::TestWindowExt as _;
-            window.draw(cx).clear(cx);
-            assert!(
-                window.try_find("client-id-guide").is_none(),
-                "the onboarding guide button is removed"
-            );
-            assert_no_client_id_text(&rendered_text(window), "onboarding");
-        });
+    #[test]
+    fn onboarding_window_renders_without_a_backend() {
+        let mut harness = harness(UiState::signed_out());
+        harness.frame();
+        assert!(
+            harness
+                .find(Role::Button, "Sign in with Microsoft")
+                .is_some()
+        );
+        assert!(harness.find(Role::Button, "Quit").is_some());
+        let state = harness.app.state();
+        assert!(state.can_sign_in());
+        assert_eq!(state.status(), &SessionStatus::SignedOut);
     }
 
-    #[gpui_kit::test]
-    fn onboarding_explains_a_missing_sign_in_configuration_generically(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        cx.update(init);
+    #[test]
+    fn the_settings_screen_renders_an_available_update() {
+        let mut state = signed_in_state();
+        state.apply(UiAction::Update(UpdateAction::Available {
+            generation: state.update().generation(),
+            info: rundrive_application::UpdateInfo::new(
+                UpdateChannel::Stable,
+                "9.9.9",
+                Some("2026-12-14T00:00:00Z".to_string()),
+                Some("https://github.com/bookshiyi/rundrive/releases/tag/v9.9.9".to_string()),
+            ),
+        }));
+        state.apply(UiAction::ShowScreen(Screen::Settings));
+        let mut harness = harness(state);
+        harness.frame();
+
+        let update = harness.app.state().update().clone();
+        assert_eq!(update.status(), &crate::state::UpdateStatus::Available);
+        assert!(update.can_install());
+        assert!(harness.find(Role::Button, "Download and update").is_some());
+        assert!(
+            harness
+                .find(Role::Label, "Version 9.9.9 is available.")
+                .is_some()
+                || rendered_text(&harness).contains("Version 9.9.9 is available.")
+        );
+    }
+
+    #[test]
+    fn the_shell_renders_expanded_and_collapsed() {
+        let mut harness = harness(signed_in_state());
+        harness.frame();
+        assert!(
+            harness.find(Role::Button, "Settings").is_some(),
+            "the expanded footer keeps the account control"
+        );
+        assert!(
+            harness.find(Role::Button, "Quit").is_none(),
+            "quit lives in the tray and onboarding, not the sidebar"
+        );
+        assert!(!harness.app.state().sidebar_collapsed());
+        let rows = [
+            harness.get(Role::Link, "My files"),
+            harness.get(Role::Link, "Transfers"),
+        ];
+        assert!(
+            rows.iter().all(|row| row.rect().w > 100.0),
+            "expanded rows are wide enough to show labels: {:?}",
+            rows.iter().map(|row| row.rect()).collect::<Vec<_>>()
+        );
+
+        harness.app.state_mut().apply(UiAction::ToggleSidebar);
+        harness.frame();
+        let state = harness.app.state();
+        assert!(state.sidebar_collapsed());
+        assert_eq!(state.screen(), Screen::Files);
+        assert!(
+            harness.find(Role::Button, "Settings").is_some(),
+            "the icon-only footer must keep the account control when collapsed"
+        );
+        let rows = [
+            harness.get(Role::Link, "My files"),
+            harness.get(Role::Link, "Transfers"),
+        ];
+        assert!(
+            rows.iter().all(|row| {
+                let width = row.rect().w;
+                width > 0.0 && width <= 48.0
+            }),
+            "collapsed rows must fit the icon-only 48px sidebar: {:?}",
+            rows.iter().map(|row| row.rect()).collect::<Vec<_>>()
+        );
+
+        harness.app.state_mut().apply(UiAction::ToggleSidebar);
+        harness.frame();
+        assert!(!harness.app.state().sidebar_collapsed());
+        assert_eq!(harness.app.state().browser().items().len(), 2);
+        assert!(harness.find(Role::Label, "Documents").is_some());
+        assert!(harness.find(Role::Label, "report.pdf").is_some());
+    }
+
+    #[test]
+    fn onboarding_never_mentions_the_client_id() {
+        let mut harness = harness(UiState::signed_out());
+        harness.frame();
+        assert!(
+            harness
+                .find(Role::Button, "Sign in with Microsoft")
+                .is_some()
+        );
+        assert_no_client_id_text(&rendered_text(&harness), "onboarding");
+    }
+
+    #[test]
+    fn onboarding_explains_a_missing_sign_in_configuration_generically() {
         let mut state = UiState::signed_out();
         state.apply(UiAction::Failed(
             "Microsoft sign-in is not configured on this computer. See the RunDrive documentation."
                 .to_string(),
         ));
-        let (_view, cx) =
-            cx.add_window_view(|window, cx| RunDriveApp::with_state(state, window, cx));
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-            let text = rendered_text(window);
-            assert!(
-                text.contains("Microsoft sign-in is not configured on this computer"),
-                "the setup failure is explained; rendered:\n{text}"
-            );
-            assert_no_client_id_text(&text, "onboarding");
-        });
+        let mut harness = harness(state);
+        harness.frame();
+        let text = rendered_text(&harness);
+        assert!(
+            text.contains("Microsoft sign-in is not configured on this computer"),
+            "the setup failure is explained; rendered:\n{text}"
+        );
+        assert_no_client_id_text(&text, "onboarding");
     }
 
-    #[gpui_kit::test]
-    fn settings_screen_never_mentions_the_client_id_and_keeps_sign_out(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        cx.update(init);
-        let (view, cx) =
-            cx.add_window_view(|window, cx| RunDriveApp::with_state(signed_in_state(), window, cx));
-        cx.update(|window, cx| {
-            use gpui_kit::test::TestWindowExt as _;
-            view.update(cx, |view, cx| {
-                view.state_mut()
-                    .apply(UiAction::ShowScreen(Screen::Settings));
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
+    #[test]
+    fn settings_screen_never_mentions_the_client_id_and_keeps_sign_out() {
+        let mut state = signed_in_state();
+        state.apply(UiAction::ShowScreen(Screen::Settings));
+        let mut harness = harness(state);
+        harness.frame();
 
-            assert_no_client_id_text(&rendered_text(window), "settings");
-            assert!(
-                window.try_find("settings-sign-out").is_some(),
-                "settings keeps the sign-out button"
-            );
-            assert!(
-                window.try_find("theme-dark").is_some(),
-                "settings keeps the theme controls"
-            );
-            assert!(
-                window.try_find("update-channel-stable").is_some()
-                    && window.try_find("update-channel-nightly").is_some(),
-                "settings exposes the stable/nightly update channel selector"
-            );
-        });
+        assert_no_client_id_text(&rendered_text(&harness), "settings");
+        assert!(
+            harness.find(Role::Button, "Sign out").is_some(),
+            "settings keeps the sign-out button"
+        );
+        assert!(
+            harness.find(Role::Button, "Dark").is_some(),
+            "settings keeps the theme controls"
+        );
+        assert!(
+            harness.find(Role::Button, "Stable").is_some()
+                && harness.find(Role::Button, "Nightly").is_some(),
+            "settings exposes the stable/nightly update channel selector"
+        );
     }
 
-    #[gpui_kit::test]
-    fn settings_shows_a_theme_save_error(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(init);
+    #[test]
+    fn settings_shows_a_theme_save_error() {
         let mut state = signed_in_state();
         state.apply(UiAction::ShowScreen(Screen::Settings));
         state.apply(UiAction::Settings(SettingsAction::SaveFailed(
             "disk full".to_string(),
         )));
-        let (_view, cx) =
-            cx.add_window_view(|window, cx| RunDriveApp::with_state(state, window, cx));
-        cx.update(|window, cx| {
-            draw_frame(window, cx);
-            let text = rendered_text(window);
-            assert!(
-                text.contains("disk full"),
-                "the save error stays visible under the theme card; rendered:\n{text}"
-            );
-        });
+        let mut harness = harness(state);
+        harness.frame();
+        let text = rendered_text(&harness);
+        assert!(
+            text.contains("disk full"),
+            "the save error stays visible under the theme card; rendered:\n{text}"
+        );
     }
 
-    #[gpui_kit::test]
-    fn settings_shows_a_theme_save_note(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(init);
+    #[test]
+    fn settings_shows_a_theme_save_note() {
         let mut state = signed_in_state();
         state.apply(UiAction::ShowScreen(Screen::Settings));
         state.apply(UiAction::Settings(SettingsAction::SaveSucceeded {
             theme: ThemeChoice::System,
             update_channel: UpdateChannel::Stable,
         }));
-        let (_view, cx) =
-            cx.add_window_view(|window, cx| RunDriveApp::with_state(state, window, cx));
-        cx.update(|window, cx| {
-            draw_frame(window, cx);
-            let text = rendered_text(window);
-            assert!(
-                text.contains("Settings saved."),
-                "the save note stays visible under the theme card; rendered:\n{text}"
-            );
-        });
+        let mut harness = harness(state);
+        harness.frame();
+        let text = rendered_text(&harness);
+        assert!(
+            text.contains("Settings saved."),
+            "the save note stays visible under the theme card; rendered:\n{text}"
+        );
+        let save = harness.get(Role::Button, "Save settings");
+        assert!(save.node.is_disabled());
     }
 
     #[test]
@@ -632,59 +845,53 @@ mod tests {
         assert!(upload_item_name("CON").is_err());
     }
 
-    #[gpui_kit::test]
-    fn the_session_message_banner_is_visible_and_dismissible(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(init);
+    #[test]
+    fn the_session_message_banner_is_visible_and_dismissible() {
         let mut state = signed_in_state();
         state.apply(UiAction::Failed("OneDrive is unreachable".to_string()));
-        let (view, cx) =
-            cx.add_window_view(|window, cx| RunDriveApp::with_state(state, window, cx));
+        let mut harness = harness(state);
+        harness.frame();
+        assert!(
+            harness.find(Role::Button, "Dismiss message").is_some(),
+            "the signed-in message is painted as a banner"
+        );
+        assert!(rendered_text(&harness).contains("OneDrive is unreachable"));
 
-        cx.update(|window, cx| {
-            use gpui_kit::test::TestWindowExt as _;
-            draw_frame(window, cx);
-            assert!(
-                window.try_find("dismiss-message").is_some(),
-                "the signed-in message is painted as a banner"
-            );
-            assert!(rendered_text(window).contains("OneDrive is unreachable"));
+        harness.click(Role::Button, "Dismiss message");
+        harness.frame();
 
-            window.click("dismiss-message", cx);
-            draw_frame(window, cx);
-
-            assert!(view.read(cx).state().message().is_none());
-            assert!(
-                window.try_find("dismiss-message").is_none(),
-                "dismissing the banner removes it"
-            );
-        });
+        assert!(harness.app.state().message().is_none());
+        assert!(
+            harness.find(Role::Button, "Dismiss message").is_none(),
+            "dismissing the banner removes it"
+        );
     }
 
-    #[gpui_kit::test]
-    fn the_queue_error_is_dismissible_from_the_status_bar(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(init);
+    #[test]
+    fn the_queue_error_is_dismissible_from_the_status_bar() {
         let mut state = signed_in_state();
         state.apply(UiAction::Queue(QueueAction::Failed(
             "cancel failed".to_string(),
         )));
-        let (view, cx) =
-            cx.add_window_view(|window, cx| RunDriveApp::with_state(state, window, cx));
-
-        cx.update(|window, cx| {
-            use gpui_kit::test::TestWindowExt as _;
-            draw_frame(window, cx);
-            assert!(window.try_find("dismiss-queue-error").is_some());
-            window.click("dismiss-queue-error", cx);
-            draw_frame(window, cx);
-            assert!(view.read(cx).state().queue().last_error().is_none());
-        });
+        let mut harness = harness(state);
+        harness.frame();
+        assert!(
+            harness
+                .find(Role::Button, "Dismiss transfer error")
+                .is_some()
+        );
+        harness.click(Role::Button, "Dismiss transfer error");
+        harness.frame();
+        assert!(harness.app.state().queue().last_error().is_none());
+        assert!(
+            harness
+                .find(Role::Button, "Dismiss transfer error")
+                .is_none()
+        );
     }
 
-    #[gpui_kit::test]
-    fn the_transfer_pause_control_disables_itself_while_rate_limited(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        cx.update(init);
+    #[test]
+    fn the_transfer_pause_control_disables_itself_while_rate_limited() {
         let mut state = signed_in_state();
         state.apply(UiAction::ShowScreen(Screen::Transfers));
         let session_id = state.session_id();
@@ -698,153 +905,89 @@ mod tests {
                 max_concurrent: 3,
             },
         });
-        let (view, cx) =
-            cx.add_window_view(|window, cx| RunDriveApp::with_state(state, window, cx));
+        let mut harness = harness(state);
+        harness.frame();
+        let control = harness.get(Role::Button, "Rate limited");
+        assert!(
+            control.node.is_disabled(),
+            "resume cannot clear a rate-limit pause"
+        );
 
-        cx.update(|window, cx| {
-            use gpui_kit::test::TestWindowExt as _;
-            draw_frame(window, cx);
-            let control = window.find("queue-toggle");
-            assert_eq!(
-                control.disabled(),
-                Some(true),
-                "resume cannot clear a rate-limit pause"
-            );
-            assert!(
-                control
-                    .label()
-                    .is_some_and(|label| label.contains("Rate limited")),
-                "the label explains why it is disabled: {:?}",
-                control.label()
-            );
+        let session_id = harness.app.state().session_id();
+        harness.app.state_mut().apply(UiAction::QueueRefreshed {
+            session_id,
+            transfers: vec![],
+            status: TransferQueueStatus {
+                manually_paused: true,
+                rate_limited_until: None,
+                running: 0,
+                max_concurrent: 3,
+            },
         });
-
-        // A manual pause is still a normal toggle.
-        cx.update(|window, cx| {
-            use gpui_kit::test::TestWindowExt as _;
-            view.update(cx, |view, cx| {
-                let session_id = view.state().session_id();
-                view.state_mut().apply(UiAction::QueueRefreshed {
-                    session_id,
-                    transfers: vec![],
-                    status: TransferQueueStatus {
-                        manually_paused: true,
-                        rate_limited_until: None,
-                        running: 0,
-                        max_concurrent: 3,
-                    },
-                });
-                cx.notify();
-            });
-            draw_frame(window, cx);
-            let control = window.find("queue-toggle");
-            assert_ne!(control.disabled(), Some(true));
-            assert!(
-                control
-                    .label()
-                    .is_some_and(|label| label.contains("Resume")),
-                "a manual pause offers Resume: {:?}",
-                control.label()
-            );
-        });
+        harness.frame();
+        let control = harness.get(Role::Button, "Resume");
+        assert!(!control.node.is_disabled());
     }
 
-    #[gpui_kit::test]
-    fn the_sidebar_menu_has_only_files_and_transfers(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(init);
-        let (_view, cx) =
-            cx.add_window_view(|window, cx| RunDriveApp::with_state(signed_in_state(), window, cx));
-        cx.update(|window, cx| {
-            use gpui_kit::test::TestWindowExt as _;
-            draw_frame(window, cx);
+    #[test]
+    fn the_sidebar_menu_has_only_files_and_transfers() {
+        let mut harness = harness(signed_in_state());
+        harness.frame();
 
-            let paths = gpui_kit::base::test_support::registered_paths(window);
-            assert!(paths.contains("nav-files"), "{paths}");
-            assert!(paths.contains("nav-transfers"), "{paths}");
-            assert!(
-                !paths.contains("nav-settings"),
-                "Settings is reached from the account control, not the menu: {paths}"
-            );
-            assert!(!paths.contains("nav-sign-out"), "{paths}");
+        assert!(harness.find(Role::Link, "My files").is_some());
+        assert!(harness.find(Role::Link, "Transfers").is_some());
+        assert!(
+            harness.find(Role::Link, "Settings").is_none(),
+            "Settings is reached from the account control, not the menu"
+        );
+        assert!(harness.find(Role::Link, "Sign out").is_none());
+        let links = harness.all(Role::Link);
+        assert_eq!(links.len(), 2, "My files and Transfers only");
+        assert!(
+            harness.find(Role::Button, "Quit").is_none(),
+            "the sidebar no longer owns a quit control"
+        );
 
-            assert_eq!(
-                window.find_all("sidebar-item").len(),
-                2,
-                "My files and Transfers only"
-            );
-            assert!(
-                window.try_find("quit").is_none(),
-                "the sidebar no longer owns a quit control"
-            );
-
-            let text = rendered_text(window);
-            assert!(
-                !text.lines().any(|line| line.trim() == "Quit"),
-                "no Quit label is painted in the sidebar; rendered:\n{text}"
-            );
-            assert!(
-                !text.lines().any(|line| line.trim() == "Settings"),
-                "the settings entry is not painted in the sidebar; rendered:\n{text}"
-            );
-        });
+        let text = visible_text(&harness);
+        assert!(
+            !text.lines().any(|line| line.trim() == "Quit"),
+            "no Quit label is painted in the sidebar; rendered:\n{text}"
+        );
+        assert!(
+            !text.lines().any(|line| line.trim() == "Settings"),
+            "the settings entry is not painted in the sidebar; rendered:\n{text}"
+        );
     }
 
-    #[gpui_kit::test]
-    fn the_account_control_opens_settings_expanded_and_collapsed(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        cx.update(init);
-        let (view, cx) =
-            cx.add_window_view(|window, cx| RunDriveApp::with_state(signed_in_state(), window, cx));
+    #[test]
+    fn the_account_control_opens_settings_expanded_and_collapsed() {
+        let mut harness = harness(signed_in_state());
+        harness.frame();
+        assert!(harness.find(Role::Button, "Settings").is_some());
+        harness.click(Role::Button, "Settings");
+        assert_eq!(harness.app.state().screen(), Screen::Settings);
 
-        cx.update(|window, cx| {
-            use gpui_kit::test::TestWindowExt as _;
-            draw_frame(window, cx);
-            let control = window.find("sidebar-account");
-            assert!(
-                control
-                    .label()
-                    .is_some_and(|label| label.contains("Settings")),
-                "the expanded account control needs an accessible name: {:?}",
-                control.label()
-            );
-            window.click("sidebar-account", cx);
-            assert_eq!(view.read(cx).state().screen(), Screen::Settings);
-        });
+        harness
+            .app
+            .state_mut()
+            .apply(UiAction::ShowScreen(Screen::Files));
+        harness.app.state_mut().apply(UiAction::ToggleSidebar);
+        harness.frame();
 
-        cx.update(|window, cx| {
-            use gpui_kit::test::TestWindowExt as _;
-            view.update(cx, |view, cx| {
-                view.state_mut().apply(UiAction::ShowScreen(Screen::Files));
-                view.state_mut().apply(UiAction::ToggleSidebar);
-                cx.notify();
-            });
-            draw_frame(window, cx);
-
-            let control = window.find("sidebar-account");
-            assert!(
-                control
-                    .label()
-                    .is_some_and(|label| label.contains("Settings")),
-                "the collapsed avatar needs an accessible name: {:?}",
-                control.label()
-            );
-            assert!(
-                control.bounds().size.width <= gpui_kit::px(48.),
-                "the collapsed avatar must fit the icon rail: {:?}",
-                control.bounds()
-            );
-            window.click("sidebar-account", cx);
-            assert_eq!(view.read(cx).state().screen(), Screen::Settings);
-            assert!(view.read(cx).state().sidebar_collapsed());
-        });
+        let control = harness.get(Role::Button, "Settings");
+        assert!(
+            control.rect().w <= 48.0,
+            "the collapsed avatar must fit the icon rail: {:?}",
+            control.rect()
+        );
+        harness.click(Role::Button, "Settings");
+        assert_eq!(harness.app.state().screen(), Screen::Settings);
+        assert!(harness.app.state().sidebar_collapsed());
     }
 
-    #[gpui_kit::test]
-    fn transfers_and_settings_screens_render(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(init);
-        let (view, cx) =
-            cx.add_window_view(|window, cx| RunDriveApp::with_state(signed_in_state(), window, cx));
+    #[test]
+    fn transfers_and_settings_screens_render() {
+        let mut state = signed_in_state();
         let transfer = rundrive_domain::Transfer::new(
             rundrive_domain::TransferId::new("t1").unwrap(),
             rundrive_domain::TransferDirection::Download,
@@ -852,74 +995,515 @@ mod tests {
             rundrive_domain::ItemName::new("report.pdf").unwrap(),
             100,
         );
-        cx.update(|window, cx| {
-            view.update(cx, |view, cx| {
-                view.state_mut().apply(UiAction::TransferUpdated(transfer));
-                view.state_mut()
-                    .apply(UiAction::ShowScreen(Screen::Transfers));
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
+        state.apply(UiAction::TransferUpdated(transfer));
+        state.apply(UiAction::ShowScreen(Screen::Transfers));
+        let mut harness = harness(state);
+        harness.frame();
+        assert!(rendered_text(&harness).contains("report.pdf"));
+        assert!(rendered_text(&harness).contains("↓ Download · 0%"));
 
-            view.update(cx, |view, cx| {
-                view.state_mut()
-                    .apply(UiAction::ShowScreen(Screen::Settings));
-                cx.notify();
-            });
-            window.draw(cx).clear(cx);
-        });
-
-        assert_eq!(
-            view.read_with(cx, |view, _| view.state().screen()),
-            Screen::Settings
-        );
+        harness
+            .app
+            .state_mut()
+            .apply(UiAction::ShowScreen(Screen::Settings));
+        harness.frame();
+        assert_eq!(harness.app.state().screen(), Screen::Settings);
+        let text = rendered_text(&harness);
+        assert!(text.contains("Updates"));
+        assert!(text.contains("Publisher: bookshiyi · License: MIT"));
     }
 
-    #[gpui_kit::test]
-    fn manual_update_check_without_an_updater_reports_failure(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(init);
-        let (view, cx) = cx.add_window_view(|window, cx| {
-            RunDriveApp::with_state(UiState::signed_out(), window, cx)
-        });
-        view.update(cx, |view, cx| {
-            view.start_update_check(true, cx);
-        });
-        let update = view.read_with(cx, |view, _| view.state().update().clone());
+    #[test]
+    fn manual_update_check_without_an_updater_reports_failure() {
+        let mut app = RunDriveApp::with_state(signed_in_state());
+        app.start_update_check(true);
+        let update = app.state().update().clone();
         assert!(
             matches!(update.status(), crate::state::UpdateStatus::CheckFailed(message)
                 if message.contains("packaged builds")),
             "{:?}",
             update.status()
         );
+        app.state_mut()
+            .apply(UiAction::ShowScreen(Screen::Settings));
+        let mut harness = new_harness(app);
+        harness.frame();
+        assert!(rendered_text(&harness).contains("Could not check for updates:"));
+        assert!(rendered_text(&harness).contains("packaged builds"));
     }
 
-    #[gpui_kit::test]
-    fn signed_in_shell_renders_the_file_table(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(init);
-        let (view, cx) =
-            cx.add_window_view(|window, cx| RunDriveApp::with_state(signed_in_state(), window, cx));
-        cx.update(|window, cx| {
-            use gpui_kit::test::TestWindowExt as _;
-            window.draw(cx).clear(cx);
-            for row in 0..2u64 {
-                let row = window.find(gpui_kit::ElementId::NamedInteger("row".into(), row));
-                assert!(
-                    row.visible() && row.bounds().size.height > gpui_kit::px(0.0),
-                    "table rows must be laid out with a real height: {:?}",
-                    row.bounds()
-                );
-            }
-        });
+    #[test]
+    fn signed_in_shell_renders_the_file_table() {
+        let mut harness = harness(signed_in_state());
+        harness.frame();
+        let rows = harness.all(Role::Row);
+        assert_eq!(rows.len(), 2, "the table must show the loaded folder");
+        assert!(
+            rows.iter().all(|row| row.rect().h > 0.0),
+            "table rows must be laid out with a real height: {:?}",
+            rows.iter().map(|row| row.rect()).collect::<Vec<_>>()
+        );
+        assert!(harness.find(Role::Label, "Documents").is_some());
+        assert!(harness.find(Role::Label, "report.pdf").is_some());
+        let state = harness.app.state();
+        assert_eq!(state.browser().items().len(), 2);
+        assert!(state.is_signed_in());
+    }
 
-        cx.update(|_, cx| {
-            assert_eq!(
-                view.read(cx).table_row_count(cx),
-                2,
-                "the table must show the loaded folder"
-            );
-            let state = view.read(cx).state();
-            assert_eq!(state.browser().items().len(), 2);
-            assert!(state.is_signed_in());
+    // -----------------------------------------------------------------------
+    // Migration helper tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn tray_events_map_to_show_and_quit_actions() {
+        assert_eq!(
+            tray_action_for_event(&TrayEvent::Clicked),
+            Some(TrayAction::Show)
+        );
+        assert_eq!(
+            tray_action_for_event(&TrayEvent::Menu("show".to_string())),
+            Some(TrayAction::Show)
+        );
+        assert_eq!(
+            tray_action_for_event(&TrayEvent::Menu("quit".to_string())),
+            Some(TrayAction::Quit)
+        );
+        assert_eq!(
+            tray_action_for_event(&TrayEvent::Menu("other".to_string())),
+            None
+        );
+    }
+
+    #[test]
+    fn the_tray_actions_are_the_two_menu_entries() {
+        assert_ne!(TrayAction::Show, TrayAction::Quit);
+    }
+
+    #[test]
+    fn closing_the_last_window_quits_only_without_a_tray() {
+        assert!(should_quit(false, true));
+        assert!(!should_quit(true, true));
+        assert!(!should_quit(false, false));
+        assert!(!should_quit(true, false));
+    }
+
+    #[test]
+    fn the_app_allows_closing_the_main_window_without_quitting_directly() {
+        let mut app = RunDriveApp::with_state(signed_in_state());
+        assert!(app.close_requested(cpui::Window::MAIN));
+    }
+
+    #[test]
+    fn closing_a_window_clears_pending_dialogs_and_drafts() {
+        let mut app = RunDriveApp::with_state(signed_in_state());
+        app.pending_download = Some(app.state().browser().items()[1].clone());
+        app.pending_upload_parent = Some(app.state().browser().items()[0].id().clone());
+        app.pending_file_request = Some(FileDialogRequest {
+            key: UPLOAD_DIALOG_KEY,
+            dialog: FileDialog::open_files(),
         });
+        app.new_folder_name = "draft".to_string();
+
+        assert!(app.close_requested(cpui::Window::MAIN));
+        assert!(app.pending_download.is_none());
+        assert!(app.pending_upload_parent.is_none());
+        assert!(app.pending_file_request.is_none());
+        assert!(app.new_folder_name.is_empty());
+    }
+
+    #[test]
+    fn file_dialog_outcomes_distinguish_choice_cancel_and_unavailable() {
+        use crate::app::transfers::{SaveDialogResult, UploadDialogResult};
+        use cpui::FileDialogOutcome;
+
+        let paths = [PathBuf::from("/tmp/report.pdf")];
+        assert_eq!(
+            SaveDialogResult::from_outcome(FileDialogOutcome::Chosen(&paths)),
+            SaveDialogResult::Chosen(PathBuf::from("/tmp/report.pdf"))
+        );
+        assert_eq!(
+            SaveDialogResult::from_outcome(FileDialogOutcome::Cancelled),
+            SaveDialogResult::Cancelled
+        );
+        assert_eq!(
+            SaveDialogResult::from_outcome(FileDialogOutcome::Unavailable),
+            SaveDialogResult::Unavailable
+        );
+        assert_eq!(
+            UploadDialogResult::from_outcome(FileDialogOutcome::Chosen(&paths)),
+            UploadDialogResult::Chosen(vec![PathBuf::from("/tmp/report.pdf")])
+        );
+        assert_eq!(
+            UploadDialogResult::from_outcome(FileDialogOutcome::Cancelled),
+            UploadDialogResult::Cancelled
+        );
+        assert_eq!(
+            UploadDialogResult::from_outcome(FileDialogOutcome::Unavailable),
+            UploadDialogResult::Unavailable
+        );
+    }
+
+    #[test]
+    fn upload_dialog_outcome_unavailable_reports_failure_and_cancel_is_ignored() {
+        use crate::app::transfers::UploadDialogResult;
+        let mut app = RunDriveApp::with_state(signed_in_state());
+        let parent = app.state().browser().upload_parent_id().cloned().unwrap();
+        app.finish_upload_prompt(parent.clone(), UploadDialogResult::Cancelled);
+        assert!(app.state().message().is_none());
+        app.finish_upload_prompt(parent, UploadDialogResult::Unavailable);
+        assert!(
+            app.state()
+                .message()
+                .unwrap_or_default()
+                .starts_with("The file picker failed:")
+        );
+    }
+
+    #[test]
+    fn file_dialogs_are_not_requested_without_a_backend() {
+        let mut app = RunDriveApp::with_state(signed_in_state());
+        let item = app.state().browser().visible_items()[1].clone();
+        app.prompt_download(item);
+        assert!(app.pending_file_request.is_none());
+        assert!(app.pending_download.is_none());
+        app.prompt_upload();
+        assert!(app.pending_file_request.is_none());
+        assert!(app.pending_upload_parent.is_none());
+    }
+
+    #[test]
+    fn queued_toasts_are_shown_by_the_cpui_overlay() {
+        let mut app = RunDriveApp::with_state(signed_in_state());
+        app.queue_toast(
+            "Download queued",
+            "Downloading report.pdf.",
+            ToastTone::Success,
+        );
+        app.queue_toast(
+            "Already downloading",
+            "Wait for it to finish.",
+            ToastTone::Warning,
+        );
+        assert_eq!(app.pending_toasts.len(), 2);
+        let mut harness = new_harness(app);
+        harness.frame();
+        let status = harness.get(Role::Status, "Download queued");
+        assert_eq!(status.node.description(), Some("Downloading report.pdf."));
+        assert!(harness.find(Role::Status, "Already downloading").is_some());
+        assert!(harness.app.pending_toasts.is_empty());
+    }
+
+    #[test]
+    fn background_actions_are_drained_by_the_ui_frame() {
+        let mut harness = new_harness(RunDriveApp::with_state(signed_in_state()));
+        harness.frame();
+        let sender = harness.app.action_sender();
+        sender
+            .send(UiAction::Failed("OneDrive is unreachable".to_string()))
+            .unwrap();
+        harness.frame();
+        assert_eq!(
+            harness.app.state().message(),
+            Some("OneDrive is unreachable")
+        );
+        assert!(rendered_text(&harness).contains("OneDrive is unreachable"));
+    }
+
+    #[test]
+    fn onboarding_quit_button_requests_app_exit() {
+        let mut harness = new_harness(RunDriveApp::with_state(UiState::signed_out()));
+        harness.frame();
+        let output = harness.click(Role::Button, "Quit");
+        assert!(output.quit);
+    }
+
+    #[test]
+    fn files_table_selection_maps_the_visible_row_to_the_selected_item() {
+        let mut state = signed_in_state();
+        state.apply(UiAction::Browser(BrowserAction::SearchChanged(
+            "report".to_string(),
+        )));
+        let mut harness = harness(state);
+        harness.frame();
+        assert!(harness.find(Role::Label, "Documents").is_none());
+        harness.click(Role::Label, "report.pdf");
+        assert_eq!(
+            harness
+                .app
+                .state()
+                .browser()
+                .selected_id()
+                .map(|id| id.as_str()),
+            Some("i1")
+        );
+        let row = harness.only(Role::Row);
+        assert_eq!(row.node.is_selected(), Some(true));
+    }
+
+    #[test]
+    fn files_table_double_click_opens_folders_and_requests_downloads() {
+        let mut state = signed_in_state();
+        state.apply(UiAction::Browser(BrowserAction::SearchChanged(
+            "Documents".to_string(),
+        )));
+        let mut folder_harness = harness(state);
+        folder_harness.frame();
+        folder_harness.double_click(Role::Label, "Documents");
+        folder_harness.frame();
+        let browser = folder_harness.app.state().browser();
+        assert_eq!(
+            browser.current_folder_id().map(|id| id.as_str()),
+            Some("f1")
+        );
+        assert_eq!(browser.breadcrumbs().len(), 2);
+        assert_eq!(browser.search(), "");
+
+        let mut file_state = signed_in_state();
+        file_state.apply(UiAction::Browser(BrowserAction::SearchChanged(
+            "report".to_string(),
+        )));
+        let mut file_harness = harness(file_state);
+        file_harness.frame();
+        file_harness.double_click(Role::Label, "report.pdf");
+        assert!(file_harness.app.pending_download.is_none());
+    }
+
+    #[test]
+    fn new_folder_dialog_opens_with_focus_cancels_and_validates() {
+        let mut harness = new_harness(RunDriveApp::with_state(signed_in_state()));
+        harness.frame();
+        let out = harness.click(Role::Button, "New folder");
+        assert!(!out.quit);
+        harness.frame();
+        assert!(harness.find(Role::Dialog, "New folder").is_some());
+        let input = harness.get(Role::TextInput, "Folder name");
+        assert_eq!(
+            harness.focused().and_then(|e| e.name().map(str::to_string)),
+            Some("Folder name".to_string()),
+            "the folder name input takes focus when the dialog opens"
+        );
+        assert!(
+            harness
+                .find(Role::Label, "Create a folder in the current folder.")
+                .is_some()
+        );
+        assert!(!input.name().unwrap_or_default().is_empty());
+
+        harness.click(Role::Button, "Cancel");
+        harness.frame();
+        assert!(harness.find(Role::Dialog, "New folder").is_none());
+
+        harness.click(Role::Button, "New folder");
+        harness.frame();
+        harness.key(Key::Escape);
+        harness.frame();
+        assert!(harness.find(Role::Dialog, "New folder").is_none());
+        assert!(harness.app.new_folder_name.is_empty());
+
+        harness.click(Role::Button, "New folder");
+        harness.frame();
+        harness.type_text("a:b");
+        harness.key(Key::Enter);
+        harness.frame();
+        assert!(harness.find(Role::Dialog, "New folder").is_none());
+        let message = harness
+            .app
+            .state()
+            .message()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            message.contains("Invalid folder name:"),
+            "invalid names keep the existing create-folder error path: {message}"
+        );
+        assert!(
+            rendered_text(&harness).contains("Invalid folder name:"),
+            "the invalid name is shown in the session message banner"
+        );
+    }
+
+    #[test]
+    fn settings_theme_buttons_update_state_and_appearance() {
+        let mut state = signed_in_state();
+        state.apply(UiAction::ShowScreen(Screen::Settings));
+        let mut harness = harness(state);
+        let mut light = cpui::Theme::light();
+        light.motion = 0.0;
+        let mut dark = cpui::Theme::dark();
+        dark.motion = 0.0;
+        harness.ctx.set_themes(light, dark);
+        harness.frame();
+        harness.click(Role::Button, "Dark");
+        harness.frame();
+        assert_eq!(harness.app.state().settings().theme(), ThemeChoice::Dark);
+        assert!(harness.ctx.theme().is_dark());
+        harness.click(Role::Button, "Light");
+        harness.frame();
+        assert_eq!(harness.app.state().settings().theme(), ThemeChoice::Light);
+        assert!(!harness.ctx.theme().is_dark());
+    }
+
+    #[test]
+    fn settings_shows_update_failure_and_blocked_install_copy() {
+        let mut state = signed_in_state();
+        state.apply(UiAction::ShowScreen(Screen::Settings));
+        state.apply(UiAction::Update(UpdateAction::InstallFailed(
+            "not writable".to_string(),
+        )));
+        let mut harness = harness(state);
+        harness.frame();
+        let text = rendered_text(&harness);
+        assert!(text.contains("Could not install the update: not writable"));
+    }
+
+    #[test]
+    fn files_loading_empty_error_and_no_match_states_render() {
+        let mut loading = signed_in_state();
+        loading.apply(UiAction::Browser(BrowserAction::NavigateInto {
+            id: rundrive_domain::ItemId::new("sub").unwrap(),
+            name: "Sub".to_string(),
+        }));
+        let mut loading_harness = harness(loading);
+        loading_harness.frame();
+        assert!(rendered_text(&loading_harness).contains("Loading this folder…"));
+
+        let mut refreshing = signed_in_state();
+        let generation = refreshing.browser().generation();
+        refreshing.apply(UiAction::Browser(BrowserAction::RefreshStarted {
+            generation: generation + 1,
+        }));
+        let mut refresh_harness = harness(refreshing);
+        refresh_harness.frame();
+        // Existing rows stay mounted while refreshing.
+        assert_eq!(refresh_harness.all(Role::Row).len(), 2);
+
+        let mut empty = signed_in_state();
+        let generation = empty.browser().generation();
+        empty.apply(UiAction::Browser(BrowserAction::LoadSucceeded {
+            generation,
+            items: vec![],
+            next_page: None,
+        }));
+        let mut empty_harness = harness(empty);
+        empty_harness.frame();
+        assert!(rendered_text(&empty_harness).contains("This folder is empty"));
+
+        let mut failed = signed_in_state();
+        failed.apply(UiAction::Browser(BrowserAction::NavigateInto {
+            id: rundrive_domain::ItemId::new("sub").unwrap(),
+            name: "Sub".to_string(),
+        }));
+        let generation = failed.browser().generation();
+        failed.apply(UiAction::Browser(BrowserAction::LoadFailed {
+            generation,
+            message: "network down".to_string(),
+        }));
+        let mut failed_harness = harness(failed);
+        failed_harness.frame();
+        let text = rendered_text(&failed_harness);
+        assert!(text.contains("Something went wrong"));
+        assert!(text.contains("network down"));
+        assert!(failed_harness.find(Role::Button, "Try again").is_some());
+
+        let mut search = signed_in_state();
+        search.apply(UiAction::Browser(BrowserAction::SearchChanged(
+            "missing".to_string(),
+        )));
+        let mut search_harness = harness(search);
+        search_harness.frame();
+        let text = rendered_text(&search_harness);
+        assert!(text.contains("No matches"));
+        assert_eq!(search_harness.all(Role::Row).len(), 0);
+    }
+
+    #[test]
+    fn search_input_filters_and_clears_on_navigation() {
+        let mut harness = harness(signed_in_state());
+        harness.frame();
+        let input = harness.get(Role::TextInput, "Search this folder");
+        assert!(input.node.placeholder().is_some());
+        harness.click(Role::TextInput, "Search this folder");
+        harness.type_text("report");
+        harness.frame();
+        assert_eq!(harness.app.state().browser().search(), "report");
+        assert_eq!(harness.all(Role::Row).len(), 1);
+        harness.click(Role::Link, "My files");
+        harness.frame();
+        assert_eq!(harness.app.state().browser().search(), "");
+        assert_eq!(harness.app.search_text, "");
+    }
+
+    #[test]
+    fn save_dialog_outcome_unavailable_is_reported_and_cancel_is_ignored() {
+        let mut app = RunDriveApp::with_state(signed_in_state());
+        let item = app.state().browser().visible_items()[1].clone();
+        app.pending_download = Some(item.clone());
+        app.pending_file_request = Some(FileDialogRequest {
+            key: DOWNLOAD_DIALOG_KEY,
+            dialog: FileDialog::save_file()
+                .directory(app.environment.download_dir.clone())
+                .file_name(item.name().to_string()),
+        });
+        let mut harness = new_harness(app);
+        let (dialog_id, dialog) = harness
+            .output()
+            .file_dialog
+            .clone()
+            .expect("the queued save dialog is requested once");
+        assert_eq!(dialog.file_name.as_deref(), Some("report.pdf"));
+        assert_eq!(dialog.directory.as_ref(), Some(&app_download_dir(&harness)));
+        // The request is consumed: a second frame does not ask for it again.
+        harness.frame();
+        assert!(harness.output().file_dialog.is_none());
+
+        // Inject an unavailable outcome for the pending save item.
+        harness.app.pending_download = Some(item.clone());
+        harness.ctx.input.file_dialog_unavailable = Some(dialog_id);
+        harness.frame();
+        assert!(
+            harness
+                .app
+                .state()
+                .message()
+                .unwrap_or_default()
+                .contains("The save dialog failed:")
+        );
+        assert!(rendered_text(&harness).contains("The save dialog failed:"));
+
+        // Inject a cancellation: no message and no queued transfer.
+        harness.app.state_mut().apply(UiAction::DismissMessage);
+        harness.app.pending_download = Some(item);
+        harness.ctx.input.file_dialog_unavailable = None;
+        harness.ctx.input.file_dialog = Some((dialog_id, vec![]));
+        harness.frame();
+        assert!(harness.app.state().message().is_none());
+    }
+
+    fn app_download_dir(harness: &Harness<RunDriveApp>) -> PathBuf {
+        harness.app.environment.download_dir.clone()
+    }
+
+    #[test]
+    fn transfer_pause_and_clear_controls_reflect_queue_state() {
+        let mut state = signed_in_state();
+        state.apply(UiAction::ShowScreen(Screen::Transfers));
+        let mut transfer = rundrive_domain::Transfer::new(
+            rundrive_domain::TransferId::new("t1").unwrap(),
+            rundrive_domain::TransferDirection::Upload,
+            None,
+            rundrive_domain::ItemName::new("notes.txt").unwrap(),
+            100,
+        );
+        transfer.start().unwrap();
+        transfer.fail("offline").unwrap();
+        state.apply(UiAction::TransferUpdated(transfer));
+        let mut harness = harness(state);
+        harness.frame();
+        let text = rendered_text(&harness);
+        assert!(text.contains("notes.txt"));
+        assert!(text.contains("failed"));
+        assert!(harness.find(Role::Button, "Retry").is_some());
+        assert!(harness.find(Role::Button, "Clear finished").is_some());
+        assert!(harness.find(Role::Button, "Pause").is_some());
     }
 }

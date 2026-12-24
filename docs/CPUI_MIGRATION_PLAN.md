@@ -1,6 +1,6 @@
 # RunDrive CPUI migration plan
 
-Status: active — Phase 0 complete; Phase 1/2 implementation in progress
+Status: complete — all phases implemented and verified (2026-12-25)
 Branch: `cpui-migration`
 Owner: bookshiyi
 Started: 2026-12-25

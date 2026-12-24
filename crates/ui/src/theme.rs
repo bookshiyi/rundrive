@@ -1,15 +1,29 @@
 //! Theme selection: system, light, or dark.
 
-use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Window};
+use cpui::Appearance;
 
 use crate::state::ThemeChoice;
 
-/// Applies the user's theme choice to the global GPUI Kit theme.
-pub fn apply(choice: ThemeChoice, window: Option<&mut Window>, cx: &mut App) {
+/// Maps the persisted theme choice to CPUI's appearance mode.
+///
+/// CPUI follows the desktop appearance itself for [`Appearance::System`]; no
+/// polling or platform code is needed here.
+pub fn appearance(choice: ThemeChoice) -> Appearance {
     match choice {
-        ThemeChoice::System => Theme::sync_system_appearance(window, cx),
-        ThemeChoice::Light => Theme::change(ThemeMode::Light, window, cx),
-        ThemeChoice::Dark => Theme::change(ThemeMode::Dark, window, cx),
+        ThemeChoice::System => Appearance::System,
+        ThemeChoice::Light => Appearance::Light,
+        ThemeChoice::Dark => Appearance::Dark,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_choices_map_to_cpui_appearances() {
+        assert_eq!(appearance(ThemeChoice::System), Appearance::System);
+        assert_eq!(appearance(ThemeChoice::Light), Appearance::Light);
+        assert_eq!(appearance(ThemeChoice::Dark), Appearance::Dark);
     }
 }

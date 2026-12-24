@@ -34,14 +34,14 @@ cargo tree -i cpui --locked          # CPUI must be present
 
 ## Tray smoke test (no Microsoft account needed)
 
-The tray can be verified over D-Bus while the app shows onboarding:
+The tray can be verified over D-Bus while the app is running:
 
 ```bash
 ./target/debug/rundrive >/tmp/rundrive.log 2>&1 &
 pid=$!
-sleep 6
+sleep 4
 
-name=$(busctl --user list | awk '/StatusNotifierItem-.*rundrive/ {print $1; exit}')
+name=$(busctl --user list --no-pager | awk -v pid="$pid" '$0 ~ "StatusNotifierItem-" pid "-" {print $1; exit}')
 echo "$name"
 gdbus introspect --session --dest "$name" --object-path /StatusNotifierItem | head
 gdbus call --session --dest "$name" --object-path /StatusNotifierItem \
@@ -58,9 +58,15 @@ sleep 2
 ps -p "$pid" >/dev/null && echo STILL_RUNNING || echo EXITED
 ```
 
-Observed on 2026-12-14 (Plasma 6 Wayland): the SNI name was
+Observed on 2026-12-14 (GPUI/ksni, Plasma 6 Wayland): the SNI name was
 `org.kde.StatusNotifierItem-<pid>-1`, `Activate` returned `()`, process stayed
 alive, and clicking the `Quit` menu item exited the process cleanly.
+
+Observed on 2026-12-25 (CPUI/cpui-desktop, Plasma Wayland): the SNI registered
+as `org.kde.StatusNotifierItem-<pid>-1` with title/id
+`io.github.bookshiyi.rundrive`, tooltip `RunDrive`, and menu ids
+1 = `Show RunDrive`, 2 = separator, 3 = `Quit`. Clicking Quit over D-Bus made
+the process exit with status 0.
 
 ## Live flow
 

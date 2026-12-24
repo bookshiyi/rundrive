@@ -4,7 +4,7 @@
 
 RunDrive is a Linux desktop client for a **single personal Microsoft OneDrive account**. Phase 1 (Plan C: remote browser + on-demand upload/download) is shipped. Phase 2 adds an **independent, safe OneDrive sync engine** in this workspace; S0 (read-only mirror) is implemented and tested; the next slice is a minimal UI/trigger (S0.5). The engine must not wrap `rclone` or `abraunegg/onedrive`.
 
-**Active migration (branch `cpui-migration`)**: the UI stack is being replaced from GPUI Kit/GPUI to **CPUI 0.4.x**. On this branch, `docs/CPUI_MIGRATION_PLAN.md` is the authoritative working goal and supersedes the old GPUI/Wayland-only stack notes below; CPUI's supported Linux targets (Wayland and X11) are allowed. See `docs/cpui-integration.md` once Phase 0 lands.
+**Active migration (branch `cpui-migration`)**: the UI stack is being replaced from GPUI Kit/GPUI to **CPUI 0.4.x**. On this branch, `docs/CPUI_MIGRATION_PLAN.md` is the authoritative working goal and supersedes the old GPUI/Wayland-only stack notes below; CPUI's supported Linux targets (Wayland and X11) are allowed. See `docs/cpui-integration.md` for verified CPUI APIs and gaps.
 
 Read these first:
 
@@ -13,7 +13,7 @@ Read these first:
 - `docs/SYNC_PLAN.md` — sync engine architecture, state schema, safety rules, S0–S3
 - `docs/SYNC_ENGINE_RESEARCH.md` — upstream projects, licenses, Graph delta/Socket.IO facts
 - `docs/CPUI_MIGRATION_PLAN.md` — active CPUI migration goal, phases, and acceptance criteria
-- `docs/cpui-integration.md` — verified CPUI 0.4.x bootstrap/components/tray notes (created in Phase 0; replaces the old GPUI notes)
+- `docs/cpui-integration.md` — verified CPUI 0.4.x bootstrap/components/tray notes (replaces the old GPUI notes)
 - `docs/VERIFICATION.md` — manual Wayland/live-account verification checklist
 - `docs/PROGRESS.md` — current status and next step
 - `docs/HISTORY.md` — archived phase/TDD log (read only when you need history)

@@ -5,22 +5,19 @@ impl RunDriveApp {
     // Transfers
     // -----------------------------------------------------------------------
 
-    pub(crate) fn refresh_queue(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_queue(&mut self) {
         let Some(services) = self.services() else {
             return;
         };
         let session_id = self.state.session_id();
-        self.apply_ui_action(
-            UiAction::QueueRefreshed {
-                session_id,
-                transfers: services.transfers(),
-                status: services.queue_status(),
-            },
-            cx,
-        );
+        self.apply_ui_action(UiAction::QueueRefreshed {
+            session_id,
+            transfers: services.transfers(),
+            status: services.queue_status(),
+        });
     }
 
-    pub(crate) fn cancel_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_transfer(&mut self, id: TransferId) {
         let Some(services) = self.services() else {
             return;
         };
@@ -29,10 +26,10 @@ impl RunDriveApp {
                 "That transfer can no longer be cancelled.".to_string(),
             )));
         }
-        cx.notify();
+        self.wake();
     }
 
-    pub(crate) fn retry_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {
+    pub(crate) fn retry_transfer(&mut self, id: TransferId) {
         let Some(services) = self.services() else {
             return;
         };
@@ -41,20 +38,20 @@ impl RunDriveApp {
                 "That transfer cannot be retried.".to_string(),
             )));
         }
-        cx.notify();
+        self.wake();
     }
 
-    pub(crate) fn clear_finished(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn clear_finished(&mut self) {
         let Some(services) = self.services() else {
             return;
         };
         services.clear_finished();
         self.state
             .apply(UiAction::Queue(QueueAction::FinishedCleared));
-        cx.notify();
+        self.wake();
     }
 
-    pub(crate) fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_pause(&mut self) {
         let Some(services) = self.services() else {
             return;
         };
@@ -67,12 +64,12 @@ impl RunDriveApp {
         services.set_paused(paused);
         self.state
             .apply(UiAction::Queue(QueueAction::PauseChanged(paused)));
-        cx.notify();
+        self.wake();
     }
 
-    pub(crate) fn dismiss_queue_error(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn dismiss_queue_error(&mut self) {
         self.state
             .apply(UiAction::Queue(QueueAction::DismissedError));
-        cx.notify();
+        self.wake();
     }
 }

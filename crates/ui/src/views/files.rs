@@ -1,25 +1,14 @@
 //! Files screen: folder table, pagination, and the search/no-match states.
 
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    label::Label,
-    table::DataTable,
-    v_flex,
-};
-use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement, Styled, Window, div,
-};
+use cpui::{IconName, Style, Ui};
+use rundrive_domain::DriveItem;
 
 use crate::app::RunDriveApp;
+use crate::components::files_table::{files_table, selected_row_index};
 use crate::components::state_views::{empty_block, error_block, loading_block};
 
-pub fn render(
-    app: &mut RunDriveApp,
-    _window: &mut Window,
-    cx: &mut Context<RunDriveApp>,
-) -> AnyElement {
+pub fn render(app: &mut RunDriveApp, ui: &mut Ui<'_>) {
+    let theme = ui.theme();
     let browser = app.state().browser();
     let has_drive = browser.has_drive();
     let loading = browser.is_loading();
@@ -31,151 +20,130 @@ pub fn render(
     let searching = browser.is_searching();
     let no_matches = browser.has_no_matches();
     let total = browser.items().len();
-    let visible = browser.visible_items().len();
-    let table = app.table().clone();
+    let visible_items: Vec<DriveItem> = browser.visible_items().into_iter().cloned().collect();
+    let selected_id = browser.selected_id().cloned();
+    let visible = visible_items.len();
 
-    let muted = cx.theme().muted_foreground;
-    let border = cx.theme().border;
-
-    let mut content = div().flex().flex_col().size_full().gap_2().p_3();
-
-    if loading && !has_items {
-        content = content.child(loading_block("Loading this folder…", cx));
-    } else if !has_items {
-        content = content.child(match (has_drive, error.as_deref()) {
-            (_, Some(message)) => v_flex()
-                .size_full()
-                .gap_3()
-                .items_center()
-                .justify_center()
-                .child(error_block(message, cx))
-                .child(
-                    Button::new("retry-load")
-                        .primary()
-                        .label("Try again")
-                        .on_click(cx.listener(|this, _, _window, cx| this.retry_load(cx))),
+    ui.container(Style::column().fill().gap(8.0).p(12.0))
+        .children(|ui| {
+            if loading && !has_items {
+                loading_block(ui, "Loading this folder…");
+            } else if !has_items {
+                ui.container(
+                    Style::column()
+                        .fill()
+                        .gap(12.0)
+                        .items_center()
+                        .justify_center(),
                 )
-                .into_any_element(),
-            (false, None) => v_flex()
-                .size_full()
-                .gap_3()
-                .items_center()
-                .justify_center()
-                .child(error_block(
-                    "RunDrive could not open your OneDrive folder yet.",
-                    cx,
-                ))
-                .child(
-                    Button::new("retry-drive")
-                        .primary()
-                        .label("Try again")
-                        .on_click(cx.listener(|this, _, _window, cx| this.retry_load(cx))),
-                )
-                .into_any_element(),
-            (true, None) => empty_block(
-                "This folder is empty",
-                "Use Upload to add files, or New folder to organise this folder.",
-                IconName::FolderOpen,
-                cx,
-            ),
-        });
-    } else {
-        // Rows exist: show them even while refreshing so the list never blinks.
-        // A failed page append retries that page, not the whole folder.
-        if let Some(message) = error.as_deref() {
-            content = content.child(retry_banner(
-                message,
-                "retry-banner",
-                RunDriveApp::retry_load,
-                cx,
-            ));
-        } else if let Some(message) = append_error.as_deref() {
-            content = content.child(retry_banner(
-                message,
-                "retry-more-banner",
-                RunDriveApp::retry_load_more,
-                cx,
-            ));
-        } else if no_matches {
-            content = content.child(empty_block(
-                "No matches",
-                "No item in this folder matches your search.",
-                IconName::Search,
-                cx,
-            ));
-        }
+                .children(|ui| match (has_drive, error.as_deref()) {
+                    (_, Some(message)) => {
+                        error_block(ui, message);
+                        if ui.button("Try again").primary().clicked() {
+                            app.retry_load();
+                        }
+                    }
+                    (false, None) => {
+                        error_block(ui, "RunDrive could not open your OneDrive folder yet.");
+                        if ui.button("Try again").primary().clicked() {
+                            app.retry_load();
+                        }
+                    }
+                    (true, None) => {
+                        empty_block(
+                            ui,
+                            "This folder is empty",
+                            "Use Upload to add files, or New folder to organise this folder.",
+                            IconName::FolderOpen,
+                        );
+                    }
+                });
+            } else {
+                // Rows exist: show them even while refreshing so the list never blinks.
+                // A failed page append retries that page, not the whole folder.
+                if let Some(message) = error.as_deref() {
+                    retry_banner(app, ui, message, RunDriveApp::retry_load);
+                } else if let Some(message) = append_error.as_deref() {
+                    retry_banner(app, ui, message, RunDriveApp::retry_load_more);
+                } else if no_matches {
+                    empty_block(
+                        ui,
+                        "No matches",
+                        "No item in this folder matches your search.",
+                        IconName::Search,
+                    );
+                }
 
-        if !no_matches {
-            content = content.child(
-                div()
-                    .id("files-table-host")
-                    .flex_1()
-                    .min_h_0()
-                    .border_1()
-                    .border_color(border)
-                    .rounded_md()
-                    .child(DataTable::new(&table).stripe(true).bordered(false)),
-            );
-            content = content.child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(
-                        Label::new(if searching {
+                if !no_matches {
+                    ui.container(
+                        Style::column()
+                            .fill()
+                            .border(1.0, theme.border)
+                            .rounded(theme.radius),
+                    )
+                    .children(|ui| {
+                        let mut selected_row =
+                            selected_row_index(&visible_items, selected_id.as_ref());
+                        let response = files_table(ui, &visible_items, &mut selected_row);
+                        if response.changed() {
+                            let id = selected_row
+                                .and_then(|row| visible_items.get(row))
+                                .map(|item| item.id().clone());
+                            app.select_visible_row(id);
+                        }
+                        if let Some(row) = response.activated()
+                            && let Some(item) = visible_items.get(row).cloned()
+                        {
+                            app.activate_item(item);
+                        }
+                    });
+                    ui.row().w_fill().gap(12.0).items_center().children(|ui| {
+                        let count = if searching {
                             format!("{visible} of {total} shown")
                         } else if total == 1 {
                             "1 item".to_string()
                         } else {
                             format!("{total} items")
-                        })
-                        .text_xs()
-                        .text_color(muted),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("load-more")
-                            .secondary()
-                            .label(if loading_more {
+                        };
+                        ui.text(count).text_sm().text_color(theme.muted_foreground);
+                        ui.spacer();
+                        if ui
+                            .button(if loading_more {
                                 "Loading…"
                             } else {
                                 "Load more"
                             })
                             .loading(loading_more)
                             .disabled(!has_more || loading_more)
-                            .on_click(cx.listener(|this, _, _window, cx| this.load_more(cx))),
-                    ),
-            );
-        }
-    }
-
-    v_flex()
-        .size_full()
-        .min_h_0()
-        .child(content)
-        .into_any_element()
+                            .clicked()
+                        {
+                            app.load_more();
+                        }
+                    });
+                }
+            }
+        });
 }
 
 fn retry_banner(
+    app: &mut RunDriveApp,
+    ui: &mut Ui<'_>,
     message: &str,
-    button_id: &'static str,
-    retry: fn(&mut RunDriveApp, &mut Context<RunDriveApp>),
-    cx: &mut Context<RunDriveApp>,
-) -> AnyElement {
-    let danger = cx.theme().danger;
-    h_flex()
-        .gap_2()
+    retry: fn(&mut RunDriveApp),
+) {
+    let theme = ui.theme();
+    ui.row()
+        .w_fill()
+        .gap(8.0)
         .items_center()
-        .p_2()
-        .rounded_md()
-        .border_1()
-        .border_color(danger)
-        .child(Icon::new(IconName::CircleAlert).small().text_color(danger))
-        .child(Label::new(message.to_string()).text_color(danger))
-        .child(
-            Button::new(button_id)
-                .ghost()
-                .label("Retry")
-                .on_click(cx.listener(move |this, _, _window, cx| retry(this, cx))),
-        )
-        .into_any_element()
+        .p(8.0)
+        .rounded(theme.radius)
+        .border(1.0, theme.danger)
+        .children(|ui| {
+            ui.icon(IconName::Error).size(14.0).text_color(theme.danger);
+            ui.text(message.to_string()).text_color(theme.danger);
+            if ui.button("Retry").ghost().clicked() {
+                retry(app);
+            }
+        });
 }
