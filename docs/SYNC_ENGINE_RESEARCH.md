@@ -1,6 +1,6 @@
 # RunDrive — OneDrive 同步引擎选型调研
 
-Status: research only; no code or product scope changed
+Status: historical research snapshot (2026-12-16); S0 was implemented later and is now in scope (see `docs/SYNC_PLAN.md` and `docs/PROGRESS.md`). The "current state" section below describes the repository before S0.
 Last updated: 2026-12-16
 
 本文回答两个问题：

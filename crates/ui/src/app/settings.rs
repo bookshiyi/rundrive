@@ -59,12 +59,19 @@ impl RunDriveApp {
                 theme: Some(theme.as_str().to_string()),
                 update_channel: update_channel_preference,
             };
-            let action = match services.save_settings(&settings) {
-                Ok(()) => UiAction::Settings(SettingsAction::SaveSucceeded {
+            let action = match tokio::task::spawn_blocking(move || {
+                services.save_settings(&settings)
+            })
+            .await
+            {
+                Ok(Ok(())) => UiAction::Settings(SettingsAction::SaveSucceeded {
                     theme,
                     update_channel,
                 }),
-                Err(error) => UiAction::Settings(SettingsAction::SaveFailed(error.to_string())),
+                Ok(Err(error)) => UiAction::Settings(SettingsAction::SaveFailed(error.to_string())),
+                Err(error) => UiAction::Settings(SettingsAction::SaveFailed(format!(
+                    "settings save task failed: {error}"
+                ))),
             };
             let _ = sender.send(action);
         }));

@@ -14,12 +14,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import metadata  # noqa: E402
 
-PKGNAME = "rundrive-bin"
-REPO = "bookshiyi/rundrive"
-TARGETS = {
-    "x86_64": "x86_64-unknown-linux-gnu",
-    "aarch64": "aarch64-unknown-linux-gnu",
-}
+PKGNAME = metadata.AUR_PKGNAME
+REPO = metadata.REPO
+TARGETS = {target["arch_arch"]: target["triple"] for target in metadata.TARGETS}
 DESCRIPTION = metadata.DESCRIPTION
 URL = metadata.HOMEPAGE
 DEPENDS = metadata.PACKAGE_DEPENDS["archlinux"]

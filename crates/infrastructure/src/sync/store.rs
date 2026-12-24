@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rundrive_application::{AppResult, SyncStateStore};
 use rundrive_domain::{
-    AccountId, AppError, ContentHash, DeltaPage, DeltaToken, ItemId, ItemName, RemoteChange,
-    SyncItem, SyncItemKind,
+    AccountId, AppError, DeltaPage, DeltaToken, ItemId, ItemName, RemoteChange, SyncItem,
+    SyncItemKind,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -24,8 +24,6 @@ CREATE TABLE IF NOT EXISTS items (
     revision            TEXT NOT NULL,
     size                INTEGER NOT NULL,
     mtime               TEXT NOT NULL,
-    hash                TEXT,
-    ctag                TEXT,
     deleted             INTEGER NOT NULL DEFAULT 0,
     downloaded_revision TEXT,
     downloaded_size     INTEGER,
@@ -214,91 +212,43 @@ fn ensure_column(
     Ok(())
 }
 
+const SCHEMA_VERSION: i64 = 5;
+
 fn migrate(connection: &mut Connection) -> AppResult<()> {
     let version: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(map_sql)?;
-    match version {
-        0 => {
-            let transaction = connection.transaction().map_err(map_sql)?;
-            // A legacy database may already have an `items` table but still
-            // report version 0. Add any missing columns before the index batch.
-            transaction.execute_batch(SCHEMA_TABLES).map_err(map_sql)?;
-            for (column, declaration) in [
-                ("downloaded_revision", "TEXT"),
-                ("downloaded_size", "INTEGER"),
-                ("downloaded_mtime", "TEXT"),
-                ("downloaded_path", "TEXT"),
-                ("downloaded_local_hash", "TEXT"),
-                ("dir_ready_revision", "TEXT"),
-                ("last_error", "TEXT"),
-                ("not_found_count", "INTEGER NOT NULL DEFAULT 0"),
-            ] {
-                ensure_column(&transaction, "items", column, declaration)?;
-            }
-            transaction.execute_batch(SCHEMA_INDEXES).map_err(map_sql)?;
-            transaction
-                .execute_batch("PRAGMA user_version = 4;")
-                .map_err(map_sql)?;
-            transaction.commit().map_err(map_sql)?;
-            Ok(())
-        }
-        1 => {
-            let transaction = connection.transaction().map_err(map_sql)?;
-            transaction.execute_batch(SCHEMA_TABLES).map_err(map_sql)?;
-            ensure_column(&transaction, "items", "downloaded_path", "TEXT")?;
-            ensure_column(&transaction, "items", "downloaded_local_hash", "TEXT")?;
-            ensure_column(
-                &transaction,
-                "items",
-                "not_found_count",
-                "INTEGER NOT NULL DEFAULT 0",
-            )?;
-            transaction.execute_batch(SCHEMA_INDEXES).map_err(map_sql)?;
-            transaction
-                .execute_batch("PRAGMA user_version = 4;")
-                .map_err(map_sql)?;
-            transaction.commit().map_err(map_sql)?;
-            Ok(())
-        }
-        2 => {
-            let transaction = connection.transaction().map_err(map_sql)?;
-            transaction.execute_batch(SCHEMA_TABLES).map_err(map_sql)?;
-            ensure_column(&transaction, "items", "downloaded_local_hash", "TEXT")?;
-            ensure_column(
-                &transaction,
-                "items",
-                "not_found_count",
-                "INTEGER NOT NULL DEFAULT 0",
-            )?;
-            transaction.execute_batch(SCHEMA_INDEXES).map_err(map_sql)?;
-            transaction
-                .execute_batch("PRAGMA user_version = 4;")
-                .map_err(map_sql)?;
-            transaction.commit().map_err(map_sql)?;
-            Ok(())
-        }
-        3 => {
-            let transaction = connection.transaction().map_err(map_sql)?;
-            transaction.execute_batch(SCHEMA_TABLES).map_err(map_sql)?;
-            ensure_column(
-                &transaction,
-                "items",
-                "not_found_count",
-                "INTEGER NOT NULL DEFAULT 0",
-            )?;
-            transaction.execute_batch(SCHEMA_INDEXES).map_err(map_sql)?;
-            transaction
-                .execute_batch("PRAGMA user_version = 4;")
-                .map_err(map_sql)?;
-            transaction.commit().map_err(map_sql)?;
-            Ok(())
-        }
-        4 => Ok(()),
-        other => Err(AppError::Configuration(format!(
-            "sync state schema version {other} is not supported"
-        ))),
+    if version == SCHEMA_VERSION {
+        return Ok(());
     }
+    if !(0..=SCHEMA_VERSION).contains(&version) {
+        return Err(AppError::Configuration(format!(
+            "sync state schema version {version} is not supported"
+        )));
+    }
+    let transaction = connection.transaction().map_err(map_sql)?;
+    // Every older version heals to the same schema idempotently: a legacy
+    // database may already contain an `items` table with a stale version and a
+    // missing column, so ensure all columns rather than branching per version.
+    transaction.execute_batch(SCHEMA_TABLES).map_err(map_sql)?;
+    for (column, declaration) in [
+        ("downloaded_revision", "TEXT"),
+        ("downloaded_size", "INTEGER"),
+        ("downloaded_mtime", "TEXT"),
+        ("downloaded_path", "TEXT"),
+        ("downloaded_local_hash", "TEXT"),
+        ("dir_ready_revision", "TEXT"),
+        ("last_error", "TEXT"),
+        ("not_found_count", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        ensure_column(&transaction, "items", column, declaration)?;
+    }
+    transaction.execute_batch(SCHEMA_INDEXES).map_err(map_sql)?;
+    transaction
+        .pragma_update(None, "user_version", SCHEMA_VERSION)
+        .map_err(map_sql)?;
+    transaction.commit().map_err(map_sql)?;
+    Ok(())
 }
 
 #[async_trait]
@@ -345,7 +295,10 @@ impl SyncStateStore for SqliteSyncStore {
                     .execute("DELETE FROM items", [])
                     .map_err(map_sql)?;
                 transaction
-                    .execute("DELETE FROM meta WHERE key = 'delta_link'", [])
+                    .execute(
+                        "DELETE FROM meta WHERE key IN ('delta_link', 'resync_pending')",
+                        [],
+                    )
                     .map_err(map_sql)?;
                 for (key, value) in [
                     ("account_id", &account),
@@ -410,6 +363,60 @@ impl SyncStateStore for SqliteSyncStore {
         .await
     }
 
+    async fn begin_resync(&self) -> AppResult<()> {
+        self.call(|connection| {
+            let transaction = connection.transaction().map_err(map_sql)?;
+            transaction
+                .execute("DELETE FROM meta WHERE key = 'delta_link'", [])
+                .map_err(map_sql)?;
+            transaction
+                .execute(
+                    "INSERT INTO meta (key, value) VALUES ('resync_pending', '1')
+                     ON CONFLICT(key) DO UPDATE SET value = '1'",
+                    [],
+                )
+                .map_err(map_sql)?;
+            transaction.commit().map_err(map_sql)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn resync_pending(&self) -> AppResult<bool> {
+        self.call(|connection| {
+            let value: Option<String> = connection
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'resync_pending'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(map_sql)?;
+            Ok(value.is_some())
+        })
+        .await
+    }
+
+    async fn finish_resync(&self, cursor: &DeltaToken) -> AppResult<()> {
+        let value = cursor.as_str().to_string();
+        self.call(move |connection| {
+            let transaction = connection.transaction().map_err(map_sql)?;
+            transaction
+                .execute(
+                    "INSERT INTO meta (key, value) VALUES ('delta_link', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![value],
+                )
+                .map_err(map_sql)?;
+            transaction
+                .execute("DELETE FROM meta WHERE key = 'resync_pending'", [])
+                .map_err(map_sql)?;
+            transaction.commit().map_err(map_sql)?;
+            Ok(())
+        })
+        .await
+    }
+
     async fn apply_page(&self, page: &DeltaPage, root_id: &ItemId) -> AppResult<()> {
         let page = page.clone();
         let root_id = root_id.clone();
@@ -436,8 +443,8 @@ impl SyncStateStore for SqliteSyncStore {
                             .execute(
                                 "INSERT INTO items
                                    (cloud_id, parent_id, name, kind, revision, size, mtime,
-                                    hash, ctag, deleted)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)
+                                    deleted)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)
                                  ON CONFLICT(cloud_id) DO UPDATE SET
                                    parent_id = COALESCE(excluded.parent_id, items.parent_id),
                                    name = excluded.name,
@@ -445,29 +452,9 @@ impl SyncStateStore for SqliteSyncStore {
                                    revision = excluded.revision,
                                    size = excluded.size,
                                    mtime = excluded.mtime,
-                                   hash = excluded.hash,
-                                   ctag = excluded.ctag,
                                    deleted = 0,
                                    last_error = NULL,
-                                   not_found_count = 0,
-                                   downloaded_revision = CASE
-                                     WHEN items.revision = excluded.revision
-                                     THEN items.downloaded_revision ELSE NULL END,
-                                   downloaded_size = CASE
-                                     WHEN items.revision = excluded.revision
-                                     THEN items.downloaded_size ELSE NULL END,
-                                   downloaded_mtime = CASE
-                                     WHEN items.revision = excluded.revision
-                                     THEN items.downloaded_mtime ELSE NULL END,
-                                   downloaded_path = CASE
-                                     WHEN items.revision = excluded.revision
-                                     THEN items.downloaded_path ELSE NULL END,
-                                   downloaded_local_hash = CASE
-                                     WHEN items.revision = excluded.revision
-                                     THEN items.downloaded_local_hash ELSE NULL END,
-                                   dir_ready_revision = CASE
-                                     WHEN items.revision = excluded.revision
-                                     THEN items.dir_ready_revision ELSE NULL END",
+                                   not_found_count = 0",
                                 params![
                                     item.id().as_str(),
                                     parent_id,
@@ -476,8 +463,6 @@ impl SyncStateStore for SqliteSyncStore {
                                     item.revision(),
                                     size,
                                     item.version().mtime().to_rfc3339(),
-                                    item.version().hash().map(ContentHash::as_str),
-                                    item.version().ctag(),
                                 ],
                             )
                             .map_err(map_sql)?;
@@ -519,12 +504,58 @@ impl SyncStateStore for SqliteSyncStore {
         .await
     }
 
+    async fn tombstone_unseen(&self, seen: &[ItemId]) -> AppResult<u32> {
+        let seen: Vec<String> = seen.iter().map(|id| id.as_str().to_string()).collect();
+        self.call(move |connection| {
+            let transaction = connection.transaction().map_err(map_sql)?;
+            transaction
+                .execute_batch(
+                    "CREATE TEMP TABLE IF NOT EXISTS resync_seen (
+                         cloud_id TEXT PRIMARY KEY
+                     );
+                     DELETE FROM resync_seen;",
+                )
+                .map_err(map_sql)?;
+            {
+                let mut statement = transaction
+                    .prepare("INSERT OR IGNORE INTO resync_seen (cloud_id) VALUES (?1)")
+                    .map_err(map_sql)?;
+                for id in &seen {
+                    statement.execute(params![id]).map_err(map_sql)?;
+                }
+            }
+            let changed = transaction
+                .execute(
+                    "UPDATE items SET
+                       deleted = 1,
+                       downloaded_revision = NULL,
+                       downloaded_size = NULL,
+                       downloaded_mtime = NULL,
+                       downloaded_path = NULL,
+                       downloaded_local_hash = NULL,
+                       dir_ready_revision = NULL,
+                       last_error = NULL,
+                       not_found_count = 0
+                     WHERE deleted = 0
+                       AND cloud_id NOT IN (SELECT cloud_id FROM resync_seen)",
+                    [],
+                )
+                .map_err(map_sql)?;
+            transaction
+                .execute("DELETE FROM resync_seen", [])
+                .map_err(map_sql)?;
+            transaction.commit().map_err(map_sql)?;
+            Ok(changed as u32)
+        })
+        .await
+    }
+
     async fn load_items(&self) -> AppResult<Vec<SyncItem>> {
         self.call(|connection| {
             let mut statement = connection
                 .prepare(
                     "SELECT cloud_id, parent_id, name, kind, revision, size, mtime,
-                            hash, ctag, deleted, downloaded_revision, downloaded_size,
+                            deleted, downloaded_revision, downloaded_size,
                             downloaded_mtime, downloaded_path, downloaded_local_hash,
                             dir_ready_revision, last_error
                      FROM items",
@@ -540,16 +571,14 @@ impl SyncStateStore for SqliteSyncStore {
                         revision: row.get(4)?,
                         size: row.get(5)?,
                         mtime: row.get(6)?,
-                        hash: row.get(7)?,
-                        ctag: row.get(8)?,
-                        deleted: row.get(9)?,
-                        downloaded_revision: row.get(10)?,
-                        downloaded_size: row.get(11)?,
-                        downloaded_mtime: row.get(12)?,
-                        downloaded_path: row.get(13)?,
-                        downloaded_local_hash: row.get(14)?,
-                        dir_ready_revision: row.get(15)?,
-                        last_error: row.get(16)?,
+                        deleted: row.get(7)?,
+                        downloaded_revision: row.get(8)?,
+                        downloaded_size: row.get(9)?,
+                        downloaded_mtime: row.get(10)?,
+                        downloaded_path: row.get(11)?,
+                        downloaded_local_hash: row.get(12)?,
+                        dir_ready_revision: row.get(13)?,
+                        last_error: row.get(14)?,
                     })
                 })
                 .map_err(map_sql)?;
@@ -708,8 +737,6 @@ struct RawItem {
     revision: String,
     size: i64,
     mtime: String,
-    hash: Option<String>,
-    ctag: Option<String>,
     deleted: i64,
     downloaded_revision: Option<String>,
     downloaded_size: Option<i64>,
@@ -749,8 +776,6 @@ impl RawItem {
             size,
             parse_mtime(&self.mtime)?,
         );
-        item.hash = self.hash.map(ContentHash::new).transpose()?;
-        item.ctag = self.ctag;
         item.deleted = self.deleted != 0;
         item.downloaded_revision = self.downloaded_revision;
         item.downloaded_size = downloaded_size;

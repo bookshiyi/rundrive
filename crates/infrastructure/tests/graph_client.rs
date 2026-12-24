@@ -425,6 +425,7 @@ async fn simple_upload_puts_the_content_and_parses_the_item() {
             &ItemId::new("folder-1").unwrap(),
             &ItemName::new("hello world.txt").unwrap(),
             b"hello".to_vec().into(),
+            &CancelToken::new(),
         )
         .await
         .unwrap();
@@ -461,6 +462,7 @@ async fn create_upload_session_posts_the_item_metadata() {
         .create_upload_session(
             &ItemId::new("folder-1").unwrap(),
             &ItemName::new("big.bin").unwrap(),
+            &CancelToken::new(),
         )
         .await
         .unwrap();
@@ -486,7 +488,13 @@ async fn upload_chunk_sends_content_range_and_parses_progress() {
     let session =
         rundrive_application::UploadSession::new(format!("{}/upload/session-1", server.uri()));
     let outcome = client
-        .upload_chunk(&session, 0, 20, [0u8; 11].to_vec().into())
+        .upload_chunk(
+            &session,
+            0,
+            20,
+            [0u8; 11].to_vec().into(),
+            &CancelToken::new(),
+        )
         .await
         .unwrap();
 
@@ -514,7 +522,13 @@ async fn upload_chunk_completion_parses_the_drive_item() {
     let session =
         rundrive_application::UploadSession::new(format!("{}/upload/session-1", server.uri()));
     let outcome = client
-        .upload_chunk(&session, 0, 4, [0u8; 4].to_vec().into())
+        .upload_chunk(
+            &session,
+            0,
+            4,
+            [0u8; 4].to_vec().into(),
+            &CancelToken::new(),
+        )
         .await
         .unwrap();
 
@@ -532,7 +546,7 @@ async fn an_empty_upload_chunk_is_rejected_before_the_request() {
         rundrive_application::UploadSession::new(format!("{}/upload/session-1", server.uri()));
 
     let error = client
-        .upload_chunk(&session, 0, 4, bytes::Bytes::new())
+        .upload_chunk(&session, 0, 4, bytes::Bytes::new(), &CancelToken::new())
         .await
         .expect_err("empty chunks are not valid Content-Range requests");
     assert!(matches!(error, AppError::Protocol(_)));
@@ -553,7 +567,13 @@ async fn a_404_upload_chunk_means_the_session_expired() {
         rundrive_application::UploadSession::new(format!("{}/upload/session-1", server.uri()));
     assert_eq!(
         client
-            .upload_chunk(&session, 0, 4, [0u8; 4].to_vec().into())
+            .upload_chunk(
+                &session,
+                0,
+                4,
+                [0u8; 4].to_vec().into(),
+                &CancelToken::new()
+            )
             .await,
         Err(AppError::UploadSessionExpired)
     );
@@ -572,7 +592,10 @@ async fn cancelling_an_upload_session_deletes_it() {
     let (client, _, _) = test_client(&server).await;
     let session =
         rundrive_application::UploadSession::new(format!("{}/upload/session-1", server.uri()));
-    client.cancel_upload_session(&session).await.unwrap();
+    client
+        .cancel_upload_session(&session, &CancelToken::new())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -934,7 +957,13 @@ async fn a_416_chunk_reports_the_next_offset_so_the_upload_can_resume() {
     let session =
         rundrive_application::UploadSession::new(format!("{}/upload/session-1", server.uri()));
     let outcome = client
-        .upload_chunk(&session, 0, 20000, [0u8; 4].to_vec().into())
+        .upload_chunk(
+            &session,
+            0,
+            20000,
+            [0u8; 4].to_vec().into(),
+            &CancelToken::new(),
+        )
         .await
         .unwrap();
 
@@ -962,7 +991,13 @@ async fn a_416_chunk_without_a_range_restarts_the_upload_session() {
 
     assert_eq!(
         client
-            .upload_chunk(&session, 0, 4, [0u8; 4].to_vec().into())
+            .upload_chunk(
+                &session,
+                0,
+                4,
+                [0u8; 4].to_vec().into(),
+                &CancelToken::new()
+            )
             .await,
         Err(AppError::UploadSessionExpired)
     );
@@ -1052,7 +1087,13 @@ async fn upload_chunk_errors_do_not_leak_the_pre_authenticated_url() {
     ));
 
     let error = client
-        .upload_chunk(&session, 0, 4, [0u8; 4].to_vec().into())
+        .upload_chunk(
+            &session,
+            0,
+            4,
+            [0u8; 4].to_vec().into(),
+            &CancelToken::new(),
+        )
         .await
         .unwrap_err()
         .to_string();
@@ -1070,7 +1111,7 @@ async fn cancelling_an_upload_session_does_not_leak_the_pre_authenticated_url() 
     ));
 
     let error = client
-        .cancel_upload_session(&session)
+        .cancel_upload_session(&session, &CancelToken::new())
         .await
         .unwrap_err()
         .to_string();
@@ -1136,7 +1177,7 @@ async fn delta_first_page_parses_items_hashes_and_tombstones() {
         .await;
 
     let (client, _, _) = test_client(&server).await;
-    let page = client.delta(None).await.unwrap();
+    let page = client.delta(None, &CancelToken::new()).await.unwrap();
 
     assert_eq!(page.changes().len(), 4);
     let root = match &page.changes()[0] {
@@ -1190,11 +1231,14 @@ async fn delta_follows_a_next_link_with_the_bearer_token() {
         .await;
 
     let (client, _, _) = test_client(&server).await;
-    let first = client.delta(None).await.unwrap();
+    let first = client.delta(None, &CancelToken::new()).await.unwrap();
     let next = DeltaToken::new(first.next_link().unwrap().as_str()).unwrap();
     assert!(first.delta_link().is_none());
 
-    let second = client.delta(Some(&next)).await.unwrap();
+    let second = client
+        .delta(Some(&next), &CancelToken::new())
+        .await
+        .unwrap();
     assert!(second.delta_link().is_some());
 }
 
@@ -1204,7 +1248,10 @@ async fn delta_refuses_a_link_to_another_host_before_sending_a_token() {
     let (client, _, _) = test_client(&server).await;
     let token = DeltaToken::new("https://evil.example/delta?token=1").unwrap();
 
-    let error = client.delta(Some(&token)).await.unwrap_err();
+    let error = client
+        .delta(Some(&token), &CancelToken::new())
+        .await
+        .unwrap_err();
     assert!(matches!(error, AppError::Protocol(_)), "{error}");
 }
 
@@ -1224,7 +1271,7 @@ async fn delta_410_maps_to_resync_required() {
         .await;
 
     let (client, _, _) = test_client(&server).await;
-    let error = client.delta(None).await.unwrap_err();
+    let error = client.delta(None, &CancelToken::new()).await.unwrap_err();
     assert!(matches!(error, AppError::ResyncRequired), "{error}");
 }
 
@@ -1245,7 +1292,7 @@ async fn delta_skips_a_malformed_item_without_stalling_the_page() {
         .await;
 
     let (client, _, _) = test_client(&server).await;
-    let page = client.delta(None).await.unwrap();
+    let page = client.delta(None, &CancelToken::new()).await.unwrap();
     assert_eq!(page.changes().len(), 1);
     assert!(matches!(page.changes()[0], RemoteChange::Upsert(_)));
     assert!(page.delta_link().is_some());
@@ -1265,7 +1312,7 @@ async fn delta_skips_an_item_without_an_id() {
         .await;
 
     let (client, _, _) = test_client(&server).await;
-    let page = client.delta(None).await.unwrap();
+    let page = client.delta(None, &CancelToken::new()).await.unwrap();
     assert!(page.changes().is_empty());
     assert!(page.delta_link().is_some());
 }
@@ -1280,7 +1327,10 @@ async fn delta_refuses_a_link_with_userinfo() {
     );
     let token = DeltaToken::new(link).unwrap();
 
-    let error = client.delta(Some(&token)).await.unwrap_err();
+    let error = client
+        .delta(Some(&token), &CancelToken::new())
+        .await
+        .unwrap_err();
     assert!(matches!(error, AppError::Protocol(_)), "{error}");
 }
 
@@ -1290,7 +1340,10 @@ async fn delta_refuses_a_same_host_path_outside_the_base() {
     let client = client_with_http(format!("{}/v1.0", server.uri()), reqwest::Client::new()).await;
     let token = DeltaToken::new(format!("{}/other", server.uri())).unwrap();
 
-    let error = client.delta(Some(&token)).await.unwrap_err();
+    let error = client
+        .delta(Some(&token), &CancelToken::new())
+        .await
+        .unwrap_err();
     assert!(matches!(error, AppError::Protocol(_)), "{error}");
 }
 
@@ -1321,7 +1374,10 @@ async fn delta_refuses_a_path_that_only_prefixes_the_base() {
     let client = client_with_http(format!("{}/v1.0", server.uri()), reqwest::Client::new()).await;
     let token = DeltaToken::new(format!("{}/v1.0evil", server.uri())).unwrap();
 
-    let error = client.delta(Some(&token)).await.unwrap_err();
+    let error = client
+        .delta(Some(&token), &CancelToken::new())
+        .await
+        .unwrap_err();
     assert!(matches!(error, AppError::Protocol(_)), "{error}");
 }
 
@@ -1339,7 +1395,7 @@ async fn delta_accepts_a_numeric_string_size() {
         .await;
 
     let (client, _, _) = test_client(&server).await;
-    let page = client.delta(None).await.unwrap();
+    let page = client.delta(None, &CancelToken::new()).await.unwrap();
     let item = match &page.changes()[0] {
         RemoteChange::Upsert(item) => item,
         other => panic!("expected an upsert, got {other:?}"),
@@ -1384,7 +1440,7 @@ async fn delta_rejects_a_non_array_value() {
         .await;
 
     let (client, _, _) = test_client(&server).await;
-    let error = client.delta(None).await.unwrap_err();
+    let error = client.delta(None, &CancelToken::new()).await.unwrap_err();
     assert!(matches!(error, AppError::Protocol(_)), "{error}");
 }
 
@@ -1419,7 +1475,7 @@ async fn delta_tolerates_a_malformed_mtime_and_ctag_per_item() {
         .await;
 
     let (client, _, _) = test_client(&server).await;
-    let page = client.delta(None).await.unwrap();
+    let page = client.delta(None, &CancelToken::new()).await.unwrap();
     assert_eq!(page.changes().len(), 2);
     let first = match &page.changes()[0] {
         RemoteChange::Upsert(item) => item,
@@ -1432,4 +1488,125 @@ async fn delta_tolerates_a_malformed_mtime_and_ctag_per_item() {
         other => panic!("expected an upsert, got {other:?}"),
     };
     assert_eq!(second.version().ctag(), Some("c2"));
+}
+
+#[tokio::test]
+async fn delta_cancellation_aborts_a_stalled_response_body() {
+    // The server sends headers and a partial body, then stalls. Without
+    // cooperative cancellation decode_json would wait for the read timeout.
+    let base = spawn_streaming_server(vec![vec![b'x'; 4]; 4], Duration::from_secs(2));
+    let client = client_with_http(base, reqwest::Client::new()).await;
+    let cancel = CancelToken::new();
+    let handle = {
+        let cancel = cancel.clone();
+        tokio::spawn(async move { client.delta(None, &cancel).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = std::time::Instant::now();
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_millis(500), handle)
+        .await
+        .expect("delta did not stop promptly after cancellation")
+        .unwrap();
+    assert_eq!(result, Err(AppError::Cancelled));
+    assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn upload_chunk_cancellation_aborts_an_in_flight_request() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/upload/session-1"))
+        .respond_with(
+            ResponseTemplate::new(202)
+                .set_delay(Duration::from_secs(5))
+                .set_body_json(serde_json::json!({
+                    "nextExpectedRanges": ["4-"]
+                })),
+        )
+        .mount(&server)
+        .await;
+
+    let (client, _, _) = test_client(&server).await;
+    let session =
+        rundrive_application::UploadSession::new(format!("{}/upload/session-1", server.uri()));
+    let cancel = CancelToken::new();
+    let handle = {
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            client
+                .upload_chunk(&session, 0, 4, [0u8; 4].to_vec().into(), &cancel)
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = std::time::Instant::now();
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_millis(500), handle)
+        .await
+        .expect("upload chunk did not stop promptly after cancellation")
+        .unwrap();
+    assert_eq!(result, Err(AppError::Cancelled));
+    assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn upload_small_cancellation_aborts_an_in_flight_request() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/me/drive/items/folder-1:/hello.txt:/content"))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .set_delay(Duration::from_secs(5))
+                .set_body_json(item_json("file-1", "hello.txt", false)),
+        )
+        .mount(&server)
+        .await;
+
+    let (client, _, _) = test_client(&server).await;
+    let cancel = CancelToken::new();
+    let handle = {
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            client
+                .upload_small(
+                    &ItemId::new("folder-1").unwrap(),
+                    &ItemName::new("hello.txt").unwrap(),
+                    b"hello".to_vec().into(),
+                    &cancel,
+                )
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = std::time::Instant::now();
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_millis(500), handle)
+        .await
+        .expect("simple upload did not stop promptly after cancellation")
+        .unwrap();
+    assert_eq!(result, Err(AppError::Cancelled));
+    assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn cancel_upload_session_is_not_sent_when_already_cancelled() {
+    let server = MockServer::start().await;
+    Mock::given(method("DELETE"))
+        .and(path("/upload/session-1"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let (client, _, _) = test_client(&server).await;
+    let session =
+        rundrive_application::UploadSession::new(format!("{}/upload/session-1", server.uri()));
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    assert_eq!(
+        client.cancel_upload_session(&session, &cancel).await,
+        Err(AppError::Cancelled)
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
 }

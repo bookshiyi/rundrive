@@ -142,7 +142,8 @@ async fn an_unchanged_upsert_keeps_the_downloaded_state() {
     assert_eq!(stored.downloaded_path.as_deref(), Some("a.txt"));
     assert_eq!(stored.downloaded_local_hash.as_deref(), Some("local-hash"));
 
-    // A new revision invalidates the local copy.
+    // A new revision keeps the last committed local baseline so the engine can
+    // still tell an untouched synced file from a local edit before overwriting.
     store
         .apply_page(
             &page(
@@ -166,10 +167,60 @@ async fn an_unchanged_upsert_keeps_the_downloaded_state() {
         .into_iter()
         .find(|item| item.id == item_id("a"))
         .unwrap();
-    assert!(stored.downloaded_revision.is_none());
-    assert!(stored.downloaded_path.is_none());
-    assert!(stored.downloaded_local_hash.is_none());
+    assert_eq!(stored.downloaded_revision.as_deref(), Some("c:c1"));
+    assert_eq!(stored.downloaded_path.as_deref(), Some("a.txt"));
+    assert_eq!(stored.downloaded_local_hash.as_deref(), Some("local-hash"));
     assert_eq!(stored.revision, "c:c2");
+}
+
+#[tokio::test]
+async fn interrupted_resync_marker_is_durable_and_cleared_on_finish() {
+    let store = SqliteSyncStore::open_in_memory().unwrap();
+    let cursor = DeltaToken::new("https://graph.example/delta?old").unwrap();
+    store.save_cursor(&cursor).await.unwrap();
+    assert!(!store.resync_pending().await.unwrap());
+
+    store.begin_resync().await.unwrap();
+    assert!(store.resync_pending().await.unwrap());
+    assert!(store.load_cursor().await.unwrap().is_none());
+
+    store.save_cursor(&cursor).await.unwrap();
+    assert!(store.resync_pending().await.unwrap());
+
+    let fresh = DeltaToken::new("https://graph.example/delta?new").unwrap();
+    store.finish_resync(&fresh).await.unwrap();
+    assert!(!store.resync_pending().await.unwrap());
+    assert_eq!(
+        store.load_cursor().await.unwrap().unwrap().as_str(),
+        fresh.as_str()
+    );
+}
+
+#[tokio::test]
+async fn tombstone_unseen_only_marks_rows_missing_from_a_rescan() {
+    let store = SqliteSyncStore::open_in_memory().unwrap();
+    let root = item_id("root");
+    let tree = page(
+        vec![
+            RemoteChange::Upsert(folder("root", None, "root")),
+            RemoteChange::Upsert(file("a", Some("root"), "a.txt", "c1", 1)),
+            RemoteChange::Upsert(file("b", Some("root"), "b.txt", "c1", 1)),
+        ],
+        "1",
+    );
+    store.apply_page(&tree, &root).await.unwrap();
+
+    let changed = store
+        .tombstone_unseen(&[root.clone(), item_id("a")])
+        .await
+        .unwrap();
+    assert_eq!(changed, 1);
+
+    let items = store.load_items().await.unwrap();
+    let item = |raw: &str| items.iter().find(|item| item.id == item_id(raw)).unwrap();
+    assert!(!item("root").deleted);
+    assert!(!item("a").deleted);
+    assert!(item("b").deleted);
 }
 
 #[tokio::test]
@@ -689,6 +740,37 @@ async fn a_version_two_database_gains_local_hash_and_not_found_count() {
             )
             .await
             .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_version_four_database_with_legacy_hash_columns_still_opens() {
+    // Existing v4 databases may still carry the old nullable hash/ctag columns;
+    // opening them under schema v5 must ignore those extra columns.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sync-state.sqlite3");
+    {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch(&format!(
+                "{} PRAGMA user_version = 4;",
+                legacy_items_schema(
+                    "downloaded_path TEXT, downloaded_local_hash TEXT, not_found_count INTEGER NOT NULL DEFAULT 0,"
+                )
+            ))
+            .unwrap();
+    }
+
+    let store = SqliteSyncStore::open(&path).unwrap();
+    let root = item_id("root");
+    store.apply_page(&tree(), &root).await.unwrap();
+    let items = store.load_items().await.unwrap();
+    assert!(items.iter().any(|item| item.id == item_id("a")));
+    assert!(
+        store
+            .save_cursor(&DeltaToken::new("cursor").unwrap())
+            .await
+            .is_ok()
     );
 }
 

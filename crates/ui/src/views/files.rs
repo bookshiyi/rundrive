@@ -32,7 +32,7 @@ pub fn render(
     let no_matches = browser.has_no_matches();
     let total = browser.items().len();
     let visible = browser.visible_items().len();
-    let table = app.table().cloned();
+    let table = app.table().clone();
 
     let muted = cx.theme().muted_foreground;
     let border = cx.theme().border;
@@ -106,18 +106,16 @@ pub fn render(
         }
 
         if !no_matches {
-            if let Some(table) = table {
-                content = content.child(
-                    div()
-                        .id("files-table-host")
-                        .flex_1()
-                        .min_h_0()
-                        .border_1()
-                        .border_color(border)
-                        .rounded_md()
-                        .child(DataTable::new(&table).stripe(true).bordered(false)),
-                );
-            }
+            content = content.child(
+                div()
+                    .id("files-table-host")
+                    .flex_1()
+                    .min_h_0()
+                    .border_1()
+                    .border_color(border)
+                    .rounded_md()
+                    .child(DataTable::new(&table).stripe(true).bordered(false)),
+            );
             content = content.child(
                 h_flex()
                     .gap_3()

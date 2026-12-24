@@ -18,6 +18,10 @@ use crate::path::ItemName;
 const DELTA_TOKEN_MAX_BYTES: usize = 256 * 1024;
 const NAME_MAX_BYTES: usize = 255;
 const CONTENT_HASH_MAX_CHARS: usize = 256;
+/// Maximum number of non-root items a path walk may visit. The walk faults
+/// with a cycle on the next item, preserving the historical `seen.len() > 4096`
+/// guard.
+const MAX_PATH_ITEMS: usize = 4097;
 
 /// An opaque Graph delta cursor: either a `@odata.nextLink` or an
 /// `@odata.deltaLink`.
@@ -269,10 +273,6 @@ impl DeltaPage {
     pub fn delta_link(&self) -> Option<&DeltaToken> {
         self.delta_link.as_ref()
     }
-
-    pub fn into_parts(self) -> (Vec<RemoteChange>, Option<PageToken>, Option<DeltaToken>) {
-        (self.changes, self.next_link, self.delta_link)
-    }
 }
 
 /// A persisted row in the local sync state.
@@ -287,8 +287,6 @@ pub struct SyncItem {
     pub revision: String,
     pub size: u64,
     pub mtime: DateTime<Utc>,
-    pub hash: Option<ContentHash>,
-    pub ctag: Option<String>,
     pub deleted: bool,
     pub downloaded_revision: Option<String>,
     pub downloaded_size: Option<u64>,
@@ -322,8 +320,6 @@ impl SyncItem {
             revision,
             size,
             mtime,
-            hash: None,
-            ctag: None,
             deleted: false,
             downloaded_revision: None,
             downloaded_size: None,
@@ -333,16 +329,6 @@ impl SyncItem {
             dir_ready_revision: None,
             last_error: None,
         }
-    }
-
-    pub fn with_hash(mut self, hash: Option<ContentHash>) -> Self {
-        self.hash = hash;
-        self
-    }
-
-    pub fn with_ctag(mut self, ctag: Option<String>) -> Self {
-        self.ctag = ctag;
-        self
     }
 
     pub fn with_downloaded(mut self, revision: String, size: u64, mtime: DateTime<Utc>) -> Self {
@@ -365,17 +351,6 @@ impl SyncItem {
     pub fn deleted(mut self) -> Self {
         self.deleted = true;
         self
-    }
-
-    pub fn with_error(mut self, error: impl Into<String>) -> Self {
-        self.last_error = Some(error.into());
-        self
-    }
-
-    pub fn placement_revision(&self) -> Option<String> {
-        self.name
-            .as_ref()
-            .map(|name| placement_revision(self.parent_id.as_ref(), name))
     }
 }
 
@@ -438,6 +413,8 @@ pub struct MirrorPlan {
 pub enum SyncPathError {
     #[error("item {0} is an orphan: its parent is missing from the state database")]
     Orphan(ItemId),
+    #[error("item {0} is inside a deleted folder")]
+    DeletedAncestor(ItemId),
     #[error("item {0} is part of a parent cycle")]
     Cycle(ItemId),
     #[error("item {0} has no name")]
@@ -453,6 +430,9 @@ pub enum SyncPathError {
 /// parents before children, so a step never depends on a later step.
 pub fn plan_mirror(root: &ItemId, items: &[SyncItem]) -> MirrorPlan {
     let index: HashMap<&ItemId, &SyncItem> = items.iter().map(|item| (&item.id, item)).collect();
+    let mut bases: HashMap<ItemId, NodeBase> = HashMap::new();
+    let mut stack = Vec::new();
+    let mut stack_pos = HashMap::new();
     let mut resolved = Vec::new();
     let mut faults = Vec::new();
 
@@ -460,8 +440,22 @@ pub fn plan_mirror(root: &ItemId, items: &[SyncItem]) -> MirrorPlan {
         if item.deleted || &item.id == root {
             continue;
         }
-        match relative_path(&item.id, root, &index) {
+        ensure_base(
+            &item.id,
+            root,
+            &index,
+            &mut bases,
+            &mut stack,
+            &mut stack_pos,
+        );
+        let base = bases
+            .get(&item.id)
+            .expect("base resolution must memoize the queried item");
+        match resolve_item_path(&item.id, root, &index, base) {
             Ok(path) => resolved.push((item, path)),
+            // Descendants of a tombstoned folder stay local in S0; skipping
+            // them keeps the report clean until the folder is revived.
+            Err(SyncPathError::DeletedAncestor(_)) => {}
             Err(error) => faults.push(PlanFault {
                 id: item.id.clone(),
                 message: error.to_string(),
@@ -564,62 +558,241 @@ pub fn plan_mirror(root: &ItemId, items: &[SyncItem]) -> MirrorPlan {
     }
 }
 
+/// The parent-chain outcome for one item, memoized before applying the walk
+/// depth guard for a particular query.
+#[derive(Debug, Clone)]
+enum NodeBase {
+    /// The chain reaches the sync root after this many non-root items.
+    Root { depth: usize },
+    /// The chain terminates at a locally invalid/missing item this many steps
+    /// above the queried item.
+    Error {
+        error: SyncPathError,
+        distance: usize,
+    },
+    /// The chain repeats `entry` this many steps above the queried item.
+    Cycle { entry: ItemId, distance: usize },
+}
+
+enum LocalNode {
+    Error(SyncPathError),
+    Valid { parent: ItemId },
+}
+
+/// Classifies one item without looking at its parent chain. Ordering matches
+/// the original per-walk checks: existence, deletion, name presence, name
+/// validity, then parent presence.
+fn classify_local(id: &ItemId, index: &HashMap<&ItemId, &SyncItem>) -> LocalNode {
+    let Some(item) = index.get(id) else {
+        return LocalNode::Error(SyncPathError::Orphan(id.clone()));
+    };
+    if item.deleted {
+        return LocalNode::Error(SyncPathError::DeletedAncestor(id.clone()));
+    }
+    let Some(name) = item.name.as_ref() else {
+        return LocalNode::Error(SyncPathError::MissingName(id.clone()));
+    };
+    if let Err(error) = name.validate_for_upload() {
+        return LocalNode::Error(SyncPathError::InvalidName {
+            id: id.clone(),
+            reason: error.to_string(),
+        });
+    }
+    // ItemName caps characters, but ext4's NAME_MAX is bytes. A 90-char CJK
+    // name is 270 bytes and would fail only at the final rename.
+    if name.as_str().len() > NAME_MAX_BYTES {
+        return LocalNode::Error(SyncPathError::InvalidName {
+            id: id.clone(),
+            reason: "the UTF-8 name is longer than 255 bytes".to_string(),
+        });
+    }
+    let Some(parent) = item.parent_id.as_ref() else {
+        return LocalNode::Error(SyncPathError::Orphan(id.clone()));
+    };
+    LocalNode::Valid {
+        parent: parent.clone(),
+    }
+}
+
+/// Walks from `start` up its parent chain until it hits a memoized node, the
+/// root, a local fault, or a cycle, then unwinds once to memoize every node on
+/// the newly discovered path.
+fn ensure_base(
+    start: &ItemId,
+    root: &ItemId,
+    index: &HashMap<&ItemId, &SyncItem>,
+    memo: &mut HashMap<ItemId, NodeBase>,
+    stack: &mut Vec<ItemId>,
+    stack_pos: &mut HashMap<ItemId, usize>,
+) {
+    if memo.contains_key(start) {
+        return;
+    }
+
+    stack.clear();
+    stack_pos.clear();
+    let mut current = start.clone();
+
+    loop {
+        if let Some(base) = memo.get(&current).cloned() {
+            unwind_stack(stack, memo, base);
+            return;
+        }
+        if &current == root {
+            let base = NodeBase::Root { depth: 0 };
+            memo.insert(current.clone(), base.clone());
+            unwind_stack(stack, memo, base);
+            return;
+        }
+        if let Some(&position) = stack_pos.get(&current) {
+            // `current` is already on the active stack, so `stack[position..]`
+            // is the cycle. Each member reports itself as the repeated item,
+            // while a tail leading into the cycle reports the entry item.
+            let cycle_len = stack.len() - position;
+            for node in &stack[position..] {
+                memo.insert(
+                    node.clone(),
+                    NodeBase::Cycle {
+                        entry: node.clone(),
+                        distance: cycle_len,
+                    },
+                );
+            }
+            let cycle_entry = stack[position].clone();
+            let base = memo
+                .get(&cycle_entry)
+                .expect("cycle nodes were just memoized")
+                .clone();
+            stack.truncate(position);
+            unwind_stack(stack, memo, base);
+            return;
+        }
+
+        match classify_local(&current, index) {
+            LocalNode::Error(error) => {
+                let base = NodeBase::Error { error, distance: 0 };
+                memo.insert(current.clone(), base.clone());
+                unwind_stack(stack, memo, base);
+                return;
+            }
+            LocalNode::Valid { parent } => {
+                stack_pos.insert(current.clone(), stack.len());
+                stack.push(current.clone());
+                current = parent;
+            }
+        }
+    }
+}
+
+fn unwind_stack(
+    stack: &mut Vec<ItemId>,
+    memo: &mut HashMap<ItemId, NodeBase>,
+    mut parent_base: NodeBase,
+) {
+    while let Some(node) = stack.pop() {
+        let base = match parent_base {
+            NodeBase::Root { depth } => NodeBase::Root {
+                depth: depth.saturating_add(1),
+            },
+            NodeBase::Error { error, distance } => NodeBase::Error {
+                error,
+                distance: distance.saturating_add(1),
+            },
+            NodeBase::Cycle { entry, distance } => NodeBase::Cycle {
+                entry,
+                distance: distance.saturating_add(1),
+            },
+        };
+        memo.insert(node, base.clone());
+        parent_base = base;
+    }
+}
+
+/// Applies the bounded-walk rule to a memoized base outcome and builds the path
+/// only for successful items. This is the only per-item walk, and its cost is
+/// proportional to the emitted path itself.
+fn resolve_item_path(
+    id: &ItemId,
+    root: &ItemId,
+    index: &HashMap<&ItemId, &SyncItem>,
+    base: &NodeBase,
+) -> Result<Vec<ItemName>, SyncPathError> {
+    match base {
+        NodeBase::Root { depth } => {
+            if *depth > MAX_PATH_ITEMS {
+                return Err(SyncPathError::Cycle(ancestor_at(id, index, MAX_PATH_ITEMS)));
+            }
+            let mut path = Vec::with_capacity(*depth);
+            let mut current = id;
+            for _ in 0..*depth {
+                let item = index
+                    .get(current)
+                    .expect("resolved path must stay within validated items");
+                let name = item
+                    .name
+                    .as_ref()
+                    .expect("resolved path items must have validated names");
+                path.push(name.clone());
+                current = item
+                    .parent_id
+                    .as_ref()
+                    .expect("resolved path items must have validated parents");
+            }
+            debug_assert_eq!(current, root);
+            path.reverse();
+            Ok(path)
+        }
+        NodeBase::Error { error, distance } => {
+            if *distance < MAX_PATH_ITEMS {
+                Err(error.clone())
+            } else {
+                Err(SyncPathError::Cycle(ancestor_at(id, index, MAX_PATH_ITEMS)))
+            }
+        }
+        NodeBase::Cycle { entry, distance } => {
+            if *distance < MAX_PATH_ITEMS {
+                Err(SyncPathError::Cycle(entry.clone()))
+            } else {
+                Err(SyncPathError::Cycle(ancestor_at(id, index, MAX_PATH_ITEMS)))
+            }
+        }
+    }
+}
+
+/// Returns the item reached after exactly `steps` parent links. Callers only
+/// use this when the chain has been validated for that many steps.
+fn ancestor_at(id: &ItemId, index: &HashMap<&ItemId, &SyncItem>, steps: usize) -> ItemId {
+    let mut current = id.clone();
+    for _ in 0..steps {
+        let item = index
+            .get(&current)
+            .expect("depth-guard ancestor chain must be validated");
+        current = item
+            .parent_id
+            .clone()
+            .expect("depth-guard ancestor chain must have a parent");
+    }
+    current
+}
+
 /// Derives the path below the sync root from the current parent chain.
 ///
 /// This intentionally ignores any remote `path` string: delta does not return
 /// one for descendants after a folder rename, and a cached path would go stale.
+#[cfg(test)]
 fn relative_path(
     id: &ItemId,
     root: &ItemId,
     index: &HashMap<&ItemId, &SyncItem>,
 ) -> Result<Vec<ItemName>, SyncPathError> {
-    if id == root {
-        return Ok(Vec::new());
-    }
-
-    let mut path = Vec::new();
-    let mut seen = Vec::new();
-    let mut current = id;
-
-    while current != root {
-        if seen.len() > 4096 || seen.contains(&current) {
-            return Err(SyncPathError::Cycle(current.clone()));
-        }
-        seen.push(current);
-
-        let item = index
-            .get(current)
-            .ok_or_else(|| SyncPathError::Orphan(current.clone()))?;
-        if item.deleted {
-            return Err(SyncPathError::Orphan(current.clone()));
-        }
-        let name = item
-            .name
-            .as_ref()
-            .ok_or_else(|| SyncPathError::MissingName(current.clone()))?;
-        name.validate_for_upload()
-            .map_err(|error| SyncPathError::InvalidName {
-                id: current.clone(),
-                reason: error.to_string(),
-            })?;
-        // ItemName caps characters, but ext4's NAME_MAX is bytes. A 90-char CJK
-        // name is 270 bytes and would fail only at the final rename.
-        if name.as_str().len() > NAME_MAX_BYTES {
-            return Err(SyncPathError::InvalidName {
-                id: current.clone(),
-                reason: "the UTF-8 name is longer than 255 bytes".to_string(),
-            });
-        }
-        path.push(name.clone());
-
-        current = item
-            .parent_id
-            .as_ref()
-            .ok_or_else(|| SyncPathError::Orphan(current.clone()))?;
-    }
-
-    path.reverse();
-    Ok(path)
+    let mut memo = HashMap::new();
+    let mut stack = Vec::new();
+    let mut stack_pos = HashMap::new();
+    ensure_base(id, root, index, &mut memo, &mut stack, &mut stack_pos);
+    let base = memo
+        .get(id)
+        .expect("base resolution must memoize the queried item");
+    resolve_item_path(id, root, index, base)
 }
 
 /// Stable key for a relative path. Item names cannot contain `/`, so the
@@ -884,6 +1057,18 @@ mod tests {
     }
 
     #[test]
+    fn descendants_of_a_deleted_folder_are_skipped_not_faulted() {
+        let root = item_id("root");
+        let items = vec![
+            folder("docs", Some("root"), "docs", "p:root\u{1f}docs", None).deleted(),
+            file("a", Some("docs"), "a.txt", "c:1", None),
+        ];
+        let plan = plan_mirror(&root, &items);
+        assert!(plan.steps.is_empty());
+        assert!(plan.faults.is_empty());
+    }
+
+    #[test]
     fn an_orphan_is_reported_and_never_given_a_path() {
         let root = item_id("root");
         let items = vec![file("lost", Some("missing"), "lost.txt", "c:1", None)];
@@ -944,6 +1129,308 @@ mod tests {
         let plan = plan_mirror(&root, &items);
         assert!(plan.steps.is_empty());
         assert!(plan.faults.is_empty());
+    }
+
+    #[test]
+    fn deep_parent_chain_resolves_iteratively_and_stays_fast() {
+        const DEPTH: usize = 1000;
+        let root = item_id("root");
+        let mut items = Vec::with_capacity(DEPTH + 1);
+        for level in 1..=DEPTH {
+            let id = format!("d{level}");
+            let parent_id = if level == 1 {
+                "root".to_string()
+            } else {
+                format!("d{}", level - 1)
+            };
+            let name_raw = format!("level{level}");
+            let revision = format!("p:{parent_id}\u{1f}{name_raw}");
+            items.push(folder(
+                &id,
+                Some(parent_id.as_str()),
+                &name_raw,
+                &revision,
+                None,
+            ));
+        }
+        let leaf_parent = format!("d{DEPTH}");
+        items.push(file("leaf", Some(&leaf_parent), "leaf.txt", "c:1", None));
+
+        let started = std::time::Instant::now();
+        let plan = plan_mirror(&root, &items);
+        let elapsed = started.elapsed();
+
+        assert!(plan.faults.is_empty());
+        assert_eq!(plan.steps.len(), DEPTH + 1);
+        match &plan.steps[0] {
+            MirrorStep::EnsureDir(dir) => {
+                assert_eq!(dir.id, item_id("d1"));
+                assert_eq!(dir.path, vec![name("level1")]);
+            }
+            other => panic!("expected the shallowest directory first, got {other:?}"),
+        }
+        match plan.steps.last().unwrap() {
+            MirrorStep::Download(file) => {
+                assert_eq!(file.id, item_id("leaf"));
+                assert_eq!(file.path.len(), DEPTH + 1);
+                assert_eq!(file.path.first(), Some(&name("level1")));
+                assert_eq!(file.path[DEPTH - 1], name(&format!("level{DEPTH}")));
+                assert_eq!(file.path[DEPTH], name("leaf.txt"));
+            }
+            other => panic!("expected the deep file last, got {other:?}"),
+        }
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "deep chain planning took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn shared_parent_chain_is_reused_for_many_children() {
+        const DEPTH: usize = 250;
+        const CHILDREN: usize = 200;
+        let root = item_id("root");
+        let mut items = Vec::with_capacity(DEPTH + CHILDREN);
+        let mut previous = "root".to_string();
+        for level in 1..=DEPTH {
+            let id = format!("d{level}");
+            let name_raw = format!("level{level}");
+            let revision = format!("p:{previous}\u{1f}{name_raw}");
+            items.push(folder(
+                &id,
+                Some(previous.as_str()),
+                &name_raw,
+                &revision,
+                None,
+            ));
+            previous = id;
+        }
+        for child in 0..CHILDREN {
+            let id = format!("child{child}");
+            let name_raw = format!("file{child:03}.txt");
+            items.push(file(
+                &id,
+                Some(previous.as_str()),
+                &name_raw,
+                &format!("c:{child}"),
+                None,
+            ));
+        }
+
+        let plan = plan_mirror(&root, &items);
+        assert!(plan.faults.is_empty());
+        assert_eq!(plan.steps.len(), DEPTH + CHILDREN);
+        match &plan.steps[DEPTH] {
+            MirrorStep::Download(file) => {
+                assert_eq!(file.id, item_id("child0"));
+                assert_eq!(file.path.len(), DEPTH + 1);
+                assert_eq!(file.path.first(), Some(&name("level1")));
+                assert_eq!(file.path[DEPTH - 1], name(&format!("level{DEPTH}")));
+                assert_eq!(file.path[DEPTH], name("file000.txt"));
+            }
+            other => panic!("expected the first file after all directories, got {other:?}"),
+        }
+        match plan.steps.last().unwrap() {
+            MirrorStep::Download(file) => {
+                assert_eq!(file.id, item_id("child199"));
+                assert_eq!(file.path[DEPTH], name("file199.txt"));
+            }
+            other => panic!("expected the last file, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cycle_faults_report_the_repeated_item_for_each_queried_row() {
+        let root = item_id("root");
+        let items = vec![
+            folder("a", Some("b"), "a", "p:b\u{1f}a", None),
+            folder("b", Some("a"), "b", "p:a\u{1f}b", None),
+            file("tail", Some("a"), "tail.txt", "c:1", None),
+            file("other_tail", Some("a"), "other.txt", "c:2", None),
+            file("healthy", Some("root"), "healthy.txt", "c:3", None),
+        ];
+        let plan = plan_mirror(&root, &items);
+        assert_eq!(
+            plan.faults
+                .iter()
+                .map(|fault| (fault.id.clone(), fault.message.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (item_id("a"), "item a is part of a parent cycle".to_string()),
+                (item_id("b"), "item b is part of a parent cycle".to_string()),
+                (
+                    item_id("tail"),
+                    "item a is part of a parent cycle".to_string()
+                ),
+                (
+                    item_id("other_tail"),
+                    "item a is part of a parent cycle".to_string()
+                ),
+            ]
+        );
+        assert_eq!(plan.steps.len(), 1);
+        match &plan.steps[0] {
+            MirrorStep::Download(file) => assert_eq!(file.id, item_id("healthy")),
+            other => panic!("expected the healthy file to remain planned, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn orphan_faults_keep_the_queried_row_and_the_offending_id_in_the_message() {
+        let root = item_id("root");
+        let items = vec![
+            file("lost", Some("missing"), "lost.txt", "c:1", None),
+            file("child", Some("lost"), "child.txt", "c:2", None),
+        ];
+        let plan = plan_mirror(&root, &items);
+        assert!(plan.steps.is_empty());
+        assert_eq!(
+            plan.faults,
+            vec![
+                PlanFault {
+                    id: item_id("lost"),
+                    message:
+                        "item missing is an orphan: its parent is missing from the state database"
+                            .to_string(),
+                },
+                PlanFault {
+                    id: item_id("child"),
+                    message:
+                        "item missing is an orphan: its parent is missing from the state database"
+                            .to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_and_invalid_name_faults_propagate_to_descendants() {
+        let root = item_id("root");
+        let nameless = SyncItem::new(
+            item_id("noname"),
+            Some(root.clone()),
+            None,
+            SyncItemKind::Folder,
+            "p:root".to_string(),
+            0,
+            DateTime::<Utc>::UNIX_EPOCH,
+        );
+        let items = vec![
+            nameless,
+            file("child", Some("noname"), "child.txt", "c:1", None),
+            folder("invalid", Some("root"), "a:b", "p:root", None),
+            file("invalid_child", Some("invalid"), "kid.txt", "c:2", None),
+        ];
+        let plan = plan_mirror(&root, &items);
+        assert!(plan.steps.is_empty());
+        assert_eq!(
+            plan.faults
+                .iter()
+                .map(|fault| fault.id.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                item_id("noname"),
+                item_id("child"),
+                item_id("invalid"),
+                item_id("invalid_child"),
+            ]
+        );
+        assert_eq!(plan.faults[0].message, "item noname has no name");
+        assert_eq!(plan.faults[1].message, "item noname has no name");
+        assert!(
+            plan.faults[2]
+                .message
+                .starts_with("item invalid has a name that cannot be represented locally:")
+        );
+        assert_eq!(plan.faults[2].message, plan.faults[3].message);
+    }
+
+    #[test]
+    fn nested_descendants_of_deleted_folders_are_skipped_but_local_faults_still_report() {
+        let root = item_id("root");
+        let items = vec![
+            folder("docs", Some("root"), "docs", "p:root\u{1f}docs", None).deleted(),
+            folder("sub", Some("docs"), "sub", "p:docs\u{1f}sub", None),
+            file("leaf", Some("sub"), "leaf.txt", "c:1", None),
+            file("bad", Some("docs"), "bad:name", "c:2", None),
+            file("healthy", Some("root"), "healthy.txt", "c:3", None),
+        ];
+        let plan = plan_mirror(&root, &items);
+        assert_eq!(plan.faults.len(), 1);
+        assert_eq!(plan.faults[0].id, item_id("bad"));
+        assert!(plan.faults[0].message.contains("cannot be represented"));
+        assert_eq!(plan.steps.len(), 1);
+        match &plan.steps[0] {
+            MirrorStep::Download(file) => assert_eq!(file.id, item_id("healthy")),
+            other => panic!("expected only the healthy file to be planned, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn duplicate_paths_under_a_shared_chain_fault_both_rows() {
+        let root = item_id("root");
+        let items = vec![
+            folder("a", Some("root"), "a", "p:root\u{1f}a", None),
+            folder("b", Some("a"), "b", "p:a\u{1f}b", None),
+            file("f1", Some("b"), "dup.txt", "c:1", None),
+            file("f2", Some("b"), "dup.txt", "c:2", None),
+            file("unique", Some("b"), "unique.txt", "c:3", None),
+        ];
+        let plan = plan_mirror(&root, &items);
+        assert_eq!(
+            plan.faults,
+            vec![
+                PlanFault {
+                    id: item_id("f1"),
+                    message: "duplicate target path a/b/dup.txt".to_string(),
+                },
+                PlanFault {
+                    id: item_id("f2"),
+                    message: "duplicate target path a/b/dup.txt".to_string(),
+                },
+            ]
+        );
+        assert_eq!(plan.steps.len(), 3);
+        assert!(matches!(plan.steps[0], MirrorStep::EnsureDir(_)));
+        assert!(matches!(plan.steps[1], MirrorStep::EnsureDir(_)));
+        match &plan.steps[2] {
+            MirrorStep::Download(file) => assert_eq!(file.id, item_id("unique")),
+            other => panic!("expected only the unique file download, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn max_depth_guard_preserves_the_old_boundary() {
+        let root = item_id("root");
+        let mut items = Vec::with_capacity(MAX_PATH_ITEMS + 1);
+        let mut parent = root.clone();
+        for depth in 1..=MAX_PATH_ITEMS + 1 {
+            let id = item_id(&format!("n{depth}"));
+            let name_raw = format!("n{depth}");
+            let revision = format!("p:{}\u{1f}{name_raw}", parent.as_str());
+            items.push(folder(
+                id.as_str(),
+                Some(parent.as_str()),
+                &name_raw,
+                &revision,
+                None,
+            ));
+            parent = id;
+        }
+        let index: HashMap<&ItemId, &SyncItem> =
+            items.iter().map(|item| (&item.id, item)).collect();
+
+        let at_limit = item_id(&format!("n{MAX_PATH_ITEMS}"));
+        let path = relative_path(&at_limit, &root, &index).unwrap();
+        assert_eq!(path.len(), MAX_PATH_ITEMS);
+        assert_eq!(path.first(), Some(&name("n1")));
+        assert_eq!(path.last(), Some(&name(&format!("n{MAX_PATH_ITEMS}"))));
+
+        let over_limit = item_id(&format!("n{}", MAX_PATH_ITEMS + 1));
+        assert_eq!(
+            relative_path(&over_limit, &root, &index).unwrap_err(),
+            SyncPathError::Cycle(item_id("n1"))
+        );
     }
 
     #[test]

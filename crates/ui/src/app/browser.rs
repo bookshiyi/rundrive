@@ -96,10 +96,22 @@ impl RunDriveApp {
         let Some(services) = self.services() else {
             return;
         };
+        let Some(account_id) = self.state.account().map(|account| account.id().clone()) else {
+            return;
+        };
+        let session_id = self.state.session_id();
         self.spawn_actions(cx, async move {
             match services.load_drive().await {
-                Ok(drive) => vec![UiAction::DriveLoaded(drive)],
-                Err(error) => vec![UiAction::Failed(error.to_string())],
+                Ok(drive) => vec![UiAction::DriveLoaded {
+                    session_id,
+                    account_id,
+                    drive,
+                }],
+                Err(error) => vec![UiAction::DriveLoadFailed {
+                    session_id,
+                    account_id,
+                    message: error.to_string(),
+                }],
             }
         });
     }
@@ -186,9 +198,9 @@ impl RunDriveApp {
     }
 
     pub(super) fn after_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(table) = self.table.clone() {
-            table.update(cx, |table, cx| table.clear_selection(cx));
-        }
+        self.table
+            .clone()
+            .update(cx, |table, cx| table.clear_selection(cx));
         if let Some(search) = self.search_input.clone() {
             search.update(cx, |search, cx| search.set_value("", window, cx));
         }

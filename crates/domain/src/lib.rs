@@ -13,7 +13,7 @@ pub mod transfer;
 
 pub use error::{AppError, DomainError};
 pub use ids::{AccountId, ItemId, PageToken, RefreshToken};
-pub use models::{Account, Drive, DriveItem, DriveQuota, FolderPage, ItemKind, UserProfile};
+pub use models::{Account, Drive, DriveItem, DriveQuota, FolderPage, ItemKind};
 pub use path::{ItemName, LocalPath};
 pub use sync::{
     ContentHash, CurrentItem, DeltaPage, DeltaToken, MirrorPlan, MirrorStep, PendingDir,

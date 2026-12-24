@@ -7,8 +7,8 @@ use rundrive_domain::{AppError, Transfer, TransferDirection, TransferId, Transfe
 use crate::AppResult;
 use crate::events::AppEvent;
 use crate::models::{
-    ChunkOutcome, DownloadRequest, SIMPLE_UPLOAD_LIMIT, UPLOAD_CHUNK_SIZE, UploadRequest,
-    UploadResult, UploadSession,
+    CancelToken, ChunkOutcome, DownloadRequest, SIMPLE_UPLOAD_LIMIT, UPLOAD_CHUNK_SIZE,
+    UploadRequest, UploadResult, UploadSession,
 };
 use crate::ports::{
     Clock, DownloadSink, EventSink, GraphGateway, LocalFileStore, Timer, UploadSource,
@@ -84,6 +84,14 @@ impl DownloadFile {
 
         match result {
             Ok(_) => {
+                if request.cancel.is_cancelled() || transfer.state() != TransferState::Running {
+                    sink.abort().await;
+                    if transfer.state() == TransferState::Running {
+                        transfer.cancel()?;
+                        self.emit(&transfer);
+                    }
+                    return Err(AppError::Cancelled);
+                }
                 if let Err(error) = sink.finish().await {
                     sink.abort().await;
                     self.mark_failed(&mut transfer, &error);
@@ -98,14 +106,14 @@ impl DownloadFile {
             }
             Err(error) => {
                 sink.abort().await;
-                if error.is_cancelled() {
+                if error.is_cancelled() || request.cancel.is_cancelled() {
                     if transfer.state() == TransferState::Running {
                         transfer.cancel()?;
                         self.emit(&transfer);
                     }
-                } else {
-                    self.mark_failed(&mut transfer, &error);
+                    return Err(AppError::Cancelled);
                 }
+                self.mark_failed(&mut transfer, &error);
                 Err(error)
             }
         }
@@ -282,7 +290,12 @@ impl UploadFile {
 
         match self
             .graph
-            .upload_small(&request.parent_id, &request.name, data.into())
+            .upload_small(
+                &request.parent_id,
+                &request.name,
+                data.into(),
+                &request.cancel,
+            )
             .await
         {
             Ok(item) => {
@@ -294,7 +307,14 @@ impl UploadFile {
                 })
             }
             Err(error) => {
-                self.mark_failed(transfer, &error);
+                if error.is_cancelled() {
+                    if transfer.state() == TransferState::Running {
+                        transfer.cancel()?;
+                        self.emit(transfer);
+                    }
+                } else {
+                    self.mark_failed(transfer, &error);
+                }
                 Err(error)
             }
         }
@@ -309,12 +329,19 @@ impl UploadFile {
         let total = transfer.bytes_total();
         let mut session = match self
             .graph
-            .create_upload_session(&request.parent_id, &request.name)
+            .create_upload_session(&request.parent_id, &request.name, &request.cancel)
             .await
         {
             Ok(session) => session,
             Err(error) => {
-                self.mark_failed(transfer, &error);
+                if error.is_cancelled() {
+                    if transfer.state() == TransferState::Running {
+                        transfer.cancel()?;
+                        self.emit(transfer);
+                    }
+                } else {
+                    self.mark_failed(transfer, &error);
+                }
                 return Err(error);
             }
         };
@@ -389,12 +416,19 @@ impl UploadFile {
                     self.cancel_session(&session).await;
                     match self
                         .graph
-                        .create_upload_session(&request.parent_id, &request.name)
+                        .create_upload_session(&request.parent_id, &request.name, &request.cancel)
                         .await
                     {
                         Ok(new_session) => session = new_session,
                         Err(error) => {
-                            self.mark_failed(transfer, &error);
+                            if error.is_cancelled() {
+                                if transfer.state() == TransferState::Running {
+                                    transfer.cancel()?;
+                                    self.emit(transfer);
+                                }
+                            } else {
+                                self.mark_failed(transfer, &error);
+                            }
                             return Err(error);
                         }
                     }
@@ -487,7 +521,7 @@ impl UploadFile {
         offset: u64,
         total: u64,
         data: bytes::Bytes,
-        cancel: &crate::models::CancelToken,
+        cancel: &CancelToken,
     ) -> AppResult<ChunkOutcome> {
         let mut retries = 0u8;
         loop {
@@ -498,7 +532,7 @@ impl UploadFile {
             }
             match self
                 .graph
-                .upload_chunk(session, offset, total, data.clone())
+                .upload_chunk(session, offset, total, data.clone(), cancel)
                 .await
             {
                 Err(AppError::Busy { retry_after_secs }) if retries < MAX_CHUNK_BUSY_RETRIES => {
@@ -556,7 +590,15 @@ impl UploadFile {
     }
 
     async fn cancel_session(&self, session: &UploadSession) {
-        if let Err(error) = self.graph.cancel_upload_session(session).await {
+        // Cleanup runs after the user's token has already been cancelled (or
+        // after a protocol failure). A fresh token lets the DELETE actually
+        // release the remote session instead of being aborted immediately.
+        let cleanup_cancel = CancelToken::new();
+        if let Err(error) = self
+            .graph
+            .cancel_upload_session(session, &cleanup_cancel)
+            .await
+        {
             tracing::warn!(error = %error, "failed to cancel upload session");
         }
     }

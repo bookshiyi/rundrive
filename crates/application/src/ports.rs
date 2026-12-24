@@ -8,7 +8,6 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rundrive_domain::{
     Account, AccountId, Drive, DriveItem, FolderPage, ItemId, ItemName, RefreshToken, TransferId,
-    UserProfile,
 };
 
 use crate::AppResult;
@@ -37,16 +36,21 @@ pub trait Timer: Send + Sync {
 /// this boundary.
 #[async_trait]
 pub trait AuthGateway: Send + Sync {
-    async fn sign_in(&self) -> AppResult<()>;
+    /// Runs interactive sign-in and returns the session epoch it installed.
+    async fn sign_in(&self) -> AppResult<u64>;
+    /// Current session generation; changes on sign-in/sign-out so late
+    /// completions can detect that the session moved on.
+    fn session_epoch(&self) -> u64;
     async fn restore(&self, refresh_token: &RefreshToken) -> AppResult<()>;
-    /// Persists the current refresh token for `account_id`.
-    async fn persist_refresh_token(&self, account_id: &AccountId) -> AppResult<()>;
+    /// Saves the account metadata and the current refresh token together if
+    /// `session_epoch` is still current. Sign-out serializes against this.
+    async fn complete_sign_in(&self, account: &Account, session_epoch: u64) -> AppResult<()>;
     async fn sign_out(&self) -> AppResult<()>;
 }
 
 #[async_trait]
 pub trait GraphGateway: Send + Sync {
-    async fn get_me(&self) -> AppResult<UserProfile>;
+    async fn get_me(&self) -> AppResult<Account>;
     async fn get_default_drive(&self) -> AppResult<Drive>;
     async fn list_children(&self, request: ListChildrenRequest) -> AppResult<FolderPage>;
     /// Streams the item content into `sink` and returns the byte count written.
@@ -63,11 +67,13 @@ pub trait GraphGateway: Send + Sync {
         parent_id: &ItemId,
         name: &ItemName,
         data: bytes::Bytes,
+        cancel: &CancelToken,
     ) -> AppResult<DriveItem>;
     async fn create_upload_session(
         &self,
         parent_id: &ItemId,
         name: &ItemName,
+        cancel: &CancelToken,
     ) -> AppResult<UploadSession>;
     async fn upload_chunk(
         &self,
@@ -75,8 +81,13 @@ pub trait GraphGateway: Send + Sync {
         offset: u64,
         total_bytes: u64,
         data: bytes::Bytes,
+        cancel: &CancelToken,
     ) -> AppResult<ChunkOutcome>;
-    async fn cancel_upload_session(&self, session: &UploadSession) -> AppResult<()>;
+    async fn cancel_upload_session(
+        &self,
+        session: &UploadSession,
+        cancel: &CancelToken,
+    ) -> AppResult<()>;
     async fn create_folder(&self, parent_id: &ItemId, name: &ItemName) -> AppResult<DriveItem>;
 }
 

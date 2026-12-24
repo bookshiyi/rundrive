@@ -9,11 +9,15 @@ impl RunDriveApp {
         let Some(services) = self.services() else {
             return;
         };
-        self.state.apply(UiAction::Queue(QueueAction::Refreshed {
-            transfers: services.transfers(),
-            status: services.queue_status(),
-        }));
-        cx.notify();
+        let session_id = self.state.session_id();
+        self.apply_ui_action(
+            UiAction::QueueRefreshed {
+                session_id,
+                transfers: services.transfers(),
+                status: services.queue_status(),
+            },
+            cx,
+        );
     }
 
     pub(crate) fn cancel_transfer(&mut self, id: TransferId, cx: &mut Context<Self>) {

@@ -30,29 +30,6 @@ impl Account {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UserProfile {
-    id: AccountId,
-    display_name: String,
-}
-
-impl UserProfile {
-    pub fn new(id: AccountId, display_name: String) -> Result<Self, DomainError> {
-        Ok(Self {
-            id,
-            display_name: required_trimmed(display_name, "display name")?,
-        })
-    }
-
-    pub fn id(&self) -> &AccountId {
-        &self.id
-    }
-
-    pub fn display_name(&self) -> &str {
-        &self.display_name
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DriveQuota {
     pub total: u64,

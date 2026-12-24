@@ -85,14 +85,10 @@ impl RunDriveApp {
                 return;
             }
         };
-        let transfer_id = services.next_transfer_id("download");
-        // Two transfers would stream into the same `.partial` file. The backend
-        // also makes that path unique per transfer id, but the UI still refuses
-        // an identical destination while one is queued or running.
-        if !self
-            .pending_downloads
-            .reserve(&destination, transfer_id.clone())
-        {
+        // Two transfers must not race the same final destination. The queue is
+        // authoritative, so the check also covers transfers from a window that
+        // was closed and reopened.
+        if services.has_active_download(&destination) {
             window.push_notification(
                 Notification::warning(
                     "A download to this file is already queued or running. Wait for it to finish or choose another destination.",
@@ -102,6 +98,7 @@ impl RunDriveApp {
             );
             return;
         }
+        let transfer_id = services.next_transfer_id("download");
         let request = DownloadRequest {
             item_id: item.id().clone(),
             name,
@@ -210,7 +207,6 @@ impl RunDriveApp {
                 .clean_on_escape()
                 .submit_on_enter(true)
         });
-        self.folder_input = Some(input.clone());
         let entity = cx.entity();
         let initial_focus = std::cell::Cell::new(true);
         window.open_dialog(cx, move |dialog, window, cx| {
@@ -272,7 +268,6 @@ impl RunDriveApp {
                 return;
             }
         };
-        self.folder_input = None;
         if let Some(search) = self.search_input.clone() {
             search.update(cx, |search, cx| search.set_value("", window, cx));
         }

@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -10,7 +10,7 @@ use oauth2::{
     TokenUrl,
 };
 use rundrive_application::{AccountStore, AppResult, AuthGateway, SecretStore};
-use rundrive_domain::{AccountId, AppError, RefreshToken};
+use rundrive_domain::{Account, AppError, RefreshToken};
 use tokio::sync::Mutex;
 use url::Url;
 
@@ -112,6 +112,9 @@ pub struct OAuthClient {
     /// Set by sign-out while holding `refresh_lock`. A refresh that was already
     /// waiting must not resurrect credentials after the session ended.
     signed_out: AtomicBool,
+    /// Incremented by sign-out so a sign-in that was already exchanging its
+    /// code cannot install tokens after the session ended.
+    session_epoch: AtomicU64,
 }
 
 impl OAuthClient {
@@ -130,6 +133,7 @@ impl OAuthClient {
             accounts,
             refresh_lock: Mutex::new(()),
             signed_out: AtomicBool::new(false),
+            session_epoch: AtomicU64::new(0),
         }
     }
 
@@ -157,9 +161,10 @@ impl OAuthClient {
     }
 
     /// Authorization Code + PKCE via the system browser and a loopback
-    /// listener. The gateway holds the tokens; the caller persists the current
-    /// refresh token for the account it discovers next.
-    pub async fn sign_in(&self) -> AppResult<()> {
+    /// listener. The gateway holds the tokens; the caller completes sign-in
+    /// with the account it discovers next.
+    pub async fn sign_in(&self) -> AppResult<u64> {
+        let session_epoch = self.session_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         let loopback = LoopbackServer::start()?;
         let redirect_uri = loopback.redirect_uri().to_string();
         let start = self.begin_authorization(&redirect_uri)?;
@@ -192,7 +197,46 @@ impl OAuthClient {
             .request_async(&self.http)
             .await
             .map_err(map_oauth_error)?;
-        self.store_token_response(response).await?;
+        let refresh_token = response
+            .refresh_token()
+            .map(|token| RefreshToken::new(token.secret().clone()))
+            .transpose()?
+            .ok_or_else(|| {
+                AppError::Protocol(
+                    "token response did not include a refresh token; check the offline_access scope"
+                        .to_string(),
+                )
+            })?;
+        let expires_in = response
+            .expires_in()
+            .unwrap_or_else(|| Duration::from_secs(3600));
+        let access_token = response.access_token().secret().to_string();
+        self.install_signed_in_tokens(session_epoch, &access_token, expires_in, refresh_token)
+            .await?;
+        Ok(session_epoch)
+    }
+
+    /// Current session generation. Sign-in and sign-out advance it.
+    pub fn session_epoch(&self) -> u64 {
+        self.session_epoch.load(Ordering::Acquire)
+    }
+
+    /// Installs tokens from a completed interactive sign-in unless a sign-out
+    /// happened while the browser flow was in progress.
+    async fn install_signed_in_tokens(
+        &self,
+        session_epoch: u64,
+        access_token: &str,
+        expires_in: Duration,
+        refresh_token: RefreshToken,
+    ) -> AppResult<()> {
+        let _guard = self.refresh_lock.lock().await;
+        if self.session_epoch.load(Ordering::Acquire) != session_epoch {
+            return Err(AppError::AuthRequired);
+        }
+        self.tokens
+            .set_token_response(access_token, expires_in, Some(refresh_token))
+            .await;
         self.signed_out.store(false, Ordering::Release);
         Ok(())
     }
@@ -289,13 +333,17 @@ impl OAuthClient {
         }
     }
 
-    /// Persists the refresh token currently held for `account_id`.
+    /// Saves the account metadata and the current refresh token together.
     ///
     /// Called after the sign-in flow discovers the account, so it writes the
-    /// token that survived any rotation during `/me`.
-    async fn persist_current_refresh_token(&self, account_id: &AccountId) -> AppResult<()> {
+    /// token that survived any rotation during `/me`. Sign-out advances the
+    /// session epoch under `refresh_lock`, so a late completion is rejected
+    /// rather than resurrecting credentials or writing across a new session.
+    async fn complete_sign_in(&self, account: &Account, expected_epoch: u64) -> AppResult<()> {
         let _guard = self.refresh_lock.lock().await;
-        if self.signed_out.load(Ordering::Acquire) {
+        if self.signed_out.load(Ordering::Acquire)
+            || self.session_epoch.load(Ordering::Acquire) != expected_epoch
+        {
             return Err(AppError::AuthRequired);
         }
         let refresh_token = self
@@ -303,14 +351,16 @@ impl OAuthClient {
             .refresh_token()
             .await
             .ok_or(AppError::AuthRequired)?;
+        self.accounts.save(account).await?;
         self.secrets
-            .save_refresh_token(account_id, &refresh_token)
+            .save_refresh_token(account.id(), &refresh_token)
             .await
     }
 
     pub async fn sign_out(&self) -> AppResult<()> {
         let _guard = self.refresh_lock.lock().await;
         self.signed_out.store(true, Ordering::Release);
+        self.session_epoch.fetch_add(1, Ordering::AcqRel);
         self.tokens.clear().await;
         Ok(())
     }
@@ -329,20 +379,6 @@ impl OAuthClient {
             client = client.set_redirect_uri(redirect);
         }
         Ok(client)
-    }
-
-    async fn store_token_response(&self, response: BasicTokenResponse) -> AppResult<()> {
-        let refresh_token = response
-            .refresh_token()
-            .map(|token| RefreshToken::new(token.secret().clone()))
-            .transpose()?
-            .ok_or_else(|| {
-                AppError::Protocol(
-                    "token response did not include a refresh token; check the offline_access scope"
-                        .to_string(),
-                )
-            })?;
-        self.install_response(response, refresh_token).await
     }
 
     async fn install_response(
@@ -366,16 +402,20 @@ impl OAuthClient {
 
 #[async_trait]
 impl AuthGateway for OAuthClient {
-    async fn sign_in(&self) -> AppResult<()> {
+    async fn sign_in(&self) -> AppResult<u64> {
         OAuthClient::sign_in(self).await
+    }
+
+    fn session_epoch(&self) -> u64 {
+        OAuthClient::session_epoch(self)
     }
 
     async fn restore(&self, refresh_token: &RefreshToken) -> AppResult<()> {
         OAuthClient::restore(self, refresh_token).await
     }
 
-    async fn persist_refresh_token(&self, account_id: &AccountId) -> AppResult<()> {
-        self.persist_current_refresh_token(account_id).await
+    async fn complete_sign_in(&self, account: &Account, session_epoch: u64) -> AppResult<()> {
+        OAuthClient::complete_sign_in(self, account, session_epoch).await
     }
 
     async fn sign_out(&self) -> AppResult<()> {
@@ -463,5 +503,130 @@ where
         RequestTokenError::Other(message) => AppError::Network(format!(
             "OAuth token endpoint returned no usable response: {message}"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rundrive_domain::{Account, AccountId};
+
+    #[derive(Default)]
+    struct NoopSecrets;
+
+    #[async_trait]
+    impl SecretStore for NoopSecrets {
+        async fn save_refresh_token(
+            &self,
+            _account_id: &AccountId,
+            _token: &RefreshToken,
+        ) -> AppResult<()> {
+            Ok(())
+        }
+
+        async fn load_refresh_token(
+            &self,
+            _account_id: &AccountId,
+        ) -> AppResult<Option<RefreshToken>> {
+            Ok(None)
+        }
+
+        async fn clear_refresh_tokens(&self) -> AppResult<()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct NoopAccounts;
+
+    #[async_trait]
+    impl AccountStore for NoopAccounts {
+        async fn load(&self) -> AppResult<Option<Account>> {
+            Ok(None)
+        }
+
+        async fn save(&self, _account: &Account) -> AppResult<()> {
+            Ok(())
+        }
+
+        async fn clear(&self) -> AppResult<()> {
+            Ok(())
+        }
+    }
+
+    fn test_client(tokens: Arc<TokenManager>) -> OAuthClient {
+        OAuthClient::new(
+            reqwest::Client::new(),
+            tokens,
+            OAuthConfig::with_authority("client-id", "https://example.invalid"),
+            Arc::new(NoopSecrets),
+            Arc::new(NoopAccounts),
+        )
+    }
+
+    fn token_manager() -> Arc<TokenManager> {
+        Arc::new(TokenManager::new(Arc::new(crate::clock::SystemClock)))
+    }
+
+    #[tokio::test]
+    async fn sign_out_during_sign_in_discards_late_tokens() {
+        let tokens = token_manager();
+        let client = test_client(tokens.clone());
+        let epoch = client.session_epoch.load(Ordering::Acquire);
+
+        client.sign_out().await.unwrap();
+        let result = client
+            .install_signed_in_tokens(
+                epoch,
+                "access",
+                Duration::from_secs(60),
+                RefreshToken::new("refresh").unwrap(),
+            )
+            .await;
+
+        assert_eq!(result, Err(AppError::AuthRequired));
+        assert!(tokens.access_token().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn complete_sign_in_rejects_a_stale_epoch() {
+        let tokens = token_manager();
+        tokens
+            .set_tokens(
+                "access",
+                chrono::Utc::now() + chrono::Duration::hours(1),
+                Some(RefreshToken::new("refresh").unwrap()),
+            )
+            .await;
+        let client = test_client(tokens);
+        let account = Account::new(AccountId::new("account-1").unwrap(), "Ada".into()).unwrap();
+        let stale = client.session_epoch();
+        client.sign_out().await.unwrap();
+
+        assert_eq!(
+            client.complete_sign_in(&account, stale).await,
+            Err(AppError::AuthRequired)
+        );
+    }
+
+    #[tokio::test]
+    async fn sign_in_after_sign_out_installs_tokens_and_reopens_refresh() {
+        let tokens = token_manager();
+        let client = test_client(tokens.clone());
+        client.sign_out().await.unwrap();
+        let epoch = client.session_epoch.load(Ordering::Acquire);
+
+        client
+            .install_signed_in_tokens(
+                epoch,
+                "access",
+                Duration::from_secs(60),
+                RefreshToken::new("refresh").unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert!(tokens.access_token().await.is_some());
+        assert!(!client.signed_out.load(Ordering::Acquire));
     }
 }

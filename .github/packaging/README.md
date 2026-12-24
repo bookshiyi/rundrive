@@ -13,7 +13,7 @@ CI 和发布相关的脚本、静态资源。运行时业务代码不依赖这�
 | `linux/INSTALL.txt` | 归档内的安装/配置/依赖说明 |
 | `aur/gen_pkgbuild.py` | 由两个 Linux tar.gz 生成 `rundrive-bin` 的 `PKGBUILD` 和 `.SRCINFO` |
 | `aur/publish.sh` | 提交并推送 `PKGBUILD`/`.SRCINFO` 到 AUR |
-| `aur/setup-ssh.sh` | 根据 `AUR_SSH_PRIVATE_KEY` 配置 AUR SSH key/known_hosts/config |
+| `aur/setup-ssh.sh` | 根据 `AUR_SSH_PRIVATE_KEY` 与 `AUR_KNOWN_HOSTS` 配置 AUR SSH key/known_hosts/config（缺少主机密钥时失败，不扫描） |
 | `release/check-version.sh` | 读取 workspace 版本；校验 tag 与该版本一致 |
 | `release/gen_manifest.py` | 由两个 Linux tar.gz 生成 `latest.json`（稳定版/Nightly 共用，含 SHA-256） |
 | `release/verify_manifest.py` | 验发布后的 `latest.json` 版本、digest 和资产可达性 |
@@ -66,11 +66,12 @@ CI 和发布相关的脚本、静态资源。运行时业务代码不依赖这�
 | `AUR_USERNAME` | AUR 用户名；也用作 git 提交作者名 |
 | `AUR_EMAIL` | git 提交作者邮箱 |
 | `AUR_SSH_PRIVATE_KEY` | 已添加到 AUR 账号的 SSH 私钥（完整 PEM/OpenSSH 内容） |
-| `AUR_KNOWN_HOSTS` | 可选：`ssh-keyscan aur.archlinux.org` 输出；未设置时发布步骤临时扫描 |
+| `AUR_KNOWN_HOSTS` | 固定 AUR 主机密钥（如 `ssh-keyscan aur.archlinux.org` 的输出）；配置私钥时必填 |
 
 如果 `AUR_SSH_PRIVATE_KEY` 为空，job 会跳过并输出 notice，不影响 GitHub
-Release。SSH 主机指纹优先使用可选的 `AUR_KNOWN_HOSTS` secret；未设置时在发布
-时用 `ssh-keyscan aur.archlinux.org` 写入 `known_hosts`。
+Release。如果配置了 `AUR_SSH_PRIVATE_KEY` 但缺少 `AUR_KNOWN_HOSTS`，发布步骤
+会明确报错失败：SSH 主机密钥必须在 secret 中固定，发布时不会回退到
+`ssh-keyscan`。
 
 使用这些文件的 workflow：
 

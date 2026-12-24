@@ -55,19 +55,10 @@ impl AccountStore for JsonAccountStore {
         };
         let raw = serde_json::to_vec_pretty(&record)
             .map_err(|error| AppError::Protocol(error.to_string()))?;
-        if let Some(parent) = self.path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|error| AppError::Io(error.to_string()))?;
-        }
-        let temp = self.path.with_extension("json.tmp");
-        tokio::fs::write(&temp, raw)
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || crate::fs::atomic::write_atomic(&path, &raw))
             .await
-            .map_err(|error| AppError::Io(error.to_string()))?;
-        tokio::fs::rename(&temp, &self.path)
-            .await
-            .map_err(|error| AppError::Io(error.to_string()))?;
-        Ok(())
+            .map_err(|error| AppError::Io(format!("account save task failed: {error}")))?
     }
 
     async fn clear(&self) -> AppResult<()> {

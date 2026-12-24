@@ -73,25 +73,8 @@ impl SettingsStore for TomlSettingsStore {
             }
         }
 
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                AppError::Io(format!("could not create {}: {error}", parent.display()))
-            })?;
-        }
-
         let rendered = document.to_string();
-        let temp_path = self.path.with_extension("toml.tmp");
-        std::fs::write(&temp_path, rendered).map_err(|error| {
-            AppError::Io(format!("could not write {}: {error}", temp_path.display()))
-        })?;
-        std::fs::rename(&temp_path, &self.path).map_err(|error| {
-            let _ = std::fs::remove_file(&temp_path);
-            AppError::Io(format!(
-                "could not replace {}: {error}",
-                self.path.display()
-            ))
-        })?;
-        Ok(())
+        crate::fs::atomic::write_atomic(&self.path, rendered.as_bytes())
     }
 }
 

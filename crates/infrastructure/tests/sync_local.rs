@@ -57,6 +57,29 @@ async fn rename_and_mtime_are_applied_to_the_destination() {
     assert_eq!(metadata.mtime.timestamp(), at.timestamp());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn rename_refuses_a_symlink_parent_in_the_root() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("real")).unwrap();
+    std::fs::write(dir.path().join("source.txt"), b"x").unwrap();
+    symlink("real", dir.path().join("alias")).unwrap();
+    let files = LocalFiles::new();
+
+    let error = files
+        .rename(
+            dir.path(),
+            &dir.path().join("source.txt"),
+            &dir.path().join("alias/target.txt"),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AppError::Conflict(_)), "{error}");
+    assert!(!dir.path().join("real/target.txt").exists());
+}
+
 #[tokio::test]
 async fn a_missing_path_is_reported_as_absent_not_as_an_error() {
     let dir = tempfile::tempdir().unwrap();

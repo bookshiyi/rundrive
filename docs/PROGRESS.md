@@ -2,10 +2,10 @@
 
 Status: MVP shipped; sync engine S0 (read-only mirror) implemented and tested;
 Linux-only packaging, AUR pipeline, nightly builds, and update channels added
-2026-12-19; dependencies refreshed to GPUI Kit 1.1.0 / official GPUI 0.3.0 on
-2026-12-23.
+2026-12-19; dependencies refreshed to GPUI Kit 1.1.0 / official GPUI 0.3.0,
+governance pass on 2026-12-23, and review fixes on 2026-12-24.
 No tagged release has been published yet.
-Last updated: 2026-12-23
+Last updated: 2026-12-24
 
 This is the current status. The phase-by-phase TDD/change log is archived in
 `docs/HISTORY.md`.
@@ -28,6 +28,8 @@ This is the current status. The phase-by-phase TDD/change log is archived in
 - [x] Release 2026-12-19: removed Windows/macOS CI jobs, parallelized CI/release gates, added tar.gz/deb/rpm/Arch/AppImage packaging, and added AUR `rundrive-bin` publishing (`AUR_USERNAME`/`AUR_EMAIL`/`AUR_SSH_PRIVATE_KEY`)
 - [x] Updates 2026-12-19: stable/nightly manifests with `self_update`, rolling `nightly` build/release workflow, and a persisted Stable/Nightly channel selector in Settings
 - [x] Dependencies 2026-12-23: updated `gpui-kit` to 1.1.0 (official `gpui` 0.3.0), `sha2` to 0.11, tracing/toml_edit/tar patches, and aligned `oo7` with the GPUI async-std runtime
+- [x] Governance 2026-12-23: sync baseline/resync/backup/cancel fixes, OAuth session epoch, queue-owned download reservations, UI rehydration, dead-code/schema cleanup, atomic writes, packaging/doc drift
+- [x] Review fixes 2026-12-24: network cancellation, UI session generation, LocalFiles spawn_blocking, memoized planner paths, AUR host-key fail-closed
 - [x] Sync S0: pure models/planner, Graph delta, SQLite state, read-only local mirror, overwrite backups
 - [ ] Sync S0 real-account read-only rehearsal (requires explicit user approval; tests use fake Graph)
 - [ ] Sync S1: local scan + guarded uploads
@@ -62,7 +64,8 @@ This is the current status. The phase-by-phase TDD/change log is archived in
   archives and `latest.json`.
 - Linux-only release pipeline: x86_64 + aarch64 tar.gz, `.deb`, `.rpm`, Arch
   `.pkg.tar.zst`, and AppImage; optional AUR `rundrive-bin` publish using the
-  repository secrets `AUR_USERNAME`, `AUR_EMAIL`, and `AUR_SSH_PRIVATE_KEY`.
+  repository secrets `AUR_USERNAME`, `AUR_EMAIL`, `AUR_SSH_PRIVATE_KEY`, and
+  pinned host key `AUR_KNOWN_HOSTS`.
 - Sync engine S0: Graph delta cursor + SQLite state, read-only remote→local
   mirror, parent-before-child directory creation, `.partial` downloads, local
   overwrite backups, remote deletion tombstones (no local delete), `410` rescan.
@@ -87,7 +90,7 @@ UI module layout:
 
 ```text
 crates/ui/src/app/{mod,session,browser,transfers,queue,settings,updates,plumbing}.rs
-crates/ui/src/state/{mod,session,browser,downloads,queue,settings,update}.rs
+crates/ui/src/state/{mod,session,browser,queue,settings,update}.rs
 crates/ui/src/views/{onboarding,shell,files,transfers,settings}.rs
 crates/ui/src/components/{files_table,format,state_views}.rs
 ```
@@ -99,16 +102,16 @@ cargo fmt --all -- --check                              # exit 0
 cargo check --workspace --all-targets --locked          # Finished
 cargo clippy --workspace --all-targets --locked -D warnings  # Finished
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked  # Finished
-cargo test --workspace --all-targets --locked           # 392 passed, 0 failed, 1 ignored
-python3 -m unittest discover -s .github/packaging/tests -v  # 21 passed
+cargo test --workspace --all-targets --locked           # 443 passed, 0 failed, 1 ignored
+python3 -m unittest discover -s .github/packaging/tests -v  # 26 passed
 cargo build -p rundrive --locked                        # Finished
 ldd target/debug/rundrive | grep -i x11                  # no output
 ```
 
-Test breakdown: app 11 (4 unit + 7 architecture), application 91 (6 unit +
-33 sync + 18 queue + 34 use-case), domain 40 (26 unit + 14 integration),
-infrastructure 155 passed + 1 ignored, ui 95 (41 unit + 54 reducer); packaging
-scripts 21.
+Test breakdown: app 13 (4 unit + 9 architecture), application 114 (9 unit +
+48 sync + 21 queue + 36 use-case), domain 49 (35 unit + 14 integration),
+infrastructure 167 passed + 1 ignored, ui 100 (48 unit + 52 reducer); packaging
+scripts 26.
 
 Wayland:
 
@@ -151,10 +154,11 @@ keyring daemon via
   install remains a manual check. No tag has been pushed, so the release
   workflow (checkout, packaging, manifest, digest verification) has not run
   end-to-end yet.
-- AUR publishing uses the configured `AUR_USERNAME`, `AUR_EMAIL`, and
-  `AUR_SSH_PRIVATE_KEY` repository secrets; it skips with a notice when the
-  private key is empty. Optional `AUR_KNOWN_HOSTS` pins the host key; otherwise
-  `ssh-keyscan` runs at publish time.
+- AUR publishing uses the configured `AUR_USERNAME`, `AUR_EMAIL`,
+  `AUR_SSH_PRIVATE_KEY`, and `AUR_KNOWN_HOSTS` repository secrets; it skips with
+  a notice when the private key is empty. When a key is configured,
+  `AUR_KNOWN_HOSTS` must pin the host key or the job fails closed; there is no
+  `ssh-keyscan` fallback.
 - AppImage bundles the binary, desktop file, and icon, but relies on the host
   Wayland/Vulkan/fontconfig stack (the same runtime dependencies as the
   packages); no bundled libraries are added.
@@ -187,6 +191,7 @@ fn cancel_transfer(&self, id: &TransferId) -> bool;
 fn retry_transfer(&self, id: &TransferId) -> bool;
 fn clear_finished(&self) -> usize;
 fn transfers(&self) -> Vec<Transfer>;
+fn has_active_download(&self, destination: &LocalPath) -> bool;
 fn set_paused(&self, paused: bool);
 fn queue_status(&self) -> TransferQueueStatus;
 fn next_transfer_id(&self, prefix: &str) -> TransferId;
@@ -329,8 +334,9 @@ load-more retry, chunk retry, error surfaces, and stricter error classification.
   installs pinned nfpm 2.49.2 and appimagetool 1.9.1 with SHA-256 checks.
 - `aur/gen_pkgbuild.py` generates `PKGBUILD` and `.SRCINFO` for `rundrive-bin`
   from the tar.gz hashes; `aur/publish.sh` pushes them to AUR. The `aur` job
-  maps `AUR_USERNAME`, `AUR_EMAIL`, and `AUR_SSH_PRIVATE_KEY` secrets and skips
-  cleanly when the key is not configured.
+  maps `AUR_USERNAME`, `AUR_EMAIL`, `AUR_SSH_PRIVATE_KEY`, and
+  `AUR_KNOWN_HOSTS` secrets; it skips cleanly when the key is not configured and
+  fails closed when the key is set without a pinned host key.
 - Packaging script tests live in `.github/packaging/tests/test_packaging.py`
   and run in `integrity.yml`.
 
@@ -349,10 +355,11 @@ load-more retry, chunk retry, error surfaces, and stricter error classification.
 - `nightly.yml` runs daily (and on manual dispatch), gates on new `main`
   commits via a marker in the `nightly` Release body, builds archives-only,
   publishes/verifies the rolling `nightly` Release, then marks the commit.
-- Tests: 21 packaging-script tests (shared metadata, manifest generation and
-  verification, PKGBUILD, nightly marker/gate/version guards, AUR publish/SSH,
-  install-tools checksums, archives-only and full package layouts, Nightly
-  release upload/retention), application channel parsing/version tests,
+- Tests: 26 packaging-script tests (shared metadata including CLI args, manifest
+  generation and verification, PKGBUILD, nightly marker/gate/version guards, AUR
+  publish/SSH host-key pinning, install-tools checksums, archives-only and full
+  package layouts, Nightly release upload/retention), application channel
+  parsing/version tests,
   infrastructure channel/manifest/switch tests, TOML settings channel tests,
   and UI settings/update channel/generation reducer tests.
 
@@ -394,6 +401,100 @@ load-more retry, chunk retry, error surfaces, and stricter error classification.
   (including architecture), the 21 packaging tests, and the Wayland feature
   assertion pass locally.
 
+## Governance pass (2026-12-23)
+
+A third evidence-driven governance pass reviewed the whole workspace and fixed
+correctness/safety issues while removing duplicate state, dead fields, and
+drift:
+
+- **Sync overwrite baseline.** Upserts keep the last committed `downloaded_*`
+  baseline across revision changes, so unchanged synced files no longer keep a
+  `.pre-sync-*` backup on every remote update; a temporary rollback copy is
+  removed after a successful conditional commit and restored on failure.
+- **410 resync reconciliation.** A completed rescan tombstones live rows not
+  seen (local files untouched), preventing stale rows from faulting duplicate
+  paths after a deleted-and-recreated item. The `resync_pending` marker is
+  durable, so an interrupted rescan restarts from a clear cursor and still
+  reconciles. Schema bumped to v5 for the table shape cleanup (old v4
+  databases migrate transparently). Covered in the store and engine tests.
+- **Crash-backup recovery.** Only generated `.pre-sync-<timestamp>[-attempt]`
+  names for the same item are considered, sorted numerically; unrelated
+  prefixed siblings are never moved.
+- **OAuth/session safety.** Sign-in and sign-out advance a session epoch; a
+  late token exchange, account-save or refresh-token write is rejected
+  (`complete_sign_in` saves account metadata and the refresh token together
+  under the auth lock, serialized with sign-out). Queue download commits
+  re-check cancellation, and sign-out cleanup failures are surfaced to the
+  user with a dedicated status instead of only logged.
+- **One download reservation owner.** Deleted the UI `PendingDownloads` mirror;
+  `TransferQueue::has_active_download` is authoritative, survives window
+  close/reopen, and the window rehydrates its queue view on session restore.
+  Broadcast lag now resynchronizes the snapshot; update install checks the
+  queue directly.
+- **Stale account guard.** `DriveLoaded` carries the account id and is ignored
+  if the session changed.
+- **Queue lock scope.** Downstream event sinks are called after releasing the
+  queue mutex.
+- **Sync safety/robustness.** Deleted-folder descendants are skipped rather
+  than faulted; `SyncEngine::cancel` bumps generation so a run waiting on the
+  gate cannot miss cancellation; local root creation goes through
+  `SyncLocalStore`; symlink rejection is centralized and applied to rename;
+  per-item metadata failures mark the item failed instead of aborting the run;
+  `.partial` cleanup survives a dropped `finish`.
+- **Cleanup.** Removed duplicate `UserProfile` (use `Account`), dead sync
+  model fields/helpers, unused UI table option/input field, unified SQLite
+  schema migration, and shared an atomic unique-temp writer for settings and
+  account JSON. Packaging metadata now owns the AUR package/repo/targets; the
+  packaging test fake had dead duplicate code removed.
+- **Docs.** Synchronized README AUR secrets, PLAN, SYNC_PLAN (local_root
+  identity, schema, resync behavior), SYNC_ENGINE_RESEARCH status, and
+  dependency/workspace manifests.
+- **Fitness function.** The architecture test now also forbids direct
+  `std::fs`/`tokio::fs` use (including grouped imports and ignoring comments)
+  in `domain` and `application` source.
+- **Independent review pass.** Addressed the reviewers' findings: exact
+  generated backup-name matching, durable interrupted-rescan recovery, rollback
+  retention for unchanged synced files, OAuth epoch/lock coverage through
+  account+secret completion, queue retry destination conflict check, UI lag
+  drain before snapshot and upload refresh from snapshot, manual update
+  preflight failure visibility, `DriveLoadFailed` account guard, atomic write
+  permissions/cleanup/fsync/parent-dir, legacy v4 schema test, and packaging
+  metadata/known-hosts test coverage.
+
+### Second review-fix pass (2026-12-24)
+
+- **Cooperative network cancellation.** `CancelToken` is now wakeable without
+  adding a runtime dependency to `application`; Graph delta, download,
+  upload-session create/chunk/cancel and simple upload requests race against
+  cancellation, and streamed bodies stop promptly. Metadata requests without a
+  caller token remain bounded by HTTP timeouts.
+- **UI session generation.** `UiSessionId` bumps on session transitions and
+  tags drive results/failures and authoritative queue snapshots, rejecting
+  stale same-account results after fast sign-out/re-sign-in.
+- **LocalFiles off async workers.** Blocking cap-std operations move into
+  `spawn_blocking` without holding the root cache mutex across awaits.
+- **Planner memoization.** `plan_mirror` resolves parent chains once per item
+  with iterative memoization; deep/shared trees avoid repeated walking while
+  preserving fault/path/order semantics (1000-depth and guard-boundary tests).
+- **AUR fail-closed host pinning.** `setup-ssh.sh` requires `AUR_KNOWN_HOSTS`
+  and `StrictHostKeyChecking yes`; no `ssh-keyscan` fallback. `metadata.py`
+  `tarball-files` accepts 0/1 optional arg.
+
+Verification: `cargo fmt --all -- --check`, `cargo check --workspace
+--all-targets --locked`, `cargo clippy --workspace --all-targets --locked --
+-D warnings`, `cargo doc` with `-D warnings`, `cargo test --workspace
+--all-targets --locked` (443 passed, 0 failed, 1 ignored), and the 26 packaging
+script tests all pass.
+
+Remaining known limitations: malformed delta items are still skipped with a
+warning rather than persisted as per-item faults; generic `TransferUpdated`/
+`Failed` UI events remain guarded only by signed-in state (drive results and
+queue snapshots are session-tagged); the S0 planner still loads the full
+snapshot per run; a few tiny cap-std file operations in
+`ContainedPartialFile::finish` remain synchronous; metadata Graph methods
+without caller tokens are timeout-bound; `cargo-deny`/`cargo-machete` and pinned
+CI action SHAs remain follow-ups; no live-account rehearsal was run.
+
 ## Sync S0 (2026-12-17)
 
 Implemented in `domain::sync`, `application::sync`, and `infrastructure::sync`:
@@ -423,7 +524,7 @@ Implemented in `domain::sync`, `application::sync`, and `infrastructure::sync`:
   a symlinked leaf folder is refused too.
 - Duplicate target paths (corrupt state or a malformed response) fault both
   rows instead of letting one item overwrite another.
-- `SqliteSyncStore`: WAL, schema version 4 (v1→v2→v3→v4 migration), account/root
+- `SqliteSyncStore`: WAL, schema version 5 (v1→v5 migration), account/root/local_root
   identity reset, `flock` single-process guard, upsert/tombstone, revision-preserving
   downloaded state, conditional marks, one writer connection behind
   `spawn_blocking`.
@@ -441,7 +542,7 @@ Implemented in `domain::sync`, `application::sync`, and `infrastructure::sync`:
 
 New tests: `application/tests/sync_engine.rs` (33), domain sync tests,
 `infrastructure/tests/graph_client.rs` (48 total, 12 delta),
-`infrastructure/tests/sync_store.rs` (21, including v0/v1/v2/v3→v4 migration, non-UTF-8 identity
+`infrastructure/tests/sync_store.rs` (24, including v0/v1/v2/v3/v4→v5 migration, non-UTF-8 identity
 reset, `flock`, parent preservation, oversized-size skip, corrupt-row skip,
 private permissions),
 `infrastructure/tests/sync_local.rs` (10, including O_NOFOLLOW, BLAKE3, and root

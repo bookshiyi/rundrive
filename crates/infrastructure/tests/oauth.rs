@@ -511,7 +511,10 @@ async fn persisting_the_current_token_writes_what_the_gateway_holds() {
         )
         .await;
 
-    client.persist_refresh_token(account.id()).await.unwrap();
+    client
+        .complete_sign_in(&account, client.session_epoch())
+        .await
+        .unwrap();
 
     assert_eq!(
         secrets
@@ -555,7 +558,7 @@ async fn sign_out_prevents_a_late_refresh_from_resurrecting_the_session() {
         Err(AppError::AuthRequired)
     );
     assert_eq!(
-        client.persist_refresh_token(account.id()).await,
+        client.complete_sign_in(&account, 0).await,
         Err(AppError::AuthRequired),
         "a late sign-in persistence must not write after sign-out"
     );

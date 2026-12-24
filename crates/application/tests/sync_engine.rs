@@ -69,6 +69,7 @@ struct MemoryStore {
     fail_apply: AtomicBool,
     identity: Mutex<Option<(String, String, String)>>,
     not_found: Mutex<HashMap<ItemId, u32>>,
+    resync_pending: AtomicBool,
 }
 
 impl MemoryStore {
@@ -97,6 +98,8 @@ impl SyncStateStore for MemoryStore {
         *identity = Some(next);
         *self.cursor.lock().unwrap() = None;
         self.items.lock().unwrap().clear();
+        self.not_found.lock().unwrap().clear();
+        self.resync_pending.store(false, Ordering::SeqCst);
         Ok(true)
     }
 
@@ -114,6 +117,22 @@ impl SyncStateStore for MemoryStore {
         Ok(())
     }
 
+    async fn begin_resync(&self) -> AppResult<()> {
+        *self.cursor.lock().unwrap() = None;
+        self.resync_pending.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn resync_pending(&self) -> AppResult<bool> {
+        Ok(self.resync_pending.load(Ordering::SeqCst))
+    }
+
+    async fn finish_resync(&self, cursor: &DeltaToken) -> AppResult<()> {
+        *self.cursor.lock().unwrap() = Some(cursor.clone());
+        self.resync_pending.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
     async fn apply_page(&self, page: &DeltaPage, root_id: &ItemId) -> AppResult<()> {
         if self.fail_apply.swap(false, Ordering::SeqCst) {
             return Err(AppError::Io("injected apply failure".to_string()));
@@ -124,6 +143,7 @@ impl SyncStateStore for MemoryStore {
                 RemoteChange::Upsert(item) => {
                     let revision = item.revision();
                     let previous = items.get(item.id()).cloned();
+                    let preserved_parent = previous.as_ref().and_then(|p| p.parent_id.clone());
                     let (
                         downloaded_revision,
                         downloaded_size,
@@ -132,7 +152,7 @@ impl SyncStateStore for MemoryStore {
                         downloaded_local_hash,
                         dir_ready,
                     ) = match previous {
-                        Some(previous) if previous.revision == revision => (
+                        Some(previous) => (
                             previous.downloaded_revision,
                             previous.downloaded_size,
                             previous.downloaded_mtime,
@@ -140,12 +160,12 @@ impl SyncStateStore for MemoryStore {
                             previous.downloaded_local_hash,
                             previous.dir_ready_revision,
                         ),
-                        _ => (None, None, None, None, None, None),
+                        None => (None, None, None, None, None, None),
                     };
                     let parent = if item.id() == root_id {
                         None
                     } else {
-                        item.parent_id().cloned()
+                        item.parent_id().cloned().or(preserved_parent)
                     };
                     let mut row = SyncItem::new(
                         item.id().clone(),
@@ -156,8 +176,6 @@ impl SyncStateStore for MemoryStore {
                         item.version().size(),
                         item.version().mtime(),
                     );
-                    row.hash = item.version().hash().cloned();
-                    row.ctag = item.version().ctag().map(ToString::to_string);
                     row.downloaded_revision = downloaded_revision;
                     row.downloaded_size = downloaded_size;
                     row.downloaded_mtime = downloaded_mtime;
@@ -168,6 +186,7 @@ impl SyncStateStore for MemoryStore {
                     items.insert(row.id.clone(), row);
                 }
                 RemoteChange::Delete { id } => {
+                    self.not_found.lock().unwrap().remove(id);
                     if let Some(row) = items.get_mut(id) {
                         row.deleted = true;
                         row.downloaded_revision = None;
@@ -196,6 +215,28 @@ impl SyncStateStore for MemoryStore {
             }
         }
         Ok(())
+    }
+
+    async fn tombstone_unseen(&self, seen: &[ItemId]) -> AppResult<u32> {
+        let seen: HashSet<&ItemId> = seen.iter().collect();
+        let mut items = self.items.lock().unwrap();
+        let mut not_found = self.not_found.lock().unwrap();
+        let mut count = 0;
+        for row in items.values_mut() {
+            if !row.deleted && !seen.contains(&row.id) {
+                row.deleted = true;
+                row.downloaded_revision = None;
+                row.downloaded_size = None;
+                row.downloaded_mtime = None;
+                row.downloaded_path = None;
+                row.downloaded_local_hash = None;
+                row.dir_ready_revision = None;
+                row.last_error = None;
+                not_found.remove(&row.id);
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     async fn load_items(&self) -> AppResult<Vec<SyncItem>> {
@@ -243,13 +284,14 @@ impl SyncStateStore for MemoryStore {
     }
 
     async fn record_not_found_if_revision(&self, id: &ItemId, expected: &str) -> AppResult<u32> {
-        let items = self.items.lock().unwrap();
-        let Some(row) = items.get(id) else {
+        let mut items = self.items.lock().unwrap();
+        let Some(row) = items.get_mut(id) else {
             return Ok(0);
         };
         if row.revision != expected || row.deleted {
             return Ok(0);
         }
+        row.last_error = Some("the content is not available yet; will retry".to_string());
         drop(items);
         let mut counts = self.not_found.lock().unwrap();
         let count = counts.entry(id.clone()).or_default();
@@ -279,8 +321,9 @@ impl SyncStateStore for MemoryStore {
     }
 
     async fn mark_failed(&self, id: &ItemId, error: &str) -> AppResult<()> {
+        let error: String = error.chars().take(300).collect();
         if let Some(row) = self.items.lock().unwrap().get_mut(id) {
-            row.last_error = Some(error.to_string());
+            row.last_error = Some(error);
         }
         Ok(())
     }
@@ -333,7 +376,11 @@ impl FakeGateway {
 
 #[async_trait]
 impl SyncGateway for FakeGateway {
-    async fn delta(&self, cursor: Option<&DeltaToken>) -> AppResult<DeltaPage> {
+    async fn delta(
+        &self,
+        cursor: Option<&DeltaToken>,
+        _cancel: &CancelToken,
+    ) -> AppResult<DeltaPage> {
         self.calls
             .lock()
             .unwrap()
@@ -380,6 +427,9 @@ impl SyncGateway for FakeGateway {
 struct FakeLocal {
     fail_finish: Arc<AtomicBool>,
     fail_hash: Arc<AtomicBool>,
+    hash_calls: Arc<std::sync::atomic::AtomicUsize>,
+    fail_hash_on_call: Arc<Mutex<Option<usize>>>,
+    fail_metadata_for: Arc<Mutex<Option<String>>>,
 }
 
 struct FileSink {
@@ -411,6 +461,15 @@ impl DownloadSink for FileSink {
 
 #[async_trait]
 impl SyncLocalStore for FakeLocal {
+    async fn create_root_dir(&self, path: &Path) -> AppResult<()> {
+        tokio::fs::create_dir_all(path).await.map_err(|error| {
+            AppError::Io(format!(
+                "could not create the sync root {}: {error}",
+                path.display()
+            ))
+        })
+    }
+
     async fn create_dir_all(&self, _root: &Path, path: &Path) -> AppResult<()> {
         tokio::fs::create_dir_all(path)
             .await
@@ -439,7 +498,10 @@ impl SyncLocalStore for FakeLocal {
     }
 
     async fn hash_file(&self, _root: &Path, path: &Path) -> AppResult<String> {
-        if self.fail_hash.load(Ordering::SeqCst) {
+        let call = self.hash_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fail_hash.load(Ordering::SeqCst)
+            || *self.fail_hash_on_call.lock().unwrap() == Some(call)
+        {
             return Err(AppError::Io("injected hash failure".to_string()));
         }
         let path = path.to_path_buf();
@@ -473,6 +535,11 @@ impl SyncLocalStore for FakeLocal {
     }
 
     async fn metadata(&self, _root: &Path, path: &Path) -> AppResult<Option<LocalFileInfo>> {
+        if self.fail_metadata_for.lock().unwrap().as_deref()
+            == path.file_name().and_then(|name| name.to_str())
+        {
+            return Err(AppError::Io("injected metadata failure".to_string()));
+        }
         match tokio::fs::metadata(path).await {
             Ok(metadata) => Ok(Some(LocalFileInfo {
                 size: metadata.len(),
@@ -548,12 +615,24 @@ fn harness_with_local() -> (
     Arc<FakeLocal>,
     TempDir,
 ) {
+    harness_with_options(100)
+}
+
+fn harness_with_options(
+    max_steps: usize,
+) -> (
+    SyncEngine,
+    Arc<FakeGateway>,
+    Arc<MemoryStore>,
+    Arc<FakeLocal>,
+    TempDir,
+) {
     let gateway = Arc::new(FakeGateway::default());
     let store = Arc::new(MemoryStore::default());
     let local = Arc::new(FakeLocal::default());
     let clock = Arc::new(FixedClock(SystemTime::UNIX_EPOCH.into()));
     let engine = SyncEngine::new(gateway.clone(), store.clone(), local.clone(), clock)
-        .with_options(SyncOptions::new(100));
+        .with_options(SyncOptions::new(max_steps));
     (engine, gateway, store, local, tempfile::tempdir().unwrap())
 }
 
@@ -603,6 +682,36 @@ async fn first_sync_creates_folders_and_downloads_nested_files() {
         "https://graph.example/delta?1"
     );
     assert!(dir.path().join(".rundrive-sync:root").exists());
+}
+
+#[tokio::test]
+async fn an_upsert_without_a_parent_keeps_the_stored_parent() {
+    let (engine, gateway, _store, dir) = harness();
+    gateway.push_page(tree_page());
+    gateway.set_content(item_id("a"), b"hi");
+    engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+
+    gateway.push_page(page(
+        vec![RemoteChange::Upsert(file("a", None, "a.txt", "c2", 3))],
+        "2",
+    ));
+    gateway.set_content(item_id("a"), b"new");
+    let report = engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+
+    assert_eq!(report.faults, 0);
+    assert_eq!(report.downloaded, 1);
+    assert_eq!(
+        tokio::fs::read(dir.path().join("docs/a.txt"))
+            .await
+            .unwrap(),
+        b"new"
+    );
 }
 
 #[tokio::test]
@@ -658,6 +767,128 @@ async fn a_remote_delete_keeps_the_local_file_in_s0() {
             .unwrap()
             .deleted
     );
+}
+
+#[tokio::test]
+async fn an_untouched_synced_file_is_replaced_without_a_backup() {
+    let (engine, gateway, _store, dir) = harness();
+    gateway.push_page(tree_page());
+    gateway.set_content(item_id("a"), b"hi");
+    engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+
+    gateway.push_page(page(
+        vec![RemoteChange::Upsert(file(
+            "a",
+            Some("docs"),
+            "a.txt",
+            "c2",
+            3,
+        ))],
+        "2",
+    ));
+    gateway.set_content(item_id("a"), b"new");
+    let report = engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+
+    assert_eq!(report.downloaded, 1);
+    assert_eq!(report.backed_up, 0);
+    assert_eq!(
+        tokio::fs::read(dir.path().join("docs/a.txt"))
+            .await
+            .unwrap(),
+        b"new"
+    );
+    let mut entries = tokio::fs::read_dir(dir.path().join("docs")).await.unwrap();
+    while let Some(entry) = entries.next_entry().await.unwrap() {
+        assert!(
+            !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("a.txt.pre-sync-"),
+            "an untouched synced file must not be backed up on remote update"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_post_commit_hash_restores_an_unchanged_synced_file() {
+    let (engine, gateway, _store, local, dir) = harness_with_local();
+    gateway.push_page(tree_page());
+    gateway.set_content(item_id("a"), b"hi");
+    engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+
+    // Call 2 is preserve_local's baseline hash (must succeed); call 3 is the
+    // post-commit hash and fails.
+    *local.fail_hash_on_call.lock().unwrap() = Some(3);
+    gateway.push_page(page(
+        vec![RemoteChange::Upsert(file(
+            "a",
+            Some("docs"),
+            "a.txt",
+            "c2",
+            3,
+        ))],
+        "2",
+    ));
+    gateway.set_content(item_id("a"), b"new");
+    let report = engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.downloaded, 0);
+    assert_eq!(
+        tokio::fs::read(dir.path().join("docs/a.txt"))
+            .await
+            .unwrap(),
+        b"hi",
+        "a failed commit must restore the previous local file"
+    );
+    let mut entries = tokio::fs::read_dir(dir.path().join("docs")).await.unwrap();
+    while let Some(entry) = entries.next_entry().await.unwrap() {
+        assert!(
+            !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("a.txt.pre-sync-"),
+            "the rollback copy must not remain after restoring"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_prefix_sibling_is_not_treated_as_a_crash_backup() {
+    let (engine, gateway, _store, dir) = harness();
+    gateway.push_page(tree_page());
+    gateway.set_content(item_id("a"), b"hi");
+    engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+
+    let destination = dir.path().join("docs/a.txt");
+    tokio::fs::remove_file(&destination).await.unwrap();
+    let sibling = dir.path().join("docs/a.pre-sync-19700101000000");
+    tokio::fs::write(&sibling, b"alias").await.unwrap();
+
+    gateway.push_page(page(Vec::new(), "2"));
+    let report = engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+
+    assert_eq!(report.downloaded, 1);
+    assert_eq!(tokio::fs::read(&sibling).await.unwrap(), b"alias");
+    assert_eq!(tokio::fs::read(&destination).await.unwrap(), b"hi");
 }
 
 #[tokio::test]
@@ -733,6 +964,127 @@ async fn a_410_clears_the_cursor_and_rescans_once() {
     assert_eq!(
         store.load_cursor().await.unwrap().unwrap().as_str(),
         "https://graph.example/delta?new"
+    );
+}
+
+#[tokio::test]
+async fn a_410_resync_tombstones_rows_missing_from_the_rescan() {
+    let (engine, gateway, store, dir) = harness();
+    gateway.push_page(tree_page());
+    gateway.set_content(item_id("a"), b"hi");
+    engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+
+    // The rescan no longer contains `a`; a new item now occupies its old path.
+    gateway.push_error(AppError::ResyncRequired);
+    gateway.push_page(page(
+        vec![
+            RemoteChange::Upsert(folder("root", None, "root")),
+            RemoteChange::Upsert(folder("docs", Some("root"), "docs")),
+            RemoteChange::Upsert(file("a2", Some("docs"), "a.txt", "c1", 3)),
+        ],
+        "2",
+    ));
+    gateway.set_content(item_id("a2"), b"new");
+
+    let report = engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+
+    assert!(report.resynced);
+    assert_eq!(
+        report.faults, 0,
+        "the stale row must not duplicate the path"
+    );
+    assert_eq!(report.downloaded, 1);
+    let items = store.load_items().await.unwrap();
+    assert!(
+        items
+            .iter()
+            .find(|item| item.id == item_id("a"))
+            .unwrap()
+            .deleted
+    );
+    assert!(
+        !items
+            .iter()
+            .find(|item| item.id == item_id("a2"))
+            .unwrap()
+            .deleted
+    );
+    assert_eq!(
+        tokio::fs::read(dir.path().join("docs/a.txt"))
+            .await
+            .unwrap(),
+        b"new"
+    );
+}
+
+#[tokio::test]
+async fn an_interrupted_rescan_restarts_and_still_reconciles() {
+    let (engine, gateway, store, dir) = harness();
+    gateway.push_page(tree_page());
+    gateway.set_content(item_id("a"), b"hi");
+    engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+
+    gateway.push_error(AppError::ResyncRequired);
+    gateway.push_page(DeltaPage::new(
+        vec![
+            RemoteChange::Upsert(folder("root", None, "root")),
+            RemoteChange::Upsert(folder("docs", Some("root"), "docs")),
+        ],
+        Some(PageToken::new("https://graph.example/delta?next").unwrap()),
+        None,
+    ));
+    gateway.push_error(AppError::Network("offline".to_string()));
+    let error = engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AppError::Network(_)), "{error}");
+    assert!(store.resync_pending().await.unwrap());
+
+    gateway.push_page(page(
+        vec![
+            RemoteChange::Upsert(folder("root", None, "root")),
+            RemoteChange::Upsert(folder("docs", Some("root"), "docs")),
+            RemoteChange::Upsert(file("a2", Some("docs"), "a.txt", "c1", 3)),
+        ],
+        "2",
+    ));
+    gateway.set_content(item_id("a2"), b"new");
+    let report = engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        gateway.calls().last(),
+        Some(&None),
+        "an interrupted rescan must restart from a cleared cursor"
+    );
+    assert_eq!(report.faults, 0);
+    assert_eq!(report.tombstoned, 1);
+    let items = store.load_items().await.unwrap();
+    assert!(
+        items
+            .iter()
+            .find(|item| item.id == item_id("a"))
+            .unwrap()
+            .deleted
+    );
+    assert!(
+        !items
+            .iter()
+            .find(|item| item.id == item_id("a2"))
+            .unwrap()
+            .deleted
     );
 }
 
@@ -950,7 +1302,11 @@ struct BlockingGateway {
 
 #[async_trait]
 impl SyncGateway for BlockingGateway {
-    async fn delta(&self, _cursor: Option<&DeltaToken>) -> AppResult<DeltaPage> {
+    async fn delta(
+        &self,
+        _cursor: Option<&DeltaToken>,
+        _cancel: &CancelToken,
+    ) -> AppResult<DeltaPage> {
         self.started.notify_one();
         self.release.notified().await;
         Ok(page(Vec::new(), "1"))
@@ -993,6 +1349,167 @@ async fn overlapping_runs_return_busy_instead_of_racing() {
 
     gateway.release.notify_one();
     assert!(first.await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn steps_beyond_the_run_budget_are_reported_as_deferred() {
+    let (engine, gateway, _store, _local, dir) = harness_with_options(1);
+    gateway.push_page(tree_page());
+    gateway.set_content(item_id("a"), b"hi");
+
+    let first = engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+    assert_eq!(first.dirs_created, 1);
+    assert_eq!(first.downloaded, 0);
+    assert_eq!(first.deferred, 1);
+
+    gateway.push_page(page(Vec::new(), "2"));
+    let second = engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+    assert_eq!(second.downloaded, 1);
+    assert_eq!(second.deferred, 0);
+}
+
+#[tokio::test]
+async fn repairs_share_the_run_step_budget() {
+    let (engine, gateway, _store, _local, dir) = harness_with_options(1);
+    gateway.push_page(page(
+        vec![
+            RemoteChange::Upsert(folder("root", None, "root")),
+            RemoteChange::Upsert(file("a", Some("root"), "a.txt", "c1", 2)),
+            RemoteChange::Upsert(file("b", Some("root"), "b.txt", "c1", 2)),
+        ],
+        "1",
+    ));
+    gateway.set_content(item_id("a"), b"aa");
+    gateway.set_content(item_id("b"), b"bb");
+    let first = engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+    assert_eq!(first.downloaded, 1);
+    assert_eq!(first.deferred, 1);
+
+    gateway.push_page(page(Vec::new(), "2"));
+    let second = engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+    assert_eq!(second.downloaded, 1);
+    assert_eq!(second.deferred, 0);
+
+    // Remove a locally and add c remotely: the planned download consumes the
+    // single step and the repair of a is deferred to the next run.
+    tokio::fs::remove_file(dir.path().join("a.txt"))
+        .await
+        .unwrap();
+    gateway.push_page(page(
+        vec![RemoteChange::Upsert(file(
+            "c",
+            Some("root"),
+            "c.txt",
+            "c1",
+            2,
+        ))],
+        "3",
+    ));
+    gateway.set_content(item_id("c"), b"cc");
+    let third = engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+    assert_eq!(third.downloaded, 1);
+    assert_eq!(third.deferred, 1);
+    assert!(!dir.path().join("a.txt").exists());
+
+    gateway.push_page(page(Vec::new(), "4"));
+    let fourth = engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+    assert_eq!(fourth.downloaded, 1);
+    assert_eq!(fourth.deferred, 0);
+    assert_eq!(
+        tokio::fs::read(dir.path().join("a.txt")).await.unwrap(),
+        b"aa"
+    );
+}
+
+#[tokio::test]
+async fn a_per_item_metadata_failure_does_not_abort_the_run() {
+    let (engine, gateway, store, local, dir) = harness_with_local();
+    *local.fail_metadata_for.lock().unwrap() = Some("a.txt".to_string());
+    gateway.push_page(page(
+        vec![
+            RemoteChange::Upsert(folder("root", None, "root")),
+            RemoteChange::Upsert(file("a", Some("root"), "a.txt", "c1", 2)),
+            RemoteChange::Upsert(file("b", Some("root"), "b.txt", "c1", 2)),
+        ],
+        "1",
+    ));
+    gateway.set_content(item_id("a"), b"aa");
+    gateway.set_content(item_id("b"), b"bb");
+
+    let report = engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.downloaded, 1);
+    assert!(!dir.path().join("a.txt").exists());
+    assert_eq!(
+        tokio::fs::read(dir.path().join("b.txt")).await.unwrap(),
+        b"bb"
+    );
+    let items = store.load_items().await.unwrap();
+    let a = items.iter().find(|item| item.id == item_id("a")).unwrap();
+    assert!(
+        a.last_error
+            .as_deref()
+            .unwrap()
+            .contains("metadata failure")
+    );
+}
+
+#[tokio::test]
+async fn a_per_item_metadata_failure_in_the_repair_pass_does_not_abort() {
+    let (engine, gateway, store, local, dir) = harness_with_local();
+    gateway.push_page(page(
+        vec![
+            RemoteChange::Upsert(folder("root", None, "root")),
+            RemoteChange::Upsert(file("a", Some("root"), "a.txt", "c1", 2)),
+            RemoteChange::Upsert(file("b", Some("root"), "b.txt", "c1", 2)),
+        ],
+        "1",
+    ));
+    gateway.set_content(item_id("a"), b"aa");
+    gateway.set_content(item_id("b"), b"bb");
+    engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+
+    *local.fail_metadata_for.lock().unwrap() = Some("a.txt".to_string());
+    gateway.push_page(page(Vec::new(), "2"));
+    let report = engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+
+    assert_eq!(report.failed, 1);
+    let items = store.load_items().await.unwrap();
+    let a = items.iter().find(|item| item.id == item_id("a")).unwrap();
+    assert!(
+        a.last_error
+            .as_deref()
+            .unwrap()
+            .contains("metadata failure")
+    );
 }
 
 #[tokio::test]
@@ -1471,7 +1988,11 @@ struct SlowGateway {
 
 #[async_trait]
 impl SyncGateway for SlowGateway {
-    async fn delta(&self, _cursor: Option<&DeltaToken>) -> AppResult<DeltaPage> {
+    async fn delta(
+        &self,
+        _cursor: Option<&DeltaToken>,
+        _cancel: &CancelToken,
+    ) -> AppResult<DeltaPage> {
         tokio::time::sleep(self.delay).await;
         Ok(page(Vec::new(), "1"))
     }
@@ -1484,6 +2005,62 @@ impl SyncGateway for SlowGateway {
     ) -> AppResult<u64> {
         Ok(0)
     }
+}
+
+struct CancelAwareDeltaGateway {
+    started: Notify,
+    observed_cancel: AtomicBool,
+}
+
+#[async_trait]
+impl SyncGateway for CancelAwareDeltaGateway {
+    async fn delta(
+        &self,
+        _cursor: Option<&DeltaToken>,
+        cancel: &CancelToken,
+    ) -> AppResult<DeltaPage> {
+        self.started.notify_one();
+        cancel.cancelled().await;
+        self.observed_cancel.store(true, Ordering::SeqCst);
+        Err(AppError::Cancelled)
+    }
+
+    async fn download_item(
+        &self,
+        _item_id: &ItemId,
+        _sink: &mut dyn DownloadSink,
+        _cancel: &CancelToken,
+    ) -> AppResult<u64> {
+        Ok(0)
+    }
+}
+
+#[tokio::test]
+async fn cancel_stops_an_in_flight_delta_request_promptly() {
+    let gateway = Arc::new(CancelAwareDeltaGateway {
+        started: Notify::new(),
+        observed_cancel: AtomicBool::new(false),
+    });
+    let store = Arc::new(MemoryStore::default());
+    let local = Arc::new(FakeLocal::default());
+    let clock = Arc::new(FixedClock(SystemTime::UNIX_EPOCH.into()));
+    let engine = Arc::new(SyncEngine::new(gateway.clone(), store, local, clock));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let run = {
+        let engine = engine.clone();
+        let root = item_id("root");
+        tokio::spawn(async move { engine.run_once(&account(), &root, &path).await })
+    };
+
+    gateway.started.notified().await;
+    engine.cancel();
+    let result = tokio::time::timeout(Duration::from_millis(500), run)
+        .await
+        .expect("cancel did not stop the in-flight delta request promptly")
+        .unwrap();
+    assert!(matches!(result, Err(AppError::Cancelled)), "{result:?}");
+    assert!(gateway.observed_cancel.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
@@ -1624,6 +2201,46 @@ impl TestGate {
 }
 
 #[tokio::test]
+async fn a_run_started_after_cancel_is_not_cancelled() {
+    let (engine, gateway, _store, dir) = harness();
+    engine.cancel();
+    gateway.push_page(tree_page());
+    gateway.set_content(item_id("a"), b"hi");
+
+    let report = engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+
+    assert_eq!(report.downloaded, 1);
+}
+
+#[tokio::test]
+async fn cancel_while_waiting_for_the_gate_cancels_the_run() {
+    let gateway = Arc::new(SlowGateway {
+        delay: Duration::from_millis(5),
+    });
+    let store = Arc::new(MemoryStore::default());
+    let local = Arc::new(FakeLocal::default());
+    let clock = Arc::new(FixedClock(SystemTime::UNIX_EPOCH.into()));
+    let gate = Arc::new(TestGate::new());
+    let engine = Arc::new(SyncEngine::new(gateway, store, local, clock).with_gate(gate.clone()));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let held = gate.acquire().await;
+    let run = {
+        let engine = engine.clone();
+        let root = item_id("root");
+        tokio::spawn(async move { engine.run_once(&account(), &root, &path).await })
+    };
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    engine.cancel();
+    drop(held);
+    let result = run.await.unwrap();
+    assert!(matches!(result, Err(AppError::Cancelled)), "{result:?}");
+}
+
+#[tokio::test]
 async fn a_sign_out_barrier_rejects_new_runs_until_it_drops() {
     let gateway = Arc::new(SlowGateway {
         delay: Duration::from_millis(20),
@@ -1650,6 +2267,70 @@ async fn a_sign_out_barrier_rejects_new_runs_until_it_drops() {
     drop(barrier);
     let result = run.await.unwrap();
     assert!(matches!(result, Err(AppError::Cancelled)), "{result:?}");
+}
+
+#[tokio::test]
+async fn an_unrelated_prefixed_sibling_is_not_treated_as_a_crash_backup() {
+    let (engine, gateway, _store, dir) = harness();
+    gateway.push_page(tree_page());
+    gateway.set_content(item_id("a"), b"hi");
+    engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+
+    let destination = dir.path().join("docs/a.txt");
+    tokio::fs::remove_file(&destination).await.unwrap();
+    let unrelated = dir.path().join("docs/a.txt.pre-sync-notes");
+    tokio::fs::write(&unrelated, b"user notes").await.unwrap();
+
+    gateway.push_page(page(Vec::new(), "2"));
+    let report = engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+
+    assert_eq!(report.downloaded, 1);
+    assert_eq!(tokio::fs::read(&unrelated).await.unwrap(), b"user notes");
+    assert_eq!(tokio::fs::read(&destination).await.unwrap(), b"hi");
+}
+
+#[tokio::test]
+async fn crash_recovery_picks_the_numeric_latest_attempt() {
+    let (engine, gateway, _store, dir) = harness();
+    gateway.push_page(tree_page());
+    gateway.set_content(item_id("a"), b"hi");
+    engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+
+    let destination = dir.path().join("docs/a.txt");
+    tokio::fs::remove_file(&destination).await.unwrap();
+    let older = dir.path().join("docs/a.txt.pre-sync-19700101000000-9");
+    let newer = dir.path().join("docs/a.txt.pre-sync-19700101000000-10");
+    tokio::fs::write(&older, b"older").await.unwrap();
+    tokio::fs::write(&newer, b"newer").await.unwrap();
+
+    gateway.push_page(page(
+        vec![RemoteChange::Upsert(file(
+            "a",
+            Some("docs"),
+            "a.txt",
+            "c2",
+            2,
+        ))],
+        "2",
+    ));
+    gateway.set_content(item_id("a"), b"v2");
+    gateway.fail_item(item_id("a"));
+    engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+
+    assert_eq!(tokio::fs::read(&destination).await.unwrap(), b"newer");
+    assert_eq!(tokio::fs::read(&older).await.unwrap(), b"older");
 }
 
 #[tokio::test]

@@ -12,7 +12,9 @@ use rundrive_application::{
 use rundrive_domain::{AppError, TransferId};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, SeekFrom};
 
-use crate::fs::contained::ContainedPartialFile;
+use crate::fs::contained::{
+    ContainedPartialFile, reject_symlink_components, reject_symlink_parent_components,
+};
 use crate::fs::partial::PartialFile;
 
 /// Local filesystem implementation of `LocalFileStore` and `SyncLocalStore`.
@@ -29,20 +31,27 @@ impl LocalFiles {
         Self::default()
     }
 
-    fn root_dir(&self, root: &Path) -> AppResult<Arc<cap_std::fs::Dir>> {
+    async fn root_dir(&self, root: &Path) -> AppResult<Arc<cap_std::fs::Dir>> {
         if let Some(dir) = self.roots.lock().unwrap().get(root).cloned() {
             return Ok(dir);
         }
+        let root_path = root.to_path_buf();
+        let open_path = root_path.clone();
         let dir = Arc::new(
-            cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority()).map_err(
-                |error| AppError::Io(format!("could not open {}: {error}", root.display())),
-            )?,
+            tokio::task::spawn_blocking(move || {
+                cap_std::fs::Dir::open_ambient_dir(&open_path, cap_std::ambient_authority())
+            })
+            .await
+            .map_err(|error| AppError::Io(format!("root open task failed: {error}")))?
+            .map_err(|error| {
+                AppError::Io(format!("could not open {}: {error}", root_path.display()))
+            })?,
         );
-        self.roots
-            .lock()
-            .unwrap()
-            .insert(root.to_path_buf(), dir.clone());
-        Ok(dir)
+        let mut roots = self.roots.lock().unwrap();
+        Ok(roots
+            .entry(root.to_path_buf())
+            .or_insert_with(|| dir.clone())
+            .clone())
     }
 }
 
@@ -128,12 +137,27 @@ async fn read_up_to(reader: &mut (impl AsyncRead + Unpin), max: usize) -> AppRes
 
 #[async_trait]
 impl SyncLocalStore for LocalFiles {
+    async fn create_root_dir(&self, path: &Path) -> AppResult<()> {
+        tokio::fs::create_dir_all(path).await.map_err(|error| {
+            AppError::Io(format!(
+                "could not create the sync root {}: {error}",
+                path.display()
+            ))
+        })
+    }
+
     async fn create_dir_all(&self, root: &Path, path: &Path) -> AppResult<()> {
-        let dir = self.root_dir(root)?;
-        let relative = relative_path(root, path)?;
-        reject_symlink_components(&dir, relative)?;
-        dir.create_dir_all(relative)
-            .map_err(|error| AppError::Io(format!("could not create {}: {error}", path.display())))
+        let dir = self.root_dir(root).await?;
+        let relative = relative_path(root, path)?.to_path_buf();
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            reject_symlink_components(&dir, &relative)?;
+            dir.create_dir_all(&relative).map_err(|error| {
+                AppError::Io(format!("could not create {}: {error}", path.display()))
+            })
+        })
+        .await
+        .map_err(|error| AppError::Io(format!("mkdir task failed: {error}")))?
     }
 
     async fn canonicalize(&self, path: &Path) -> AppResult<std::path::PathBuf> {
@@ -143,33 +167,42 @@ impl SyncLocalStore for LocalFiles {
     }
 
     async fn read_dir_names(&self, root: &Path, path: &Path) -> AppResult<Vec<String>> {
-        let dir = self.root_dir(root)?;
-        let entries = dir
-            .read_dir(relative_path(root, path)?)
-            .map_err(|error| AppError::Io(format!("could not read {}: {error}", path.display())))?;
-        let mut names = Vec::new();
-        for entry in entries {
-            let entry =
-                entry.map_err(|error| AppError::Io(format!("could not read an entry: {error}")))?;
-            names.push(entry.file_name().to_string_lossy().to_string());
-        }
-        Ok(names)
+        let dir = self.root_dir(root).await?;
+        let relative = relative_path(root, path)?.to_path_buf();
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            reject_symlink_components(&dir, &relative)?;
+            let entries = dir.read_dir(&relative).map_err(|error| {
+                AppError::Io(format!("could not read {}: {error}", path.display()))
+            })?;
+            let mut names = Vec::new();
+            for entry in entries {
+                let entry = entry
+                    .map_err(|error| AppError::Io(format!("could not read an entry: {error}")))?;
+                names.push(entry.file_name().to_string_lossy().to_string());
+            }
+            Ok(names)
+        })
+        .await
+        .map_err(|error| AppError::Io(format!("read_dir task failed: {error}")))?
     }
 
     async fn hash_file(&self, root: &Path, path: &Path) -> AppResult<String> {
-        use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
-        let dir = self.root_dir(root)?;
-        reject_symlink_components(&dir, relative_path(root, path)?)?;
-        let mut options = cap_std::fs::OpenOptions::new();
-        options.read(true).follow(FollowSymlinks::No);
-        let file = dir
-            .open_with(relative_path(root, path)?, &options)
-            .map_err(|error| AppError::Io(format!("could not open {}: {error}", path.display())))?
-            .into_std();
+        let dir = self.root_dir(root).await?;
+        let relative = relative_path(root, path)?.to_path_buf();
         let path = path.to_path_buf();
         tokio::task::spawn_blocking(move || {
+            use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
             use std::io::Read;
-            let mut file = file;
+            reject_symlink_components(&dir, &relative)?;
+            let mut options = cap_std::fs::OpenOptions::new();
+            options.read(true).follow(FollowSymlinks::No);
+            let mut file = dir
+                .open_with(&relative, &options)
+                .map_err(|error| {
+                    AppError::Io(format!("could not open {}: {error}", path.display()))
+                })?
+                .into_std();
             let mut hasher = blake3::Hasher::new();
             let mut buffer = [0u8; 64 * 1024];
             loop {
@@ -188,80 +221,101 @@ impl SyncLocalStore for LocalFiles {
     }
 
     async fn write_file(&self, root: &Path, path: &Path, contents: &[u8]) -> AppResult<()> {
-        use std::io::Write;
-        let dir = self.root_dir(root)?;
-        use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
-        let mut options = cap_std::fs::OpenOptions::new();
-        options
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .follow(FollowSymlinks::No);
-        #[cfg(unix)]
-        {
-            use cap_std::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = dir
-            .open_with(relative_path(root, path)?, &options)
-            .map_err(|error| AppError::Io(format!("could not write {}: {error}", path.display())))?
-            .into_std();
-        file.write_all(contents)
-            .map_err(|error| AppError::Io(format!("could not write {}: {error}", path.display())))
+        let dir = self.root_dir(root).await?;
+        let relative = relative_path(root, path)?.to_path_buf();
+        let path = path.to_path_buf();
+        let contents = contents.to_vec();
+        tokio::task::spawn_blocking(move || {
+            use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+            use std::io::Write;
+            reject_symlink_components(&dir, &relative)?;
+            let mut options = cap_std::fs::OpenOptions::new();
+            options
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .follow(FollowSymlinks::No);
+            #[cfg(unix)]
+            {
+                use cap_std::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = dir
+                .open_with(&relative, &options)
+                .map_err(|error| {
+                    AppError::Io(format!("could not write {}: {error}", path.display()))
+                })?
+                .into_std();
+            file.write_all(&contents).map_err(|error| {
+                AppError::Io(format!("could not write {}: {error}", path.display()))
+            })
+        })
+        .await
+        .map_err(|error| AppError::Io(format!("write task failed: {error}")))?
     }
 
     async fn is_symlink(&self, root: &Path, path: &Path) -> AppResult<bool> {
-        let dir = self.root_dir(root)?;
-        let relative = relative_path(root, path)?;
-        if let Some(parent) = relative.parent() {
-            reject_symlink_components(&dir, parent)?;
-        }
-        match dir.symlink_metadata(relative) {
-            Ok(metadata) => Ok(metadata.is_symlink()),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                Ok(false)
+        let dir = self.root_dir(root).await?;
+        let relative = relative_path(root, path)?.to_path_buf();
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            if let Some(parent) = relative.parent() {
+                reject_symlink_components(&dir, parent)?;
             }
-            Err(error) => Err(AppError::Io(format!(
-                "could not inspect {}: {error}",
-                path.display()
-            ))),
-        }
+            match dir.symlink_metadata(&relative) {
+                Ok(metadata) => Ok(metadata.is_symlink()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    Ok(false)
+                }
+                Err(error) => Err(AppError::Io(format!(
+                    "could not inspect {}: {error}",
+                    path.display()
+                ))),
+            }
+        })
+        .await
+        .map_err(|error| AppError::Io(format!("symlink check task failed: {error}")))?
     }
 
     async fn metadata(&self, root: &Path, path: &Path) -> AppResult<Option<LocalFileInfo>> {
-        let dir = self.root_dir(root)?;
-        let relative = relative_path(root, path)?;
-        if let Some(parent) = relative.parent() {
-            reject_symlink_components(&dir, parent)?;
-        }
-        match dir.symlink_metadata(relative) {
-            Ok(metadata) => Ok(Some(LocalFileInfo {
-                size: metadata.len(),
-                mtime: metadata
-                    .modified()
-                    .ok()
-                    .map(|time| DateTime::<Utc>::from(time.into_std()))
-                    .unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
-                is_dir: metadata.is_dir(),
-            })),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                Ok(None)
+        let dir = self.root_dir(root).await?;
+        let relative = relative_path(root, path)?.to_path_buf();
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            if let Some(parent) = relative.parent() {
+                reject_symlink_components(&dir, parent)?;
             }
-            Err(error) => Err(AppError::Io(format!(
-                "could not stat {}: {error}",
-                path.display()
-            ))),
-        }
+            match dir.symlink_metadata(&relative) {
+                Ok(metadata) => Ok(Some(LocalFileInfo {
+                    size: metadata.len(),
+                    mtime: metadata
+                        .modified()
+                        .ok()
+                        .map(|time| DateTime::<Utc>::from(time.into_std()))
+                        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
+                    is_dir: metadata.is_dir(),
+                })),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    Ok(None)
+                }
+                Err(error) => Err(AppError::Io(format!(
+                    "could not stat {}: {error}",
+                    path.display()
+                ))),
+            }
+        })
+        .await
+        .map_err(|error| AppError::Io(format!("metadata task failed: {error}")))?
     }
 
     async fn create_sink(
@@ -270,51 +324,76 @@ impl SyncLocalStore for LocalFiles {
         path: &Path,
         transfer_id: &TransferId,
     ) -> AppResult<Box<dyn DownloadSink>> {
-        let dir = self.root_dir(root)?;
-        ContainedPartialFile::create(dir, root, path, transfer_id)
-            .map(|sink| Box::new(sink) as Box<dyn DownloadSink>)
+        let dir = self.root_dir(root).await?;
+        let root = root.to_path_buf();
+        let path = path.to_path_buf();
+        let transfer_id = transfer_id.clone();
+        tokio::task::spawn_blocking(move || {
+            ContainedPartialFile::create(dir, &root, &path, &transfer_id)
+                .map(|sink| Box::new(sink) as Box<dyn DownloadSink>)
+        })
+        .await
+        .map_err(|error| AppError::Io(format!("download sink task failed: {error}")))?
     }
 
     async fn rename(&self, root: &Path, from: &Path, to: &Path) -> AppResult<()> {
-        let dir = self.root_dir(root)?;
-        dir.rename(relative_path(root, from)?, &dir, relative_path(root, to)?)
-            .map_err(|error| {
-                AppError::Io(format!(
-                    "could not rename {} to {}: {error}",
-                    from.display(),
-                    to.display()
-                ))
-            })
+        let dir = self.root_dir(root).await?;
+        let from_relative = relative_path(root, from)?.to_path_buf();
+        let to_relative = relative_path(root, to)?.to_path_buf();
+        let from = from.to_path_buf();
+        let to = to.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            reject_symlink_parent_components(&dir, &from_relative)?;
+            reject_symlink_parent_components(&dir, &to_relative)?;
+            dir.rename(&from_relative, &dir, &to_relative)
+                .map_err(|error| {
+                    AppError::Io(format!(
+                        "could not rename {} to {}: {error}",
+                        from.display(),
+                        to.display()
+                    ))
+                })
+        })
+        .await
+        .map_err(|error| AppError::Io(format!("rename task failed: {error}")))?
     }
 
     async fn remove_file(&self, root: &Path, path: &Path) -> AppResult<()> {
-        let dir = self.root_dir(root)?;
-        let relative = relative_path(root, path)?;
-        if let Some(parent) = relative.parent() {
-            reject_symlink_components(&dir, parent)?;
-        }
-        match dir.remove_file(relative) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(AppError::Io(format!(
-                "could not remove {}: {error}",
-                path.display()
-            ))),
-        }
+        let dir = self.root_dir(root).await?;
+        let relative = relative_path(root, path)?.to_path_buf();
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            if let Some(parent) = relative.parent() {
+                reject_symlink_components(&dir, parent)?;
+            }
+            match dir.remove_file(&relative) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(AppError::Io(format!(
+                    "could not remove {}: {error}",
+                    path.display()
+                ))),
+            }
+        })
+        .await
+        .map_err(|error| AppError::Io(format!("remove task failed: {error}")))?
     }
 
     async fn set_mtime(&self, root: &Path, path: &Path, mtime: DateTime<Utc>) -> AppResult<()> {
-        use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
-        let dir = self.root_dir(root)?;
-        reject_symlink_components(&dir, relative_path(root, path)?)?;
-        let mut options = cap_std::fs::OpenOptions::new();
-        options.read(true).follow(FollowSymlinks::No);
-        let file = dir
-            .open_with(relative_path(root, path)?, &options)
-            .map_err(|error| AppError::Io(format!("could not open {}: {error}", path.display())))?
-            .into_std();
+        let dir = self.root_dir(root).await?;
+        let relative = relative_path(root, path)?.to_path_buf();
         let path = path.to_path_buf();
         tokio::task::spawn_blocking(move || {
+            use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+            reject_symlink_components(&dir, &relative)?;
+            let mut options = cap_std::fs::OpenOptions::new();
+            options.read(true).follow(FollowSymlinks::No);
+            let file = dir
+                .open_with(&relative, &options)
+                .map_err(|error| {
+                    AppError::Io(format!("could not open {}: {error}", path.display()))
+                })?
+                .into_std();
             let seconds = mtime.timestamp();
             let nanos = mtime.timestamp_subsec_nanos();
             let modified = if seconds < 0 {
@@ -333,37 +412,6 @@ impl SyncLocalStore for LocalFiles {
         .await
         .map_err(|error| AppError::Io(format!("mtime task failed: {error}")))?
     }
-}
-
-fn reject_symlink_components(dir: &cap_std::fs::Dir, relative: &Path) -> AppResult<()> {
-    let mut current = PathBuf::new();
-    for component in relative.components() {
-        current.push(component.as_os_str());
-        match dir.symlink_metadata(&current) {
-            Ok(metadata) if metadata.is_symlink() => {
-                return Err(AppError::Conflict(format!(
-                    "refusing to follow the symlink {}",
-                    current.display()
-                )));
-            }
-            Ok(_) => {}
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                break;
-            }
-            Err(error) => {
-                return Err(AppError::Io(format!(
-                    "could not inspect {}: {error}",
-                    current.display()
-                )));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn relative_path<'a>(root: &Path, path: &'a Path) -> AppResult<&'a Path> {

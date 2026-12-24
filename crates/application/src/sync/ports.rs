@@ -33,7 +33,11 @@ pub trait SyncGateway: Send + Sync {
     /// `cursor` is either `None` (start a full enumeration), a `nextLink`
     /// returned by a previous page, or a persisted `deltaLink`. The gateway
     /// treats it as opaque and validates it before sending a bearer token.
-    async fn delta(&self, cursor: Option<&DeltaToken>) -> AppResult<DeltaPage>;
+    async fn delta(
+        &self,
+        cursor: Option<&DeltaToken>,
+        cancel: &CancelToken,
+    ) -> AppResult<DeltaPage>;
 
     /// Streams one item's content into `sink`.
     async fn download_item(
@@ -50,11 +54,12 @@ pub trait SyncGateway: Send + Sync {
 /// depends on these operations, never on a database handle.
 #[async_trait]
 pub trait SyncStateStore: Send + Sync {
-    /// Binds the state database to one account and one sync root.
+    /// Binds the state database to one account, one root, and one canonical
+    /// local sync root.
     ///
-    /// The first call initializes the binding. A different account or root
-    /// clears the items and the delta cursor (local files are untouched) and
-    /// returns `true`.
+    /// The first call initializes the binding. A different identity clears the
+    /// items and the delta cursor (local files are untouched) and returns
+    /// `true`.
     async fn ensure_identity(
         &self,
         account_id: &AccountId,
@@ -68,12 +73,29 @@ pub trait SyncStateStore: Send + Sync {
 
     async fn clear_cursor(&self) -> AppResult<()>;
 
+    /// Starts a full rescan caused by `410 Gone`: clears the cursor and records
+    /// a durable pending marker until [`finish_resync`](Self::finish_resync).
+    async fn begin_resync(&self) -> AppResult<()>;
+
+    async fn resync_pending(&self) -> AppResult<bool>;
+
+    /// Completes a rescan: saves the new delta cursor and clears the pending
+    /// marker in one transaction.
+    async fn finish_resync(&self, cursor: &DeltaToken) -> AppResult<()>;
+
     /// Applies one delta page transactionally.
     ///
     /// `root_id` is the configured drive root. A non-root item whose
     /// `parentReference` is missing stays an orphan (`parent_id = NULL`) and is
     /// reported by the planner; it is never guessed into the root.
     async fn apply_page(&self, page: &DeltaPage, root_id: &ItemId) -> AppResult<()>;
+
+    /// Tombstones live rows whose ids were not returned by a complete rescan.
+    ///
+    /// Used only after a `410 Gone` resync has finished enumerating the drive;
+    /// an initial enumeration never treats "not seen" as deleted. Local files
+    /// are never touched.
+    async fn tombstone_unseen(&self, seen: &[ItemId]) -> AppResult<u32>;
 
     /// Loads the complete state snapshot used by the pure planner.
     async fn load_items(&self) -> AppResult<Vec<SyncItem>>;
@@ -112,6 +134,9 @@ pub trait SyncStateStore: Send + Sync {
 /// operations that are specific to sync.
 #[async_trait]
 pub trait SyncLocalStore: Send + Sync {
+    /// Creates the configured sync root before it is canonicalized.
+    async fn create_root_dir(&self, path: &Path) -> AppResult<()>;
+
     async fn create_dir_all(&self, root: &Path, path: &Path) -> AppResult<()>;
 
     /// Resolves the trusted root itself. Sync paths are resolved beneath it by

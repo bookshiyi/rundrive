@@ -92,7 +92,7 @@ async fn wait_for_all_terminal(queue: &TransferQueue, expected: usize) -> Vec<Tr
 #[tokio::test]
 async fn queue_emits_queued_running_progress_and_done_in_order() {
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("a", 1))
+        FakeGraph::new(test_account(), test_drive(), test_item("a", 1))
             .with_download_chunks(vec![b"ab", b"cd"]),
     );
     let local = Arc::new(FakeLocalFiles::default());
@@ -153,7 +153,7 @@ async fn queue_emits_queued_running_progress_and_done_in_order() {
 #[tokio::test]
 async fn concurrency_is_capped_at_three() {
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("a", 1))
+        FakeGraph::new(test_account(), test_drive(), test_item("a", 1))
             .with_download_chunks(vec![b"x"]),
     );
     let local = Arc::new(FakeLocalFiles::default());
@@ -186,10 +186,147 @@ async fn concurrency_is_capped_at_three() {
     assert!(transfers.iter().all(|t| t.state() == TransferState::Done));
 }
 
+struct ReentrantSink {
+    queue: std::sync::Mutex<Option<TransferQueue>>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl rundrive_application::EventSink for ReentrantSink {
+    fn emit(&self, _event: AppEvent) {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let queue = self.queue.lock().unwrap().clone();
+        if let Some(queue) = queue {
+            // A downstream sink reading queue state must not deadlock.
+            let _ = queue.status();
+        }
+    }
+}
+
+#[tokio::test]
+async fn downstream_events_do_not_run_while_holding_the_queue_lock() {
+    let graph = Arc::new(FakeGraph::new(
+        test_account(),
+        test_drive(),
+        test_item("a", 1),
+    ));
+    let sink = Arc::new(ReentrantSink {
+        queue: std::sync::Mutex::new(None),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let queue = TransferQueue::new(
+        graph,
+        Arc::new(FakeLocalFiles::default()),
+        sink.clone(),
+        Arc::new(ManualClock::default()),
+        Arc::new(TokioSpawner),
+        Arc::new(ManualTimer::default()),
+    );
+    *sink.queue.lock().unwrap() = Some(queue.clone());
+    let request = download_request("reentrant", "item-1", 1);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = queue.clone();
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::spawn(move || {
+        let _entered = runtime.enter();
+        worker.enqueue_download(request);
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("downstream emit must not deadlock on the queue lock");
+    assert!(sink.calls.load(std::sync::atomic::Ordering::SeqCst) > 0);
+}
+
+#[tokio::test]
+async fn active_download_destinations_are_reported_by_the_queue() {
+    let graph = Arc::new(FakeGraph::new(
+        test_account(),
+        test_drive(),
+        test_item("a", 1),
+    ));
+    let clock = Arc::new(ManualClock::default());
+    let queue = queue(
+        graph.clone(),
+        Arc::new(FakeLocalFiles::default()),
+        Arc::new(FakeEvents::default()),
+        clock,
+        Arc::new(ManualTimer::default()),
+    );
+    // Fill all three slots so the fourth download stays queued.
+    for index in 0..3 {
+        queue.enqueue_download(download_request(
+            &format!("running-{index}"),
+            &format!("item-{index}"),
+            1,
+        ));
+    }
+    wait_for_active(&graph, 3).await;
+
+    let request = download_request("d1", "item-1", 1);
+    let destination = request.destination.clone();
+    assert!(!queue.has_active_download(&destination));
+
+    let id = queue.enqueue_download(request);
+    assert!(queue.has_active_download(&destination));
+    assert!(queue.cancel_transfer(&id));
+    assert!(
+        !queue.has_active_download(&destination),
+        "a cancelled queued transfer no longer owns its destination"
+    );
+}
+
+#[tokio::test]
+async fn retrying_a_failed_download_cannot_race_a_newer_download_to_same_destination() {
+    let graph = Arc::new(FakeGraph::new(
+        test_account(),
+        test_drive(),
+        test_item("a", 1),
+    ));
+    *graph.download_error_once.lock().unwrap() = Some(AppError::Network("offline".to_string()));
+    let queue = TransferQueue::new(
+        graph.clone(),
+        Arc::new(FakeLocalFiles::default()),
+        Arc::new(FakeEvents::default()),
+        Arc::new(ManualClock::default()),
+        Arc::new(TokioSpawner),
+        Arc::new(ManualTimer::default()),
+    );
+    let destination = local_path("/tmp/shared.bin");
+    let mut first = download_request("d1", "item-1", 1);
+    first.destination = destination.clone();
+    let first_id = queue.enqueue_download(first);
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if queue
+                .transfers()
+                .first()
+                .is_some_and(|transfer| transfer.state() == TransferState::Failed)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("first download did not fail");
+
+    graph.gate_downloads();
+    let mut second = download_request("d2", "item-1", 1);
+    second.destination = destination;
+    queue.enqueue_download(second);
+    wait_for_active(&graph, 1).await;
+
+    assert!(
+        !queue.retry_transfer(&first_id),
+        "a retry must not create two active downloads for one destination"
+    );
+    assert_eq!(graph.active_downloads(), 1);
+}
+
 #[tokio::test]
 async fn cancel_before_start_never_touches_the_network_or_disk() {
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("a", 1))
+        FakeGraph::new(test_account(), test_drive(), test_item("a", 1))
             .with_download_chunks(vec![b"x"]),
     );
     let local = Arc::new(FakeLocalFiles::default());
@@ -215,7 +352,7 @@ async fn cancel_before_start_never_touches_the_network_or_disk() {
 #[tokio::test]
 async fn cancel_during_run_is_cooperative_and_aborts_the_partial_file() {
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("a", 2))
+        FakeGraph::new(test_account(), test_drive(), test_item("a", 2))
             .with_download_chunks(vec![b"aa", b"bb"]),
     );
     *graph.download_pause_after_chunks.lock().unwrap() = Some(1);
@@ -253,7 +390,7 @@ async fn cancel_during_run_is_cooperative_and_aborts_the_partial_file() {
 #[tokio::test]
 async fn retry_requeues_a_failed_transfer_and_preserves_its_identity() {
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("a", 1))
+        FakeGraph::new(test_account(), test_drive(), test_item("a", 1))
             .with_download_chunks(vec![b"x"]),
     );
     *graph.download_error_once.lock().unwrap() =
@@ -298,7 +435,7 @@ async fn retry_requeues_a_failed_transfer_and_preserves_its_identity() {
 #[tokio::test]
 async fn clear_finished_removes_only_done_and_cancelled_jobs() {
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("a", 1))
+        FakeGraph::new(test_account(), test_drive(), test_item("a", 1))
             .with_download_chunks(vec![b"x"]),
     );
     let local = Arc::new(FakeLocalFiles::default());
@@ -341,7 +478,7 @@ async fn clear_finished_removes_only_done_and_cancelled_jobs() {
 #[tokio::test]
 async fn busy_error_pauses_the_whole_queue_until_retry_after_and_auto_retries() {
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("a", 1))
+        FakeGraph::new(test_account(), test_drive(), test_item("a", 1))
             .with_download_chunks(vec![b"x"]),
     );
     *graph.download_error_once.lock().unwrap() = Some(AppError::Busy {
@@ -385,7 +522,7 @@ async fn busy_error_pauses_the_whole_queue_until_retry_after_and_auto_retries() 
 #[tokio::test]
 async fn busy_without_retry_after_uses_the_default_pause() {
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("a", 1))
+        FakeGraph::new(test_account(), test_drive(), test_item("a", 1))
             .with_download_chunks(vec![b"x"]),
     );
     *graph.download_error_once.lock().unwrap() = Some(AppError::Busy {
@@ -411,7 +548,7 @@ async fn busy_without_retry_after_uses_the_default_pause() {
 #[tokio::test]
 async fn manual_pause_blocks_new_starts_until_resumed() {
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("a", 1))
+        FakeGraph::new(test_account(), test_drive(), test_item("a", 1))
             .with_download_chunks(vec![b"x"]),
     );
     let local = Arc::new(FakeLocalFiles::default());
@@ -440,7 +577,7 @@ async fn manual_pause_blocks_new_starts_until_resumed() {
 #[tokio::test]
 async fn uploads_run_through_the_same_queue_and_simple_upload_path() {
     let graph = Arc::new(FakeGraph::new(
-        test_profile(),
+        test_account(),
         test_drive(),
         test_item("uploaded.bin", 5),
     ));
@@ -468,7 +605,7 @@ async fn uploads_run_through_the_same_queue_and_simple_upload_path() {
 #[tokio::test]
 async fn a_job_that_fails_before_emitting_events_is_still_marked_failed_and_frees_its_slot() {
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("a", 1))
+        FakeGraph::new(test_account(), test_drive(), test_item("a", 1))
             .with_download_chunks(vec![b"x"]),
     );
     let local = Arc::new(FakeLocalFiles::default());
@@ -500,7 +637,7 @@ async fn a_job_that_fails_before_emitting_events_is_still_marked_failed_and_free
 #[tokio::test]
 async fn cancelled_transfers_can_be_retried_with_a_fresh_cancel_token() {
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("a", 1))
+        FakeGraph::new(test_account(), test_drive(), test_item("a", 1))
             .with_download_chunks(vec![b"x"]),
     );
     let local = Arc::new(FakeLocalFiles::default());
@@ -529,7 +666,7 @@ async fn cancelled_transfers_can_be_retried_with_a_fresh_cancel_token() {
 #[tokio::test]
 async fn app_services_exposes_the_queue_api_without_transport_types() {
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("a", 1))
+        FakeGraph::new(test_account(), test_drive(), test_item("a", 1))
             .with_download_chunks(vec![b"x"]),
     );
     let local = Arc::new(FakeLocalFiles::default());
@@ -559,7 +696,7 @@ async fn app_services_exposes_the_queue_api_without_transport_types() {
 #[tokio::test]
 async fn sign_out_cancels_running_transfers_without_emitting_failed() {
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("a", 1))
+        FakeGraph::new(test_account(), test_drive(), test_item("a", 1))
             .with_download_chunks(Vec::new()),
     );
     graph.gate_downloads();
@@ -604,7 +741,7 @@ async fn sign_out_cancels_running_transfers_without_emitting_failed() {
 #[tokio::test]
 async fn a_new_session_stays_within_the_limit_while_old_tasks_drain() {
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("a", 1))
+        FakeGraph::new(test_account(), test_drive(), test_item("a", 1))
             .with_download_chunks(vec![b"x"]),
     );
     graph.gate_downloads();
@@ -648,7 +785,7 @@ async fn a_new_session_stays_within_the_limit_while_old_tasks_drain() {
 #[tokio::test]
 async fn sign_out_resets_the_queue_and_never_starts_old_queued_jobs() {
     let graph = Arc::new(
-        FakeGraph::new(test_profile(), test_drive(), test_item("a", 1))
+        FakeGraph::new(test_account(), test_drive(), test_item("a", 1))
             .with_download_chunks(vec![b"x"]),
     );
     graph.gate_downloads();
@@ -690,7 +827,7 @@ async fn sign_out_resets_the_queue_and_never_starts_old_queued_jobs() {
 #[tokio::test]
 async fn app_services_transfer_ids_share_a_sequence_within_the_same_millisecond() {
     let graph = Arc::new(FakeGraph::new(
-        test_profile(),
+        test_account(),
         test_drive(),
         test_item("a", 1),
     ));
@@ -713,7 +850,7 @@ async fn app_services_transfer_ids_share_a_sequence_within_the_same_millisecond(
 #[tokio::test]
 async fn unknown_ids_and_invalid_operations_are_ignored() {
     let graph = Arc::new(FakeGraph::new(
-        test_profile(),
+        test_account(),
         test_drive(),
         test_item("a", 1),
     ));

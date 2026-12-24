@@ -5,9 +5,9 @@ use rundrive_application::{SyncRunGate, SyncRunGuard};
 
 /// Tokio-backed run gate.
 ///
-/// `sign_out` calls `cancel_and_wait`, which waits on this lock until the
-/// in-flight run drops its guard. A new run cannot start until sign-out has
-/// finished clearing credentials.
+/// `begin_sign_out` cancels the current run and acquires this lock, holding it
+/// until credentials have been cleared. `cancel_and_wait` also waits here.
+/// A new run cannot start until sign-out has finished clearing credentials.
 pub struct TokioRunGate {
     lock: Arc<tokio::sync::Mutex<()>>,
 }

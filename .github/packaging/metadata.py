@@ -7,8 +7,10 @@ import sys
 
 DESCRIPTION = "RunDrive is a Linux client that works with Microsoft OneDrive."
 HOMEPAGE = "https://github.com/bookshiyi/rundrive"
+REPO = "bookshiyi/rundrive"
 MAINTAINER = "bookshiyi"
 LICENSE_ID = "MIT"
+AUR_PKGNAME = "rundrive-bin"
 
 TARGETS = (
     {
@@ -95,13 +97,22 @@ def target_for(triple: str) -> dict[str, str]:
     raise SystemExit(f"unsupported Linux target: {triple}")
 
 
-def main() -> None:
-    if len(sys.argv) != 3:
-        sys.exit("usage: metadata.py <target-shell|tarball-files> <arg>")
+USAGE = (
+    "usage: metadata.py target-shell <target>\n"
+    "       metadata.py tarball-files [ignored-arg]"
+)
 
-    command, arg = sys.argv[1], sys.argv[2]
+
+def main() -> None:
+    args = sys.argv[1:]
+    if not args:
+        sys.exit(USAGE)
+
+    command = args[0]
     if command == "target-shell":
-        target = target_for(arg)
+        if len(args) != 2:
+            sys.exit("usage: metadata.py target-shell <target>")
+        target = target_for(args[1])
         for key in (
             "triple",
             "nfpm_arch",
@@ -112,8 +123,10 @@ def main() -> None:
         ):
             print(f"{key}={target[key]}")
     elif command == "tarball-files":
-        if arg:
-            pass
+        # Historical callers pass an ignored target-triple argument; accept
+        # zero or one extra arg.
+        if len(args) > 2:
+            sys.exit("usage: metadata.py tarball-files [ignored-arg]")
         for name in TARBALL_FILES:
             print(name)
     else:
