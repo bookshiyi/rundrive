@@ -440,6 +440,53 @@ async fn simple_upload_puts_the_content_and_parses_the_item() {
 }
 
 #[tokio::test]
+async fn simple_upload_streams_body_and_reports_cumulative_progress() {
+    let server = MockServer::start().await;
+    let data = vec![9u8; 1024 * 1024];
+    Mock::given(method("PUT"))
+        .and(path("/me/drive/items/folder-1:/big-small.bin:/content"))
+        .and(header("content-length", data.len().to_string()))
+        .and(wiremock::matchers::body_bytes(data.clone()))
+        .respond_with(ResponseTemplate::new(201).set_body_json(item_json(
+            "file-1",
+            "big-small.bin",
+            false,
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (client, _, _) = test_client(&server).await;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_cb = seen.clone();
+    let progress: rundrive_application::UploadProgress = Arc::new(move |sent| {
+        seen_cb.lock().unwrap().push(sent);
+    });
+    client
+        .upload_small_with_progress(
+            &ItemId::new("folder-1").unwrap(),
+            &ItemName::new("big-small.bin").unwrap(),
+            data.clone().into(),
+            &CancelToken::new(),
+            progress,
+        )
+        .await
+        .unwrap();
+
+    let seen = seen.lock().unwrap().clone();
+    assert!(!seen.is_empty(), "streaming upload must report progress");
+    assert!(
+        seen.windows(2).all(|pair| pair[0] < pair[1]),
+        "progress must be strictly cumulative: {seen:?}"
+    );
+    assert_eq!(
+        seen.last().copied(),
+        Some(data.len() as u64),
+        "the last report must cover the full body"
+    );
+}
+
+#[tokio::test]
 async fn create_upload_session_posts_the_item_metadata() {
     let server = MockServer::start().await;
     let upload_url = format!("{}/upload/session-1", server.uri());

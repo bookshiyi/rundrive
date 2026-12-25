@@ -12,7 +12,8 @@ use chrono::{DateTime, TimeZone, Utc};
 use rundrive_application::{
     AccountStore, AppDependencies, AppEvent, AppResult, AppServices, AuthGateway, CancelToken,
     ChunkOutcome, Clock, DownloadSink, EventSink, GraphGateway, ListChildrenRequest,
-    LocalFileStore, SecretStore, TaskFuture, TaskSpawner, Timer, UploadSession, UploadSource,
+    LocalFileStore, SecretStore, TaskFuture, TaskSpawner, Timer, UploadProgress, UploadSession,
+    UploadSource,
 };
 use rundrive_domain::{
     Account, AccountId, AppError, Drive, DriveItem, DriveQuota, FolderPage, ItemId, ItemName,
@@ -570,6 +571,8 @@ pub struct FakeGraph {
     pub download_resume: tokio::sync::Notify,
     pub upload_small_item: DriveItem,
     pub upload_small_calls: Mutex<Vec<(ItemName, Vec<u8>)>>,
+    pub upload_small_error: Mutex<Option<AppError>>,
+    pub retained_upload_progress: Mutex<Option<UploadProgress>>,
     pub upload_total: Mutex<u64>,
     pub chunk_outcomes: Mutex<VecDeque<AppResult<ChunkOutcome>>>,
     pub chunk_calls: Mutex<Vec<(u64, usize)>>,
@@ -609,6 +612,8 @@ impl FakeGraph {
             download_resume: tokio::sync::Notify::new(),
             upload_small_item: item.clone(),
             upload_small_calls: Mutex::new(Vec::new()),
+            upload_small_error: Mutex::new(None),
+            retained_upload_progress: Mutex::new(None),
             upload_total: Mutex::new(0),
             chunk_outcomes: Mutex::new(VecDeque::new()),
             chunk_calls: Mutex::new(Vec::new()),
@@ -757,6 +762,26 @@ impl GraphGateway for FakeGraph {
             .unwrap()
             .push((name.clone(), data.to_vec()));
         Ok(self.upload_small_item.clone())
+    }
+
+    async fn upload_small_with_progress(
+        &self,
+        parent_id: &ItemId,
+        name: &ItemName,
+        data: bytes::Bytes,
+        cancel: &CancelToken,
+        progress: UploadProgress,
+    ) -> AppResult<DriveItem> {
+        *self.retained_upload_progress.lock().unwrap() = Some(progress.clone());
+        let total = data.len() as u64;
+        if total > 1 {
+            progress(total / 2);
+        }
+        if let Some(error) = self.upload_small_error.lock().unwrap().clone() {
+            return Err(error);
+        }
+        progress(total);
+        self.upload_small(parent_id, name, data, cancel).await
     }
 
     async fn create_upload_session(

@@ -80,6 +80,7 @@ pub struct Transfer {
     state: TransferState,
     bytes_done: u64,
     bytes_total: u64,
+    speed_bps: u64,
     error: Option<String>,
 }
 
@@ -99,6 +100,7 @@ impl Transfer {
             state: TransferState::Queued,
             bytes_done: 0,
             bytes_total,
+            speed_bps: 0,
             error: None,
         }
     }
@@ -135,6 +137,12 @@ impl Transfer {
         self.error.as_deref()
     }
 
+    /// Last measured transfer speed in bytes per second, or the final average
+    /// speed for a completed transfer. Zero while queued or after a reset.
+    pub fn speed_bps(&self) -> u64 {
+        self.speed_bps
+    }
+
     pub fn progress_percent(&self) -> u8 {
         if self.state == TransferState::Done {
             return 100;
@@ -145,10 +153,30 @@ impl Transfer {
         (self.bytes_done.saturating_mul(100) / self.bytes_total).min(100) as u8
     }
 
+    /// Unquantized progress fraction in `0.0..=1.0` for smooth progress bars.
+    pub fn progress_fraction(&self) -> f64 {
+        if self.state == TransferState::Done {
+            return 1.0;
+        }
+        if self.bytes_total == 0 {
+            return 0.0;
+        }
+        (self.bytes_done as f64 / self.bytes_total as f64).clamp(0.0, 1.0)
+    }
+
+    pub fn set_speed(&mut self, bytes_per_sec: u64) -> Result<(), DomainError> {
+        if self.state != TransferState::Running {
+            return Err(self.invalid_transition("set speed", self.state));
+        }
+        self.speed_bps = bytes_per_sec;
+        Ok(())
+    }
+
     pub fn start(&mut self) -> Result<(), DomainError> {
         match self.state {
             TransferState::Queued => {
                 self.state = TransferState::Running;
+                self.speed_bps = 0;
                 self.error = None;
                 Ok(())
             }
@@ -184,6 +212,7 @@ impl Transfer {
             return Err(self.invalid_transition("rewind", self.state));
         }
         self.bytes_done = 0;
+        self.speed_bps = 0;
         Ok(())
     }
 
@@ -229,6 +258,7 @@ impl Transfer {
         match self.state {
             TransferState::Queued | TransferState::Running => {
                 self.state = TransferState::Failed;
+                self.speed_bps = 0;
                 self.error = Some(message.into());
                 Ok(())
             }
@@ -269,6 +299,7 @@ impl Transfer {
         match self.state {
             TransferState::Queued | TransferState::Running | TransferState::Failed => {
                 self.state = TransferState::Cancelled;
+                self.speed_bps = 0;
                 Ok(())
             }
             from => Err(self.invalid_transition("cancel", from)),
@@ -353,5 +384,47 @@ mod tests {
         transfer.start().unwrap();
         assert!(transfer.advance_saturating(12).is_err());
         assert_eq!(transfer.bytes_done(), 0);
+    }
+
+    #[test]
+    fn progress_fraction_keeps_sub_percent_progress() {
+        let mut transfer = transfer(1000);
+        transfer.start().unwrap();
+        transfer.advance(1).unwrap();
+        assert_eq!(transfer.progress_percent(), 0);
+        assert!((transfer.progress_fraction() - 0.001).abs() < 1e-9);
+        transfer.complete().unwrap();
+        assert_eq!(transfer.progress_fraction(), 1.0);
+    }
+
+    #[test]
+    fn speed_is_set_only_while_running_and_cleared_when_progress_restarts_or_fails() {
+        let mut failed = transfer(100);
+        assert_eq!(failed.speed_bps(), 0);
+        assert!(
+            failed.set_speed(1024).is_err(),
+            "queued transfers have no speed"
+        );
+
+        failed.start().unwrap();
+        failed.set_speed(1024).unwrap();
+        assert_eq!(failed.speed_bps(), 1024);
+
+        failed.rewind().unwrap();
+        assert_eq!(failed.speed_bps(), 0);
+
+        failed.set_speed(512).unwrap();
+        failed.fail("offline").unwrap();
+        assert_eq!(failed.speed_bps(), 0);
+
+        let mut completed = transfer(100);
+        completed.start().unwrap();
+        completed.set_speed(768).unwrap();
+        completed.complete().unwrap();
+        assert_eq!(
+            completed.speed_bps(),
+            768,
+            "completed rows keep the last measured average speed"
+        );
     }
 }

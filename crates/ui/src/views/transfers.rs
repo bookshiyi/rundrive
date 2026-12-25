@@ -4,7 +4,9 @@ use cpui::{IconName, Style, Ui};
 use rundrive_domain::{Transfer, TransferState};
 
 use crate::app::RunDriveApp;
-use crate::components::format::direction_label;
+use crate::components::format::{
+    direction_label, format_bytes, format_progress_percent, format_speed,
+};
 
 pub fn render(app: &mut RunDriveApp, ui: &mut Ui<'_>) {
     let theme = ui.theme();
@@ -15,6 +17,12 @@ pub fn render(app: &mut RunDriveApp, ui: &mut Ui<'_>) {
     let has_finished = app.state().queue().has_finished();
     let error = app.state().queue().last_error().map(str::to_string);
     let transfers: Vec<Transfer> = app.state().queue().transfers().to_vec();
+    let active_count = app.state().queue().active_count();
+    let overall_progress = app.state().queue().overall_progress();
+    let (overall_done, overall_total) = app.state().queue().overall_bytes();
+    let upload_speed = format_speed(app.state().queue().upload_speed_bps());
+    let download_speed = format_speed(app.state().queue().download_speed_bps());
+    let overall_speed = format_speed(app.state().queue().overall_speed_bps());
 
     ui.container(Style::column().fill()).children(|ui| {
         ui.container(
@@ -56,6 +64,45 @@ pub fn render(app: &mut RunDriveApp, ui: &mut Ui<'_>) {
                 ui.text(error).text_sm().text_color(theme.danger);
             }
         });
+
+        if active_count > 0 {
+            let overall_percent = format_progress_percent(overall_progress);
+            let overall_bytes = if overall_total == 0 || overall_done > overall_total {
+                format_bytes(overall_done)
+            } else {
+                format!(
+                    "{} / {}",
+                    format_bytes(overall_done),
+                    format_bytes(overall_total)
+                )
+            };
+            ui.container(
+                Style::column()
+                    .w_fill()
+                    .gap(6.0)
+                    .px(12.0)
+                    .py(8.0)
+                    .border(1.0, theme.border),
+            )
+            .children(|ui| {
+                ui.row().w_fill().gap(8.0).items_center().children(|ui| {
+                    ui.text("Overall").text_sm();
+                    ui.text(format!(
+                        "{overall_percent} · {overall_bytes} · {overall_speed} total"
+                    ))
+                    .text_sm()
+                    .text_color(theme.muted_foreground);
+                    ui.spacer();
+                    ui.text(format!("↑ {upload_speed} · ↓ {download_speed}"))
+                        .text_sm()
+                        .text_color(theme.muted_foreground);
+                });
+                ui.progress(overall_progress)
+                    .aria_label("Overall progress")
+                    .aria_value(overall_percent)
+                    .w_fill();
+            });
+        }
 
         ui.scroll().w_fill().h_fill().children(|ui| {
             ui.container(Style::column().w_fill().gap(8.0).p(12.0))
@@ -106,6 +153,25 @@ fn transfer_row(app: &mut RunDriveApp, ui: &mut Ui<'_>, transfer: &Transfer) {
         transfer.state(),
         TransferState::Failed | TransferState::Cancelled
     );
+    let fraction = transfer.progress_fraction();
+    let percent_text = format_progress_percent(fraction);
+    let bytes_text =
+        if transfer.bytes_total() == 0 || transfer.bytes_done() > transfer.bytes_total() {
+            format_bytes(transfer.bytes_done())
+        } else {
+            format!(
+                "{} / {}",
+                format_bytes(transfer.bytes_done()),
+                format_bytes(transfer.bytes_total())
+            )
+        };
+    let mut detail = format!(
+        "{} · {percent_text} · {bytes_text}",
+        direction_label(transfer.direction())
+    );
+    if transfer.speed_bps() > 0 {
+        detail.push_str(&format!(" · {}", format_speed(transfer.speed_bps())));
+    }
 
     ui.container(
         Style::column()
@@ -126,18 +192,12 @@ fn transfer_row(app: &mut RunDriveApp, ui: &mut Ui<'_>, transfer: &Transfer) {
             ui.spacer();
             ui.text(state_label).text_sm().text_color(state_color);
         });
-        ui.progress(transfer.progress_percent() as f64 / 100.0)
+        ui.progress(fraction)
             .aria_label(format!("{name} progress"))
-            .aria_value(format!("{}%", transfer.progress_percent()))
+            .aria_value(percent_text.clone())
             .w_fill();
         ui.row().w_fill().gap(8.0).items_center().children(|ui| {
-            ui.text(format!(
-                "{} · {}%",
-                direction_label(transfer.direction()),
-                transfer.progress_percent()
-            ))
-            .text_sm()
-            .text_color(theme.muted_foreground);
+            ui.text(detail).text_sm().text_color(theme.muted_foreground);
             ui.spacer();
             if can_cancel
                 && ui

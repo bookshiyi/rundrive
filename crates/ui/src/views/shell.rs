@@ -369,6 +369,17 @@ fn render_status_bar(app: &mut RunDriveApp, ui: &mut Ui<'_>) {
     let queue = app.state().queue();
     let queue_text = queue.summary_text();
     let error = queue.last_error().map(str::to_string);
+    let overall_speed = if queue.active_count() > 0 {
+        Some(format!(
+            "↑ {} · ↓ {} · {} · {}",
+            crate::components::format::format_speed(queue.upload_speed_bps()),
+            crate::components::format::format_speed(queue.download_speed_bps()),
+            crate::components::format::format_speed(queue.overall_speed_bps()),
+            crate::components::format::format_progress_percent(queue.overall_progress()),
+        ))
+    } else {
+        None
+    };
 
     ui.container(
         Style::row()
@@ -385,6 +396,11 @@ fn render_status_bar(app: &mut RunDriveApp, ui: &mut Ui<'_>) {
             .text_color(theme.muted_foreground);
         ui.text(account);
         ui.spacer();
+        if let Some(overall_speed) = overall_speed {
+            ui.text(overall_speed)
+                .text_sm()
+                .text_color(theme.muted_foreground);
+        }
         ui.text(queue_text).text_sm();
         if !quota.is_empty() {
             ui.icon(IconName::HardDrive)

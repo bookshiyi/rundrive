@@ -69,6 +69,22 @@ pub trait GraphGateway: Send + Sync {
         data: bytes::Bytes,
         cancel: &CancelToken,
     ) -> AppResult<DriveItem>;
+    /// Like [`Self::upload_small`], reporting bytes handed to the request body
+    /// as they are streamed. Gateways that cannot stream may use the default
+    /// implementation and report completion after a successful upload.
+    async fn upload_small_with_progress(
+        &self,
+        parent_id: &ItemId,
+        name: &ItemName,
+        data: bytes::Bytes,
+        cancel: &CancelToken,
+        progress: UploadProgress,
+    ) -> AppResult<DriveItem> {
+        let total = data.len() as u64;
+        let item = self.upload_small(parent_id, name, data, cancel).await?;
+        progress(total);
+        Ok(item)
+    }
     async fn create_upload_session(
         &self,
         parent_id: &ItemId,
@@ -119,6 +135,10 @@ pub trait EventSink: Send + Sync {
 ///
 /// `total` is `None` when the server does not advertise a content length.
 pub type UpdateProgress = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
+
+/// Receives cumulative bytes handed to the HTTP body while a small upload is
+/// sent. May be called from a background runtime thread and must be cheap.
+pub type UploadProgress = Arc<dyn Fn(u64) + Send + Sync>;
 
 /// Checks the release manifest and installs the current platform's package.
 ///

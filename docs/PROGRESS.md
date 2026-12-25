@@ -11,10 +11,64 @@ covers the Wayland window render, tray registration, and D-Bus Quit, while the
 remaining manual GUI checks are still pending (see
 `docs/CPUI_MIGRATION_PLAN.md` Phase 4). No tagged release has been published
 yet.
-Last updated: 2026-12-25
+Last updated: 2026-12-26
 
 This is the current status. The phase-by-phase TDD/change log is archived in
 `docs/HISTORY.md`.
+
+## Transfer progress and speed (2026-12-26)
+
+- **Progress bar no longer stuck near zero:** added
+  `Transfer::progress_fraction()` (unquantized `0.0..=1.0`) and the transfer row
+  now renders that fraction instead of the whole-percent
+  `progress_percent() as f64 / 100.0`; percentages below 10% keep one decimal
+  (`format_progress_percent`), incomplete progress never rounds up to `100%`,
+  and tiny nonzero progress shows `<0.1%`.
+- **Smooth progress for simple uploads:** `GraphGateway` gained
+  `upload_small_with_progress` with a default completion-reporting fallback.
+  `GraphClient` streams the simple-PUT body in 64 KiB chunks (preserving
+  `Content-Length` and the single-request body), reports cumulative bytes, and
+  `UploadFile` throttles those reports into `TransferUpdated` events with a
+  measured speed. A closed flag under the progress lock prevents late callbacks
+  from emitting Running updates after Done/Failed/Cancelled.
+- **Per-transfer speed:** `Transfer` carries `speed_bps` (`set_speed` while
+  running, average retained on Done, cleared on rewind/fail/cancel).
+  `RateMeter` in the transfer use cases smooths interval samples, handles
+  zero/too-short intervals, slow sub-1 B/s transfers, and rewind resets;
+  downloads, upload sessions, and streamed simple uploads all report speed.
+- **UI overall/directional display:** transfers screen shows an overall panel
+  (smooth progress bar with `Overall progress` accessible name, bytes, combined
+  speed, and upload/download directional speeds) while running transfers exist;
+  each row shows direction, percent, bytes done/total, and per-file speed (or
+  the completed average). The status bar shows active directional speeds,
+  overall speed, and overall percent. Overall aggregation covers Running
+  transfers so queued uploads (whose size is unknown until opened) do not skew
+  the total; directional speeds sum running transfers only.
+- **Subagent review pass (2026-12-26):** an independent review of the diff found
+  and we fixed: missing `Content-Length` on streamed simple uploads (plus a
+  body/header wiremock assertion); potential late simple-upload progress events
+  after terminal state; queued-transfer overall-progress asymmetry and
+  `done > total` display; RateMeter rewind/zero-interval baseline issues;
+  progress-percent boundary rounding; and the default
+  `upload_small_with_progress` fallback not reporting completion. Added tests
+  for late callbacks, partial-progress failure, streamed body integrity,
+  sub-1 B/s/zero-interval rate samples, and percent boundaries.
+- **New/updated tests:** `progress_fraction_keeps_sub_percent_progress`,
+  `speed_is_set_only_while_running_and_cleared_when_progress_restarts_or_fails`,
+  `download_progress_updates_carry_a_measured_speed`,
+  `small_upload_emits_streamed_progress_and_speed`,
+  `a_failed_simple_upload_keeps_partial_progress`,
+  `a_late_simple_upload_progress_callback_cannot_resurrect_a_done_transfer`,
+  `rate_meter_uses_average_then_smooths_interval_samples`,
+  `rate_meter_restarts_when_progress_rewinds`,
+  `rate_meter_handles_zero_intervals_and_slow_transfers`,
+  `simple_upload_streams_body_and_reports_cumulative_progress`,
+  `queue_aggregates_overall_progress_and_directional_speeds`,
+  `speeds_are_human_readable`, `small_progress_percentages_keep_one_decimal`,
+  `transfer_row_uses_smooth_progress_and_shows_per_file_speed`, and
+  `transfers_screen_shows_overall_progress_and_directional_speeds`.
+- **Verification:** fmt, check, clippy (`-D warnings`), doc (`-D warnings`), full
+  workspace tests, and packaging tests passed (see Verification below).
 
 ## CPUI migration goal (merged; remaining manual GUI checks)
 
@@ -247,19 +301,19 @@ cargo fmt --all -- --check                              # exit 0
 cargo check --workspace --all-targets --locked          # Finished
 cargo clippy --workspace --all-targets --locked -- -D warnings  # Finished
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked  # Finished
-cargo test --workspace --all-targets --locked           # 502 passed, 0 failed, 1 ignored
+cargo test --workspace --all-targets --locked           # 517 passed, 0 failed, 1 ignored
 python3 -m unittest discover -s .github/packaging/tests -v  # 39 passed
 cargo build -p rundrive --locked                        # Finished
 cargo tree -i cpui --locked                             # cpui 0.4.3 present
 ! cargo tree -i gpui --locked                           # gpui gone
 ```
 
-Test breakdown: app 17 (3 unit + 14 architecture), application 119 (9 unit +
-52 sync + 22 queue + 36 use-case), domain 50 (36 unit + 14 integration),
-infrastructure 178 passed + 1 ignored (29 unit + 3 config + 14 filesystem + 53
+Test breakdown: app 17 (3 unit + 14 architecture), application 126 (12 unit +
+52 sync + 22 queue + 40 use-case), domain 52 (38 unit + 14 integration),
+infrastructure 179 passed + 1 ignored (29 unit + 3 config + 14 filesystem + 54
 graph + 5 loopback + 14 oauth + 10 settings + 5 stores + 6 sync_integration + 13
-sync_local + 26 sync_store), ui 138 (85 unit + 53 reducer); packaging scripts
-39. Total: 502 passed, 0 failed, 1 ignored.
+sync_local + 26 sync_store), ui 143 (89 unit + 54 reducer); packaging scripts
+39. Total: 517 passed, 0 failed, 1 ignored.
 
 Linux desktop (Wayland and X11 via CPUI):
 

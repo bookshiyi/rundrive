@@ -2224,4 +2224,73 @@ mod tests {
         let progress = harness.get(Role::ProgressIndicator, "notes.txt progress");
         assert_eq!(progress.node.value(), Some("0%"));
     }
+
+    #[test]
+    fn transfer_row_uses_smooth_progress_and_shows_per_file_speed() {
+        let mut state = signed_in_state();
+        state.apply(UiAction::ShowScreen(Screen::Transfers));
+        let mut active = rundrive_domain::Transfer::new(
+            rundrive_domain::TransferId::new("t1").unwrap(),
+            rundrive_domain::TransferDirection::Download,
+            None,
+            rundrive_domain::ItemName::new("huge.bin").unwrap(),
+            1000,
+        );
+        active.start().unwrap();
+        active.advance(5).unwrap();
+        active.set_speed(1536).unwrap();
+        state.apply(UiAction::TransferUpdated(active));
+
+        let mut harness = harness(state);
+        harness.frame();
+        let progress = harness.get(Role::ProgressIndicator, "huge.bin progress");
+        assert_eq!(progress.node.value(), Some("0.5%"));
+        assert!(
+            (progress.node.numeric_value().unwrap() - 0.005).abs() < 1e-9,
+            "the bar must not be quantized to whole percent"
+        );
+        let text = rendered_text(&harness);
+        assert!(text.contains("1.5 KiB/s"), "{text}");
+        assert!(text.contains("5 B / 1000 B"), "{text}");
+    }
+
+    #[test]
+    fn transfers_screen_shows_overall_progress_and_directional_speeds() {
+        let mut state = signed_in_state();
+        state.apply(UiAction::ShowScreen(Screen::Transfers));
+        let mut download = rundrive_domain::Transfer::new(
+            rundrive_domain::TransferId::new("t1").unwrap(),
+            rundrive_domain::TransferDirection::Download,
+            None,
+            rundrive_domain::ItemName::new("report.pdf").unwrap(),
+            1000,
+        );
+        download.start().unwrap();
+        download.advance(250).unwrap();
+        download.set_speed(2048).unwrap();
+        let mut upload = rundrive_domain::Transfer::new(
+            rundrive_domain::TransferId::new("t2").unwrap(),
+            rundrive_domain::TransferDirection::Upload,
+            None,
+            rundrive_domain::ItemName::new("notes.txt").unwrap(),
+            1000,
+        );
+        upload.start().unwrap();
+        upload.advance(750).unwrap();
+        upload.set_speed(1024).unwrap();
+        state.apply(UiAction::TransferUpdated(download));
+        state.apply(UiAction::TransferUpdated(upload));
+
+        let mut harness = harness(state);
+        harness.frame();
+        let overall = harness.get(Role::ProgressIndicator, "Overall progress");
+        assert_eq!(overall.node.value(), Some("50%"));
+        assert!((overall.node.numeric_value().unwrap() - 0.5).abs() < 1e-9);
+        let text = rendered_text(&harness);
+        assert!(text.contains("2.0 KiB/s"), "{text}");
+        assert!(text.contains("1.0 KiB/s"), "{text}");
+        assert!(text.contains("3.0 KiB/s"), "{text}");
+        assert!(text.contains("↑"), "{text}");
+        assert!(text.contains("↓"), "{text}");
+    }
 }

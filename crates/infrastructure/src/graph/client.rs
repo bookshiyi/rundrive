@@ -4,10 +4,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use reqwest::StatusCode;
-use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE, RETRY_AFTER};
+use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RETRY_AFTER};
 use rundrive_application::{
     AppResult, CancelToken, ChunkOutcome, DownloadSink, GraphGateway, ListChildrenRequest,
-    SyncGateway, UploadSession,
+    SyncGateway, UploadProgress, UploadSession,
 };
 use rundrive_domain::{
     Account, AppError, DeltaPage, DeltaToken, Drive, DriveItem, FolderPage, ItemId, ItemName,
@@ -23,6 +23,10 @@ use crate::graph::endpoints;
 use crate::token::TokenManager;
 
 pub const GRAPH_BASE_URL: &str = "https://graph.microsoft.com/v1.0";
+
+/// Body chunk size for streaming a simple upload so the UI can show progress
+/// before the response arrives.
+const SIMPLE_UPLOAD_STREAM_CHUNK: usize = 64 * 1024;
 
 pub struct GraphClient {
     http: reqwest::Client,
@@ -248,16 +252,50 @@ impl GraphGateway for GraphClient {
         data: bytes::Bytes,
         cancel: &CancelToken,
     ) -> AppResult<DriveItem> {
+        let progress: UploadProgress = Arc::new(|_| {});
+        self.upload_small_with_progress(parent_id, name, data, cancel, progress)
+            .await
+    }
+
+    async fn upload_small_with_progress(
+        &self,
+        parent_id: &ItemId,
+        name: &ItemName,
+        data: bytes::Bytes,
+        cancel: &CancelToken,
+        progress: UploadProgress,
+    ) -> AppResult<DriveItem> {
         let url = endpoints::simple_upload(self.base_url(), parent_id, name);
+        let content_length = data.len();
         let response = self
-            .send_authorized(cancel, || {
+            .send_authorized(cancel, move || {
+                let progress = progress.clone();
+                let stream_data = data.clone();
+                let stream = futures_util::stream::unfold(
+                    (stream_data, 0usize),
+                    move |(chunk_data, offset)| {
+                        let progress = progress.clone();
+                        async move {
+                            if offset >= chunk_data.len() {
+                                return None;
+                            }
+                            let end = (offset + SIMPLE_UPLOAD_STREAM_CHUNK).min(chunk_data.len());
+                            let chunk = chunk_data.slice(offset..end);
+                            progress(end as u64);
+                            Some((Ok::<_, std::io::Error>(chunk), (chunk_data, end)))
+                        }
+                    },
+                );
                 self.http
                     .put(&url)
                     // Match the upload-session and folder-create paths: an
                     // existing item is renamed instead of silently replaced.
                     .query(&[("@microsoft.graph.conflictBehavior", "rename")])
                     .header(CONTENT_TYPE, "application/octet-stream")
-                    .body(data.clone())
+                    // Streaming bodies have no implicit length; Graph expects
+                    // a fixed Content-Length for simple uploads.
+                    .header(CONTENT_LENGTH, content_length)
+                    .body(reqwest::Body::wrap_stream(stream))
             })
             .await?;
         let dto: ItemDto = decode_json(response, cancel).await?;

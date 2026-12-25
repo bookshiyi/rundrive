@@ -48,6 +48,42 @@ pub fn direction_label(direction: rundrive_domain::TransferDirection) -> &'stati
     }
 }
 
+/// Human-readable transfer speed, e.g. `0 B/s`, `1.5 MiB/s`.
+pub fn format_speed(bytes_per_sec: u64) -> String {
+    if bytes_per_sec == 0 {
+        "0 B/s".to_string()
+    } else {
+        format!("{}/s", format_bytes(bytes_per_sec))
+    }
+}
+
+/// Progress percentage with one decimal below 10% so slow starts are visible
+/// instead of showing `0%` until the first whole percent completes. Incomplete
+/// progress never rounds up to `100%`.
+pub fn format_progress_percent(fraction: f64) -> String {
+    let fraction = fraction.clamp(0.0, 1.0);
+    if fraction >= 1.0 {
+        return "100%".to_string();
+    }
+    if fraction <= 0.0 {
+        return "0%".to_string();
+    }
+    let percent = fraction * 100.0;
+    if percent < 10.0 {
+        let tenths = (percent * 10.0).floor() / 10.0;
+        if tenths == 0.0 {
+            "<0.1%".to_string()
+        } else {
+            format!("{tenths:.1}%")
+        }
+    } else if percent >= 99.0 {
+        let tenths = (percent * 10.0).floor() / 10.0;
+        format!("{tenths:.1}%")
+    } else {
+        format!("{:.0}%", percent.floor())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,5 +142,23 @@ mod tests {
         use rundrive_domain::TransferDirection;
         assert_eq!(direction_label(TransferDirection::Upload), "↑ Upload");
         assert_eq!(direction_label(TransferDirection::Download), "↓ Download");
+    }
+
+    #[test]
+    fn speeds_are_human_readable() {
+        assert_eq!(format_speed(0), "0 B/s");
+        assert_eq!(format_speed(1024), "1.0 KiB/s");
+        assert_eq!(format_speed(3 * 1024 * 1024), "3.0 MiB/s");
+    }
+
+    #[test]
+    fn small_progress_percentages_keep_one_decimal() {
+        assert_eq!(format_progress_percent(0.0), "0%");
+        assert_eq!(format_progress_percent(0.0004), "<0.1%");
+        assert_eq!(format_progress_percent(0.001), "0.1%");
+        assert_eq!(format_progress_percent(0.25), "25%");
+        assert_eq!(format_progress_percent(0.995), "99.5%");
+        assert_eq!(format_progress_percent(0.999), "99.9%");
+        assert_eq!(format_progress_percent(1.0), "100%");
     }
 }

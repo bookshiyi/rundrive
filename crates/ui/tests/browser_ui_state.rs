@@ -630,6 +630,74 @@ fn queue_progress_updates_replace_the_matching_transfer() {
 }
 
 #[test]
+fn queue_aggregates_overall_progress_and_directional_speeds() {
+    let mut queue = QueueState::new();
+    let mut running_download = Transfer::new(
+        TransferId::new("d1").unwrap(),
+        TransferDirection::Download,
+        Some(item_id("i1")),
+        ItemName::new("report.pdf").unwrap(),
+        100,
+    );
+    running_download.start().unwrap();
+    running_download.advance(25).unwrap();
+    running_download.set_speed(1_000).unwrap();
+
+    let mut running_upload = Transfer::new(
+        TransferId::new("u1").unwrap(),
+        TransferDirection::Upload,
+        None,
+        ItemName::new("big.bin").unwrap(),
+        200,
+    );
+    running_upload.start().unwrap();
+    running_upload.advance(50).unwrap();
+    running_upload.set_speed(500).unwrap();
+
+    let queued = Transfer::new(
+        TransferId::new("q1").unwrap(),
+        TransferDirection::Upload,
+        None,
+        ItemName::new("queued.bin").unwrap(),
+        100,
+    );
+    assert_eq!(queued.state(), TransferState::Queued);
+    let mut failed = Transfer::new(
+        TransferId::new("f1").unwrap(),
+        TransferDirection::Upload,
+        None,
+        ItemName::new("failed.bin").unwrap(),
+        100,
+    );
+    failed.start().unwrap();
+    failed.fail("offline").unwrap();
+
+    let mut done = Transfer::new(
+        TransferId::new("done").unwrap(),
+        TransferDirection::Download,
+        None,
+        ItemName::new("done.bin").unwrap(),
+        100,
+    );
+    done.start().unwrap();
+    done.set_speed(9_999).unwrap();
+    done.complete().unwrap();
+
+    queue.apply(QueueAction::Refreshed {
+        transfers: vec![running_download, running_upload, queued, failed, done],
+        status: queue_status(),
+    });
+
+    // Overall progress covers active transfers (running + queued), not finished rows.
+    let (done_bytes, total_bytes) = queue.overall_bytes();
+    assert_eq!((done_bytes, total_bytes), (75, 300));
+    assert!((queue.overall_progress() - 0.25).abs() < 1e-9);
+    assert_eq!(queue.download_speed_bps(), 1_000);
+    assert_eq!(queue.upload_speed_bps(), 500);
+    assert_eq!(queue.overall_speed_bps(), 1_500);
+}
+
+#[test]
 fn queue_updates_append_unknown_transfers() {
     let mut queue = QueueState::new();
     queue.apply(QueueAction::Updated(transfer(TransferState::Running, 10)));
