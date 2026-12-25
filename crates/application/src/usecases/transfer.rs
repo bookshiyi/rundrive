@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,8 @@ use crate::models::{
     UploadRequest, UploadResult, UploadSession,
 };
 use crate::ports::{
-    Clock, DownloadSink, EventSink, GraphGateway, LocalFileStore, Timer, UploadSource,
+    Clock, DownloadSink, EventSink, GraphGateway, LocalFileStore, Timer, UploadProgress,
+    UploadSource,
 };
 
 /// A rate-limited upload chunk is retried in place, so a single Graph throttle
@@ -22,6 +24,80 @@ fn emit_transfer(events: &dyn EventSink, transfer: &Transfer) {
     events.emit(AppEvent::TransferUpdated {
         transfer: transfer.clone(),
     });
+}
+
+fn average_bps(bytes: u64, elapsed: Duration) -> u64 {
+    let seconds = elapsed.as_secs_f64();
+    if seconds <= 0.0 {
+        return 0;
+    }
+    (bytes as f64 / seconds).min(u64::MAX as f64).ceil() as u64
+}
+
+/// Smoothed bytes-per-second estimate from progress samples.
+///
+/// The first sample uses the average since the meter was created; later samples
+/// are a 50/50 blend of the previous estimate and the interval rate, so single
+/// bursty chunks do not make the displayed speed jump wildly.
+#[derive(Debug, Clone, Copy)]
+struct RateMeter {
+    start: Instant,
+    start_bytes: u64,
+    last_at: Instant,
+    last_bytes: u64,
+    rate_bps: u64,
+}
+
+impl RateMeter {
+    fn new(now: Instant) -> Self {
+        Self::at(now, 0)
+    }
+
+    fn at(now: Instant, bytes_done: u64) -> Self {
+        Self {
+            start: now,
+            start_bytes: bytes_done,
+            last_at: now,
+            last_bytes: bytes_done,
+            rate_bps: 0,
+        }
+    }
+
+    fn reset(&mut self, now: Instant) {
+        *self = Self::new(now);
+    }
+
+    fn sample(&mut self, bytes_done: u64, now: Instant) -> u64 {
+        if bytes_done < self.last_bytes {
+            // An upload session moved its cursor backwards; restart measuring
+            // from the new position instead of reporting the old rate.
+            *self = Self::at(now, bytes_done);
+            return 0;
+        }
+        let delta = bytes_done.saturating_sub(self.last_bytes);
+        if delta == 0 {
+            return self.rate_bps;
+        }
+        let interval = now.saturating_duration_since(self.last_at);
+        let interval_rate = average_bps(delta, interval);
+        if interval_rate > 0 {
+            self.rate_bps = if self.rate_bps == 0 {
+                interval_rate
+            } else {
+                (self.rate_bps.saturating_add(interval_rate)) / 2
+            };
+        } else if self.rate_bps == 0 {
+            // The interval is too short to measure; fall back to the average
+            // since the meter started rather than reporting a bogus burst.
+            let since_start = bytes_done.saturating_sub(self.start_bytes);
+            self.rate_bps = average_bps(since_start, now.saturating_duration_since(self.start));
+        }
+        // Always advance the baseline when bytes moved so a tiny/zero interval
+        // cannot make the same delta count twice.
+        self.last_at = now;
+        self.last_bytes = bytes_done;
+        self.rate_bps
+    }
 }
 
 fn fail_transfer(events: &dyn EventSink, transfer: &mut Transfer, error: &AppError) {
@@ -75,6 +151,7 @@ impl DownloadFile {
 
         transfer.start()?;
         emit_transfer(self.events.as_ref(), &transfer);
+        let download_started = Instant::now();
 
         let mut sink = match self
             .local_files
@@ -89,13 +166,15 @@ impl DownloadFile {
         };
 
         let result = {
+            let now = Instant::now();
             let mut progress = ProgressSink {
                 inner: sink.as_mut(),
                 transfer: &mut transfer,
                 events: self.events.as_ref(),
                 cancel: &request.cancel,
                 last_emitted_bytes: 0,
-                last_emitted_at: Instant::now(),
+                last_emitted_at: now,
+                rate: RateMeter::new(now),
             };
             self.graph
                 .download(&request.item_id, &mut progress, &request.cancel)
@@ -120,6 +199,8 @@ impl DownloadFile {
                 // The wrapper counted the bytes actually written to the sink;
                 // that is authoritative even if the listing size was stale.
                 let actual = transfer.bytes_done();
+                let average = average_bps(actual, download_started.elapsed());
+                transfer.set_speed(average)?;
                 transfer.complete_with_bytes(actual)?;
                 emit_transfer(self.events.as_ref(), &transfer);
                 Ok(transfer)
@@ -153,6 +234,7 @@ struct ProgressSink<'a> {
     cancel: &'a crate::models::CancelToken,
     last_emitted_bytes: u64,
     last_emitted_at: Instant,
+    rate: RateMeter,
 }
 
 impl ProgressSink<'_> {
@@ -176,8 +258,11 @@ impl DownloadSink for ProgressSink<'_> {
         // Downloads use the bytes actually streamed; the listing can be stale.
         self.transfer.advance_saturating(chunk.len() as u64)?;
         if self.should_emit() {
+            let now = Instant::now();
+            let bps = self.rate.sample(self.transfer.bytes_done(), now);
+            self.transfer.set_speed(bps)?;
             self.last_emitted_bytes = self.transfer.bytes_done();
-            self.last_emitted_at = Instant::now();
+            self.last_emitted_at = now;
             self.events.emit(AppEvent::TransferUpdated {
                 transfer: self.transfer.clone(),
             });
@@ -200,6 +285,14 @@ impl DownloadSink for ProgressSink<'_> {
     async fn abort(&mut self) {
         self.inner.abort().await;
     }
+}
+
+struct SimpleUploadProgress {
+    transfer: Transfer,
+    rate: RateMeter,
+    last_emitted_bytes: u64,
+    last_emitted_at: Instant,
+    closed: bool,
 }
 
 /// Uploads one local file, choosing simple upload or an upload session based on
@@ -291,8 +384,6 @@ impl UploadFile {
                 );
             }
             data.extend_from_slice(&chunk);
-            transfer.advance(chunk.len() as u64)?;
-            emit_transfer(self.events.as_ref(), transfer);
         }
         if data.len() as u64 != total {
             return self.protocol_failure(transfer, "upload source ended before the reported size");
@@ -303,17 +394,71 @@ impl UploadFile {
             return Err(AppError::Cancelled);
         }
 
-        match self
+        let now = Instant::now();
+        let progress_state = Arc::new(Mutex::new(SimpleUploadProgress {
+            transfer: transfer.clone(),
+            rate: RateMeter::new(now),
+            last_emitted_bytes: 0,
+            last_emitted_at: now,
+            closed: false,
+        }));
+        let events = self.events.clone();
+        let callback_state = progress_state.clone();
+        let progress: UploadProgress = Arc::new(move |sent| {
+            let Ok(mut state) = callback_state.lock() else {
+                return;
+            };
+            if state.closed || state.transfer.state() != TransferState::Running {
+                return;
+            }
+            let sent = sent.min(total);
+            if sent <= state.transfer.bytes_done() || state.transfer.set_progress(sent).is_err() {
+                return;
+            }
+            let now = Instant::now();
+            let threshold = (total / 100).max(1);
+            if sent.saturating_sub(state.last_emitted_bytes) >= threshold
+                || state.last_emitted_at.elapsed() >= PROGRESS_EMIT_INTERVAL
+            {
+                let bps = state.rate.sample(sent, now);
+                let _ = state.transfer.set_speed(bps);
+                state.last_emitted_bytes = sent;
+                state.last_emitted_at = now;
+                // Emit while holding the progress lock so a terminal event
+                // cannot slip ahead of this Running update.
+                events.emit(AppEvent::TransferUpdated {
+                    transfer: state.transfer.clone(),
+                });
+            }
+        });
+
+        let upload_started = Instant::now();
+        let result = self
             .graph
-            .upload_small(
+            .upload_small_with_progress(
                 &request.parent_id,
                 &request.name,
                 data.into(),
                 &request.cancel,
+                progress,
             )
-            .await
-        {
+            .await;
+        if let Ok(mut state) = progress_state.lock() {
+            state.closed = true;
+            if transfer.state() == TransferState::Running {
+                let done = state.transfer.bytes_done();
+                if done > transfer.bytes_done() {
+                    let _ = transfer.set_progress(done);
+                }
+                if state.transfer.speed_bps() > 0 {
+                    let _ = transfer.set_speed(state.transfer.speed_bps());
+                }
+            }
+        }
+        match result {
             Ok(item) => {
+                let average = average_bps(total, upload_started.elapsed());
+                transfer.set_speed(average)?;
                 transfer.complete()?;
                 emit_transfer(self.events.as_ref(), transfer);
                 Ok(UploadResult {
@@ -361,6 +506,8 @@ impl UploadFile {
             }
         };
 
+        let mut upload_started = Instant::now();
+        let mut rate = RateMeter::new(upload_started);
         let mut offset = 0u64;
         let mut restarted = false;
         let mut rewinds = 0u8;
@@ -462,6 +609,8 @@ impl UploadFile {
                         fail_transfer(self.events.as_ref(), transfer, &error);
                         return Err(error);
                     }
+                    upload_started = Instant::now();
+                    rate.reset(upload_started);
                     continue;
                 }
                 Err(error) => {
@@ -480,6 +629,8 @@ impl UploadFile {
 
             match outcome {
                 ChunkOutcome::Complete(item) => {
+                    let average = average_bps(total, upload_started.elapsed());
+                    transfer.set_speed(average)?;
                     transfer.complete()?;
                     emit_transfer(self.events.as_ref(), transfer);
                     return Ok(UploadResult {
@@ -513,6 +664,13 @@ impl UploadFile {
                     }
                     offset = next;
                     if let Err(error) = transfer.set_progress(next) {
+                        let error: AppError = error.into();
+                        self.cancel_session(&session).await;
+                        fail_transfer(self.events.as_ref(), transfer, &error);
+                        return Err(error);
+                    }
+                    let bps = rate.sample(next, Instant::now());
+                    if let Err(error) = transfer.set_speed(bps) {
                         let error: AppError = error.into();
                         self.cancel_session(&session).await;
                         fail_transfer(self.events.as_ref(), transfer, &error);
@@ -638,5 +796,58 @@ impl TransferIdFactory {
             self.clock.now().timestamp_millis()
         );
         TransferId::new(raw).expect("generated transfer id is within the domain limits")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_meter_uses_average_then_smooths_interval_samples() {
+        let start = Instant::now();
+        let mut meter = RateMeter::new(start);
+        assert_eq!(meter.sample(1_000, start + Duration::from_secs(1)), 1_000);
+        assert_eq!(
+            meter.sample(4_000, start + Duration::from_secs(2)),
+            2_000,
+            "3000 B/s interval blended 50/50 with the previous 1000 B/s estimate"
+        );
+        assert_eq!(
+            meter.sample(4_000, start + Duration::from_secs(3)),
+            2_000,
+            "no new bytes keeps the previous estimate"
+        );
+
+        meter.reset(start + Duration::from_secs(4));
+        assert_eq!(meter.sample(500, start + Duration::from_secs(5)), 500);
+    }
+
+    #[test]
+    fn rate_meter_restarts_when_progress_rewinds() {
+        let start = Instant::now();
+        let mut meter = RateMeter::new(start);
+        assert_eq!(meter.sample(1_000, start + Duration::from_secs(1)), 1_000);
+        assert_eq!(meter.sample(100, start + Duration::from_secs(2)), 0);
+        assert_eq!(meter.sample(600, start + Duration::from_secs(3)), 500);
+    }
+
+    #[test]
+    fn rate_meter_handles_zero_intervals_and_slow_transfers() {
+        let start = Instant::now();
+        let mut meter = RateMeter::new(start);
+        assert_eq!(meter.sample(100, start), 0);
+        assert_eq!(
+            meter.sample(200, start + Duration::from_secs(1)),
+            100,
+            "baseline advances even when the first interval was too short"
+        );
+
+        let mut slow = RateMeter::new(start);
+        assert_eq!(
+            slow.sample(1, start + Duration::from_secs(10)),
+            1,
+            "sub-1 B/s transfers keep a positive rounded rate"
+        );
     }
 }

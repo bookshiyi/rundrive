@@ -399,6 +399,55 @@ async fn download_progress_is_throttled_but_always_reports_completion() {
 }
 
 #[tokio::test]
+async fn download_progress_updates_carry_a_measured_speed() {
+    let graph = Arc::new(
+        FakeGraph::new(test_account(), test_drive(), test_item("many.bin", 1000))
+            .with_download_chunks(Vec::new()),
+    );
+    *graph.download_chunks.lock().unwrap() = (0..1000).map(|_| vec![0x41]).collect();
+    let local = Arc::new(FakeLocalFiles::default());
+    let events = Arc::new(FakeEvents::default());
+    let request = DownloadRequest {
+        item_id: ItemId::new("item-many").unwrap(),
+        name: ItemName::new("many.bin").unwrap(),
+        size: 1000,
+        destination: local_path("/tmp/many.bin"),
+        transfer_id: rundrive_domain::TransferId::new("d-speed").unwrap(),
+        cancel: CancelToken::default(),
+    };
+
+    DownloadFile::new(graph, local, events.clone())
+        .execute(request)
+        .await
+        .unwrap();
+
+    let updates: Vec<_> = events
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            AppEvent::TransferUpdated { transfer } if transfer.id().as_str() == "d-speed" => {
+                Some(transfer)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        updates.iter().any(|transfer| {
+            transfer.state() == TransferState::Running
+                && transfer.bytes_done() > 0
+                && transfer.speed_bps() > 0
+        }),
+        "running progress updates must include a positive speed: {updates:?}"
+    );
+    assert!(
+        updates
+            .last()
+            .is_some_and(|transfer| transfer.state() == TransferState::Done),
+        "the final event must still be Done"
+    );
+}
+
+#[tokio::test]
 async fn download_failure_aborts_the_partial_file_and_marks_failure() {
     let graph = Arc::new(
         FakeGraph::new(test_account(), test_drive(), test_item("report.pdf", 6))
@@ -588,6 +637,152 @@ async fn small_upload_uses_simple_upload_and_emits_completion() {
 }
 
 #[tokio::test]
+async fn small_upload_emits_streamed_progress_and_speed() {
+    let graph = Arc::new(FakeGraph::new(
+        test_account(),
+        test_drive(),
+        test_item("hello.txt", 100),
+    ));
+    let local = Arc::new(FakeLocalFiles::default().with_source("/tmp/hello.txt", vec![7u8; 100]));
+    let events = Arc::new(FakeEvents::default());
+    let request = UploadRequest {
+        parent_id: ItemId::new("folder-1").unwrap(),
+        name: ItemName::new("hello.txt").unwrap(),
+        source: LocalPath::new("/tmp/hello.txt".into()).unwrap(),
+        transfer_id: rundrive_domain::TransferId::new("u-small-progress").unwrap(),
+        cancel: CancelToken::default(),
+    };
+
+    let result = UploadFile::new(graph, local, events.clone(), Arc::new(NoWaitTimer))
+        .execute(request)
+        .await
+        .unwrap();
+
+    assert_eq!(result.transfer.state(), TransferState::Done);
+    let updates: Vec<_> = events
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            AppEvent::TransferUpdated { transfer }
+                if transfer.id().as_str() == "u-small-progress" =>
+            {
+                Some(transfer)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        updates.iter().any(|transfer| {
+            transfer.state() == TransferState::Running
+                && transfer.bytes_done() > 0
+                && transfer.speed_bps() > 0
+        }),
+        "streamed upload bytes and speed must be emitted while still running: {updates:?}"
+    );
+    assert!(
+        updates
+            .last()
+            .is_some_and(|transfer| transfer.state() == TransferState::Done),
+        "the last event must remain Done"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_simple_upload_keeps_partial_progress() {
+    let graph = Arc::new(FakeGraph::new(
+        test_account(),
+        test_drive(),
+        test_item("hello.txt", 100),
+    ));
+    *graph.upload_small_error.lock().unwrap() = Some(AppError::Network("reset".to_string()));
+    let local = Arc::new(FakeLocalFiles::default().with_source("/tmp/hello.txt", vec![7u8; 100]));
+    let events = Arc::new(FakeEvents::default());
+    let request = UploadRequest {
+        parent_id: ItemId::new("folder-1").unwrap(),
+        name: ItemName::new("hello.txt").unwrap(),
+        source: LocalPath::new("/tmp/hello.txt".into()).unwrap(),
+        transfer_id: rundrive_domain::TransferId::new("u-small-fail").unwrap(),
+        cancel: CancelToken::default(),
+    };
+
+    let result = UploadFile::new(graph, local, events.clone(), Arc::new(NoWaitTimer))
+        .execute(request)
+        .await;
+    assert!(matches!(result, Err(AppError::Network(_))));
+
+    let updates: Vec<_> = events
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            AppEvent::TransferUpdated { transfer } if transfer.id().as_str() == "u-small-fail" => {
+                Some(transfer)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        updates
+            .iter()
+            .any(|transfer| transfer.state() == TransferState::Running
+                && transfer.bytes_done() == 50),
+        "partial progress must be reported before the failure: {updates:?}"
+    );
+    let last = updates.last().unwrap();
+    assert_eq!(last.state(), TransferState::Failed);
+    assert_eq!(last.bytes_done(), 50);
+}
+
+#[tokio::test]
+async fn a_late_simple_upload_progress_callback_cannot_resurrect_a_done_transfer() {
+    let graph = Arc::new(FakeGraph::new(
+        test_account(),
+        test_drive(),
+        test_item("hello.txt", 100),
+    ));
+    let local = Arc::new(FakeLocalFiles::default().with_source("/tmp/hello.txt", vec![7u8; 100]));
+    let events = Arc::new(FakeEvents::default());
+    let request = UploadRequest {
+        parent_id: ItemId::new("folder-1").unwrap(),
+        name: ItemName::new("hello.txt").unwrap(),
+        source: LocalPath::new("/tmp/hello.txt".into()).unwrap(),
+        transfer_id: rundrive_domain::TransferId::new("u-small-late").unwrap(),
+        cancel: CancelToken::default(),
+    };
+
+    UploadFile::new(graph.clone(), local, events.clone(), Arc::new(NoWaitTimer))
+        .execute(request)
+        .await
+        .unwrap();
+    let before = events.events().len();
+    let callback = graph
+        .retained_upload_progress
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap();
+    callback(75);
+    callback(100);
+
+    assert_eq!(
+        events.events().len(),
+        before,
+        "a late progress callback must not emit after Done"
+    );
+    let last = events
+        .events()
+        .into_iter()
+        .rev()
+        .find_map(|event| match event {
+            AppEvent::TransferUpdated { transfer } if transfer.id().as_str() == "u-small-late" => {
+                Some(transfer)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(last.state(), TransferState::Done);
+}
+
+#[tokio::test]
 async fn large_upload_uses_a_session_and_sequential_chunks() {
     let size = rundrive_application::SIMPLE_UPLOAD_LIMIT + 1;
     let data = vec![7u8; size as usize];
@@ -621,6 +816,24 @@ async fn large_upload_uses_a_session_and_sequential_chunks() {
     assert_eq!(
         chunks[1],
         (rundrive_application::UPLOAD_CHUNK_SIZE as u64, 1)
+    );
+    let updates: Vec<_> = events
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            AppEvent::TransferUpdated { transfer } if transfer.id().as_str() == "u2" => {
+                Some(transfer)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        updates.iter().any(|transfer| {
+            transfer.state() == TransferState::Running
+                && transfer.bytes_done() > 0
+                && transfer.speed_bps() > 0
+        }),
+        "upload-session progress must include a measured speed: {updates:?}"
     );
     assert!(graph.upload_small_calls.lock().unwrap().is_empty());
 }

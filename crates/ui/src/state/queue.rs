@@ -1,5 +1,5 @@
 use rundrive_application::TransferQueueStatus;
-use rundrive_domain::Transfer;
+use rundrive_domain::{Transfer, TransferDirection, TransferState};
 
 use crate::components::format::format_local_time;
 
@@ -120,6 +120,55 @@ impl QueueState {
             return self.status_text();
         }
         format!("{active} active · {}", self.status_text())
+    }
+
+    /// Aggregate bytes across running transfers.
+    ///
+    /// Queued uploads do not know their size yet, so counting queued rows would
+    /// make the overall total depend on the transfer direction.
+    pub fn overall_bytes(&self) -> (u64, u64) {
+        self.transfers
+            .iter()
+            .filter(|transfer| transfer.state() == TransferState::Running)
+            .fold((0, 0), |(done, total), transfer| {
+                (
+                    done.saturating_add(transfer.bytes_done()),
+                    total.saturating_add(transfer.bytes_total()),
+                )
+            })
+    }
+
+    /// Overall progress fraction in `0.0..=1.0` for running transfers.
+    pub fn overall_progress(&self) -> f64 {
+        let (done, total) = self.overall_bytes();
+        if total == 0 {
+            0.0
+        } else {
+            (done as f64 / total as f64).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Sum of running transfer speeds for one direction.
+    pub fn speed_bps(&self, direction: TransferDirection) -> u64 {
+        self.transfers
+            .iter()
+            .filter(|transfer| {
+                transfer.state() == TransferState::Running && transfer.direction() == direction
+            })
+            .fold(0, |sum, transfer| sum.saturating_add(transfer.speed_bps()))
+    }
+
+    pub fn upload_speed_bps(&self) -> u64 {
+        self.speed_bps(TransferDirection::Upload)
+    }
+
+    pub fn download_speed_bps(&self) -> u64 {
+        self.speed_bps(TransferDirection::Download)
+    }
+
+    pub fn overall_speed_bps(&self) -> u64 {
+        self.upload_speed_bps()
+            .saturating_add(self.download_speed_bps())
     }
 
     pub fn clear(&mut self) {

@@ -22,7 +22,8 @@ pub use models::{
 };
 pub use ports::{
     AccountStore, AuthGateway, Clock, DownloadSink, EventSink, GraphGateway, LocalFileStore,
-    SecretStore, TaskFuture, TaskSpawner, Timer, UpdateGateway, UpdateProgress, UploadSource,
+    SecretStore, TaskFuture, TaskSpawner, Timer, UpdateGateway, UpdateProgress, UploadProgress,
+    UploadSource,
 };
 pub use services::{AppDependencies, AppServices};
 pub use settings::{AppSettings, SettingsStore};
