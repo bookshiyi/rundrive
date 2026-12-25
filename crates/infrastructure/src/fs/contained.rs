@@ -76,21 +76,8 @@ impl ContainedPartialFile {
     }
 }
 
-#[async_trait]
-impl DownloadSink for ContainedPartialFile {
-    async fn write_chunk(&mut self, chunk: &[u8]) -> AppResult<()> {
-        let SinkState::Open(writer) = &mut self.state else {
-            return Err(AppError::Io(
-                "sync download target is already closed".to_string(),
-            ));
-        };
-        writer
-            .write_all(chunk)
-            .await
-            .map_err(|error| AppError::Io(error.to_string()))
-    }
-
-    async fn finish(&mut self) -> AppResult<()> {
+impl ContainedPartialFile {
+    async fn flush_staged(&mut self) -> AppResult<()> {
         let mut writer = match std::mem::replace(&mut self.state, SinkState::Closing) {
             SinkState::Open(writer) => writer,
             other => {
@@ -105,6 +92,70 @@ impl DownloadSink for ContainedPartialFile {
             Err(error) => Err(error),
         };
         drop(writer);
+        flushed.map_err(|error| AppError::Io(error.to_string()))
+    }
+
+    fn sync_committed_parent(&self) {
+        let parent = self
+            .destination
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if let Ok(directory) = self.dir.open(parent) {
+            let _ = directory.sync_all();
+        }
+    }
+
+    fn record_commit_result(&mut self, result: AppResult<()>) -> AppResult<()> {
+        if result.is_ok() {
+            self.sync_committed_parent();
+            self.state = SinkState::Committed;
+        } else {
+            self.state = SinkState::Aborted;
+            let _ = self.dir.remove_file(&self.partial);
+        }
+        result
+    }
+}
+
+#[async_trait]
+impl DownloadSink for ContainedPartialFile {
+    async fn write_chunk(&mut self, chunk: &[u8]) -> AppResult<()> {
+        let SinkState::Open(writer) = &mut self.state else {
+            return Err(AppError::Io(
+                "sync download target is already closed".to_string(),
+            ));
+        };
+        writer
+            .write_all(chunk)
+            .await
+            .map_err(|error| AppError::Io(error.to_string()))
+    }
+
+    async fn sync(&mut self) -> AppResult<()> {
+        let SinkState::Open(writer) = &mut self.state else {
+            return Err(AppError::Io(
+                "sync download target is already closed".to_string(),
+            ));
+        };
+        writer
+            .flush()
+            .await
+            .map_err(|error| AppError::Io(error.to_string()))?;
+        writer
+            .get_ref()
+            .sync_all()
+            .await
+            .map_err(|error| AppError::Io(error.to_string()))
+    }
+
+    async fn finish(&mut self) -> AppResult<()> {
+        if !matches!(self.state, SinkState::Open(_) | SinkState::Closing) {
+            return Err(AppError::Io(
+                "sync download target is already closed".to_string(),
+            ));
+        }
+        let flushed = self.flush_staged().await;
         let result = match flushed {
             Ok(()) => {
                 reject_symlink_parent_components(&self.dir, &self.destination).and_then(|()| {
@@ -118,23 +169,54 @@ impl DownloadSink for ContainedPartialFile {
                         })
                 })
             }
-            Err(error) => Err(AppError::Io(error.to_string())),
+            Err(error) => Err(error),
         };
-        if result.is_ok() {
-            let parent = self
-                .destination
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            if let Ok(directory) = self.dir.open(parent) {
-                let _ = directory.sync_all();
-            }
-            self.state = SinkState::Committed;
-        } else {
-            self.state = SinkState::Aborted;
-            let _ = self.dir.remove_file(&self.partial);
+        self.record_commit_result(result)
+    }
+
+    async fn finish_new(&mut self) -> AppResult<()> {
+        if !matches!(self.state, SinkState::Open(_) | SinkState::Closing) {
+            return Err(AppError::Io(
+                "sync download target is already closed".to_string(),
+            ));
         }
-        result
+        let flushed = self.flush_staged().await;
+        let result = match flushed {
+            Ok(()) => {
+                reject_symlink_parent_components(&self.dir, &self.destination).and_then(|()| {
+                    // A hard link creates the destination atomically and fails
+                    // with AlreadyExists if a local file appeared after the
+                    // engine's check, so that file is never silently replaced.
+                    self.dir
+                        .hard_link(&self.partial, &self.dir, &self.destination)
+                        .map_err(|error| {
+                            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                                AppError::Conflict(format!(
+                                    "{} appeared while syncing",
+                                    self.destination.display()
+                                ))
+                            } else {
+                                AppError::Io(format!(
+                                    "could not commit {}: {error}",
+                                    self.destination.display()
+                                ))
+                            }
+                        })?;
+                    if let Err(error) = self.dir.remove_file(&self.partial)
+                        && error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        tracing::warn!(
+                            path = %self.partial.display(),
+                            error = %error,
+                            "could not remove the staged sync file after linking it into place"
+                        );
+                    }
+                    Ok(())
+                })
+            }
+            Err(error) => Err(error),
+        };
+        self.record_commit_result(result)
     }
 
     async fn abort(&mut self) {

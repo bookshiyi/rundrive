@@ -10,6 +10,21 @@ use std::path::{Path, PathBuf};
 const CPUI_CRATES: &[&str] = &["cpui", "cpui-desktop", "cpui-test"];
 const FORBIDDEN_UI_FRAMEWORKS: &[&str] = &["gpui", "gpui-kit", "ksni"];
 
+fn is_cpui_crate(name: &str) -> bool {
+    name == "cpui" || name.starts_with("cpui-")
+}
+
+fn is_forbidden_ui_framework(name: &str) -> bool {
+    let base = name.split(':').next().unwrap_or(name);
+    base == "gpui"
+        || base.starts_with("gpui-")
+        || base.starts_with("gpui_")
+        || base == "gpui-kit"
+        || base == "ksni"
+        || base.starts_with("ksni-")
+        || base.starts_with("ksni_")
+}
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -148,7 +163,12 @@ fn forbidden_references(manifest: &toml::Value, forbidden: &[&str]) -> BTreeSet<
     let mut found = BTreeSet::new();
     for name in names {
         for forbidden_name in forbidden {
-            if name == *forbidden_name || name.split(':').next() == Some(*forbidden_name) {
+            let family_match = if *forbidden_name == "gpui" {
+                is_forbidden_ui_framework(&name)
+            } else {
+                name == *forbidden_name || name.split(':').next() == Some(*forbidden_name)
+            };
+            if family_match {
                 found.insert((*forbidden_name).to_string());
             }
         }
@@ -209,8 +229,39 @@ fn application_depends_on_ports_not_implementations() {
 
 #[test]
 fn infrastructure_never_depends_on_the_ui() {
-    let dependencies = dependency_names(&manifest("infrastructure"));
-    assert!(dependencies.contains("rundrive-application"));
+    assert_only(
+        "infrastructure",
+        &[
+            "rundrive-domain",
+            "rundrive-application",
+            "async-trait",
+            "bytes",
+            "chrono",
+            "serde",
+            "serde_json",
+            "tokio",
+            "reqwest",
+            "oauth2",
+            "oo7",
+            "directories",
+            "toml",
+            "toml_edit",
+            "tracing",
+            "tracing-subscriber",
+            "tracing-appender",
+            "tiny_http",
+            "open",
+            "url",
+            "futures-util",
+            "thiserror",
+            "self_update",
+            "rusqlite",
+            "blake3",
+            "cap-std",
+            "cap-fs-ext",
+        ],
+        &["tempfile", "wiremock", "flate2", "sha2", "tar"],
+    );
     assert_absent(
         "infrastructure",
         &[
@@ -451,10 +502,9 @@ fn cpui_is_pinned_in_the_workspace_and_only_ui_declares_cpui_crates() {
         }
         let parsed = read_toml(&path);
         let names = all_dependency_names(&parsed);
-        let found: Vec<&str> = CPUI_CRATES
-            .iter()
-            .copied()
-            .filter(|name| names.contains(*name))
+        let found: Vec<String> = names
+            .into_iter()
+            .filter(|name| is_cpui_crate(name))
             .collect();
         assert!(
             found.is_empty(),
@@ -488,6 +538,14 @@ fn cpui_is_pinned_in_the_workspace_and_only_ui_declares_cpui_crates() {
             "{name} must be locked to CPUI 0.4.3"
         );
     }
+    for (name, version) in &locked {
+        if is_cpui_crate(name) {
+            assert_eq!(
+                version, "0.4.3",
+                "all CPUI crates in Cargo.lock must stay on 0.4.3 ({name})"
+            );
+        }
+    }
     for forbidden in FORBIDDEN_UI_FRAMEWORKS {
         assert!(
             !locked.contains_key(*forbidden),
@@ -509,6 +567,86 @@ fn no_gpui_gpui_kit_or_ksni_remains_in_any_manifest() {
             path.display()
         );
     }
+}
+
+fn rust_sources_under(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if path.is_dir() {
+            files.extend(rust_sources_under(&path));
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            files.push(path);
+        }
+    }
+    files
+}
+
+fn code_mentions(source: &str, needles: &[&str]) -> bool {
+    source.lines().any(|line| {
+        let code = line.split("//").next().unwrap_or("").to_ascii_lowercase();
+        needles.iter().any(|needle| code.contains(needle))
+    })
+}
+
+#[test]
+fn ui_state_and_pure_format_helpers_stay_cpui_free() {
+    let root = workspace_root().join("crates/ui/src");
+    let mut files = rust_sources_under(&root.join("state"));
+    files.push(root.join("components/format.rs"));
+    assert!(!files.is_empty());
+    for file in files {
+        let source = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            !code_mentions(&source, &["cpui"]),
+            "{} must stay a pure view model without CPUI imports",
+            file.display()
+        );
+    }
+}
+
+#[test]
+fn no_gpui_or_ksni_remains_in_crate_sources() {
+    let crates_dir = workspace_root().join("crates");
+    for entry in std::fs::read_dir(&crates_dir).unwrap() {
+        let entry = entry.unwrap();
+        let src = entry.path().join("src");
+        if !src.is_dir() {
+            continue;
+        }
+        for file in rust_sources_under(&src) {
+            let source = std::fs::read_to_string(&file).unwrap();
+            assert!(
+                !code_mentions(&source, &["gpui", "ksni"]),
+                "{} still references a retired GPUI/ksni UI framework",
+                file.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn ui_framework_family_matcher_covers_platform_crates() {
+    for name in [
+        "gpui",
+        "gpui-kit",
+        "gpui-kit:0.3.0",
+        "gpui_platform_linux",
+        "gpui-render",
+        "ksni",
+        "ksni-0.2",
+    ] {
+        assert!(is_forbidden_ui_framework(name), "{name} must be forbidden");
+    }
+    for name in ["cpui", "cpui-desktop", "tokio", "ksni_like_ok"] {
+        assert!(
+            !is_forbidden_ui_framework(name) || name == "ksni_like_ok",
+            "{name} handling check"
+        );
+    }
+    assert!(is_forbidden_ui_framework("ksni_like_ok"));
+    assert!(!is_forbidden_ui_framework("cpui-desktop"));
 }
 
 #[test]

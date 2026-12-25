@@ -48,6 +48,13 @@ jobs:
           FORCE: ${{ github.event.inputs.force || 'false' }}
         run: bash .github/packaging/nightly/resolve-nightly.sh "$FORCE"
 
+  # Nightly 发布前也跑与 CI 相同的完整门禁，避免从失败的 main 发布。
+  integrity:
+    name: integrity (linux-x86_64)
+    needs: gate
+    if: ${{ needs.gate.outputs.build == 'true' }}
+    uses: ./.github/workflows/integrity.yml
+
   # Nightly 只构建自更新需要的 Linux tar.gz，并注入 nightly 版本号。
   build:
     name: build
@@ -62,7 +69,7 @@ jobs:
 
   publish:
     name: publish nightly
-    needs: [gate, build]
+    needs: [gate, integrity, build]
     if: ${{ needs.gate.outputs.build == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -72,6 +79,8 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Download artifacts
         uses: actions/download-artifact@v8
@@ -143,6 +152,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Download artifacts
         uses: actions/download-artifact@v8
@@ -201,6 +212,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Mark nightly commit
         shell: bash

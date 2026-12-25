@@ -12,6 +12,8 @@ MAINTAINER = "bookshiyi"
 LICENSE_ID = "MIT"
 AUR_PKGNAME = "rundrive-bin"
 AUR_NIGHTLY_PKGNAME = "rundrive-nightly-bin"
+APP_ID = "io.github.bookshiyi.rundrive"
+DESKTOP_FILE = f"{APP_ID}.desktop"
 
 TARGETS = (
     {
@@ -41,6 +43,8 @@ PACKAGE_DEPENDS = {
         "libx11-6",
         "libx11-xcb1",
         "libxcb1",
+        "libxcursor1",
+        "libxi6",
         "libxkbcommon0",
         "libxkbcommon-x11-0",
         "libfontconfig1",
@@ -54,6 +58,8 @@ PACKAGE_DEPENDS = {
         "libX11",
         "libX11-xcb",
         "libxcb",
+        "libXcursor",
+        "libXi",
         "libxkbcommon",
         "libxkbcommon-x11",
         "fontconfig",
@@ -66,6 +72,8 @@ PACKAGE_DEPENDS = {
         "wayland",
         "libx11",
         "libxcb",
+        "libxcursor",
+        "libxi",
         "libxkbcommon",
         "libxkbcommon-x11",
         "fontconfig",
@@ -81,22 +89,20 @@ AUR_OPTDEPENDS = (
 
 TARBALL_FILES = (
     "rundrive",
-    "rundrive.desktop",
+    DESKTOP_FILE,
     "rundrive.png",
     "INSTALL.txt",
     "README.md",
     "LICENSE",
-    "THIRD_PARTY_NOTICES.md",
 )
 
 # (source key, path inside package root, octal mode)
 PACKAGE_LAYOUT = (
     ("binary", "usr/bin/rundrive", 0o755),
-    ("desktop", "usr/share/applications/rundrive.desktop", 0o644),
+    ("desktop", f"usr/share/applications/{DESKTOP_FILE}", 0o644),
     ("icon", "usr/share/icons/hicolor/256x256/apps/rundrive.png", 0o644),
     ("readme", "usr/share/doc/rundrive/README.md", 0o644),
     ("license", "usr/share/doc/rundrive/LICENSE", 0o644),
-    ("notices", "usr/share/doc/rundrive/THIRD_PARTY_NOTICES.md", 0o644),
     ("install", "usr/share/doc/rundrive/INSTALL.txt", 0o644),
 )
 
@@ -110,7 +116,8 @@ def target_for(triple: str) -> dict[str, str]:
 
 USAGE = (
     "usage: metadata.py target-shell <target>\n"
-    "       metadata.py tarball-files [ignored-arg]"
+    "       metadata.py tarball-files [ignored-arg]\n"
+    "       metadata.py desktop-file"
 )
 
 
@@ -140,6 +147,10 @@ def main() -> None:
             sys.exit("usage: metadata.py tarball-files [ignored-arg]")
         for name in TARBALL_FILES:
             print(name)
+    elif command == "desktop-file":
+        if len(args) != 1:
+            sys.exit("usage: metadata.py desktop-file")
+        print(DESKTOP_FILE)
     else:
         sys.exit(f"unknown command: {command}")
 

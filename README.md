@@ -47,7 +47,7 @@ Linux packages (Arch):
 
 ```bash
 sudo pacman -S --needed base-devel pkgconf clang cmake lld fontconfig \
-  wayland libxkbcommon libx11 libxcb libxkbcommon-x11
+  wayland libxkbcommon libx11 libxcb libxkbcommon-x11 libxcursor libxi
 ```
 
 Ubuntu/Debian (the same set CI installs):
@@ -55,7 +55,8 @@ Ubuntu/Debian (the same set CI installs):
 ```bash
 sudo apt install -y build-essential pkg-config clang libclang-dev cmake lld \
   libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev \
-  libx11-xcb-dev libxcb1-dev libfontconfig1-dev libfreetype-dev
+  libx11-xcb-dev libxcb1-dev libxcursor-dev libxi-dev \
+  libfontconfig1-dev libfreetype-dev
 ```
 
 ```bash
@@ -95,11 +96,11 @@ Wayland and X11 are both supported through CPUI):
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| `integrity.yml` | called by CI/release | packaging-script tests, `fmt --check`, CPUI dependency check, `clippy -D warnings`, `doc` with denied warnings, `test --workspace --all-targets` |
+| `integrity.yml` | called by CI/release/nightly | packaging-script tests, `fmt --check`, CPUI dependency check, `clippy -D warnings`, `doc` with denied warnings, `test --workspace --all-targets` |
 | `build.yml` | called by CI/release | Linux x86_64/aarch64 matrix; release builds package every format |
 | `ci.yml` | every branch/PR | integrity and debug builds run in parallel |
 | `release.yml` | `v*` tags | tag/version check + release builds/packaging + checksums + `latest.json` + GitHub Release + stable `rundrive-bin` AUR publish |
-| `nightly.yml` | daily UTC 00:00 schedule / manual | rebuilds main when it has new commits, injects a nightly version, publishes rolling `nightly` Release + `latest.json`, and publishes `rundrive-nightly-bin` to AUR |
+| `nightly.yml` | daily UTC 00:00 schedule / manual | rebuilds main when it has new commits, gates publishing on integrity, injects a nightly version, publishes rolling `nightly` Release + `latest.json`, and publishes `rundrive-nightly-bin` to AUR |
 
 Release artifacts for both architectures:
 
@@ -129,8 +130,9 @@ Nightly builds are rolling pre-releases at the fixed `nightly` tag. They contain
 only the x86_64/aarch64 tar.gz archives used by the in-app updater, `SHA256SUMS`,
 and `latest.json`.
 
-Cut a release by bumping `[workspace.package] version` in `Cargo.toml` and
-pushing a matching tag:
+Cut a release by bumping `[workspace.package] version` in `Cargo.toml`, running
+`cargo update --workspace` to refresh the pinned workspace versions in
+`Cargo.lock`, committing both files, and pushing a matching tag:
 
 ```bash
 git tag v0.1.0
@@ -139,8 +141,8 @@ git push origin v0.1.0
 
 Tarballs are named after the target triple, for example
 `rundrive-x86_64-unknown-linux-gnu.tar.gz`, and contain the binary, a
-`.desktop` file, the application icon, `INSTALL.txt`, `README.md`, `LICENSE`,
-and `THIRD_PARTY_NOTICES.md`. Verify downloads with `SHA256SUMS` or:
+`.desktop` file, the application icon, `INSTALL.txt`, `README.md`, and
+`LICENSE`. Verify downloads with `SHA256SUMS` or:
 
 ```bash
 gh attestation verify rundrive-x86_64-unknown-linux-gnu.tar.gz --repo bookshiyi/rundrive
@@ -151,6 +153,8 @@ The local equivalent of the gating checks:
 ```bash
 python3 -m unittest discover -s .github/packaging/tests -v
 cargo fmt --all --check
+cargo check --workspace --all-targets --locked
+cargo tree -i cpui --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked
 cargo test --workspace --all-targets --locked   # includes the crate-boundary tests
@@ -164,8 +168,9 @@ cargo test --workspace --all-targets --locked   # includes the crate-boundary te
 - Access tokens are kept in memory.
 - Microsoft Graph v1.0 only; no beta endpoints.
 - Logs never include tokens, authorization codes, or pre-authenticated URLs.
+- In-app updates verify the SHA-256 digest from the static GitHub manifest over
+  HTTPS; release signature verification is not integrated yet.
 
 ## License
 
-MIT. See `LICENSE`. Third-party component attribution and license text (including
-CPUI's Apache-2.0 notice) are in `THIRD_PARTY_NOTICES.md`.
+MIT. See `LICENSE`.

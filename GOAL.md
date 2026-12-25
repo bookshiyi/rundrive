@@ -48,7 +48,8 @@ MVP definition of done is recorded in `docs/PROGRESS.md` and `docs/VERIFICATION.
 - 2026-12-14: tray StatusNotifierItem registered; `Activate` kept the process
   alive; DBusMenu `Quit` exited cleanly on Plasma 6 Wayland.
 - 2026-12-14 (historical): automated suite 260 passed, 0 failed, 1 ignored; build succeeds;
-  binary has no X11 library dependency.
+  binary had no X11 library dependency at that time (Wayland-only; superseded
+  by the CPUI migration, which supports Wayland and X11).
 - 2026-12-14: user exercised download, small upload, large upload, create folder,
   restart/session restore, and sign-out; reported no major issues.
 - 2026-12-14: GUI client-id surfaces removed; sidebar menu reduced to My files +

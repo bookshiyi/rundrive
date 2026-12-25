@@ -58,7 +58,7 @@ Arch (CPUI uses both Wayland and X11 on Linux):
 
 ```bash
 sudo pacman -S --needed base-devel pkgconf clang cmake lld fontconfig \
-  wayland libxkbcommon libx11 libxcb libxkbcommon-x11
+  wayland libxkbcommon libx11 libxcb libxkbcommon-x11 libxcursor libxi
 ```
 
 Ubuntu/Debian (the same set CI installs):
@@ -66,11 +66,14 @@ Ubuntu/Debian (the same set CI installs):
 ```bash
 sudo apt install -y build-essential pkg-config clang libclang-dev cmake lld \
   libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev \
-  libx11-xcb-dev libxcb1-dev libfontconfig1-dev libfreetype-dev
+  libx11-xcb-dev libxcb1-dev libxcursor-dev libxi-dev \
+  libfontconfig1-dev libfreetype-dev
 ```
 
-Runtime: no GPU driver is required (CPUI renders on the CPU); `xdg-desktop-portal`
-plus a desktop portal backend (or zenity/kdialog) for file dialogs.
+Runtime: no GPU driver is required (CPUI renders on the CPU); Wayland and X11
+libraries (including `libXcursor` and `libXi`, which winit's X11 backend loads
+dynamically); `xdg-desktop-portal` plus a desktop portal backend (or
+zenity/kdialog) for file dialogs.
 
 ## 3. Why this MVP shape
 
@@ -365,7 +368,7 @@ The pure `UiState` reducer stays framework-independent.
    - completed/cancelled rows can be cleared; failed rows remain retryable.
 
 4. **Settings**
-   - account, theme, about;
+   - account, theme, update channel, updates/update status, release notes, about;
    - sign out;
    - no client-id information is displayed or configurable in the GUI; the
      registration is compiled into the binary.

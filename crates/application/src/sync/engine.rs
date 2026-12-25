@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -30,7 +30,7 @@ pub struct SyncEngine {
     cancel: Arc<Mutex<CancelToken>>,
     running: AtomicBool,
     generation: AtomicU64,
-    signing_out: AtomicBool,
+    signing_out: AtomicUsize,
     gate: Arc<dyn SyncRunGate>,
 }
 
@@ -50,7 +50,7 @@ impl SyncEngine {
             cancel: Arc::new(Mutex::new(CancelToken::new())),
             running: AtomicBool::new(false),
             generation: AtomicU64::new(0),
-            signing_out: AtomicBool::new(false),
+            signing_out: AtomicUsize::new(0),
             gate: Arc::new(NoopGate),
         }
     }
@@ -86,17 +86,28 @@ impl SyncEngine {
     /// cancelled, and the returned guard holds the gate until credentials have
     /// been cleared. Dropping the guard re-opens the engine.
     pub async fn begin_sign_out(&self) -> SyncSignOutGuard<'_> {
-        self.signing_out.store(true, Ordering::Release);
+        // Count overlapping barriers so dropping the first guard cannot reopen
+        // the engine while a second sign-out is still waiting for the gate. The
+        // ticket also decrements if this future is cancelled while waiting.
+        let ticket = SignOutCount::new(&self.signing_out);
         self.cancel();
         let guard = self.gate.acquire().await;
         SyncSignOutGuard {
-            engine: self,
+            _count: ticket,
             _guard: guard,
         }
     }
 
     fn is_stale(&self, token: &CancelToken, generation: u64) -> bool {
         token.is_cancelled() || self.generation.load(Ordering::Acquire) != generation
+    }
+
+    fn ensure_current(&self, token: &CancelToken, generation: u64) -> AppResult<()> {
+        if self.is_stale(token, generation) {
+            Err(AppError::Cancelled)
+        } else {
+            Ok(())
+        }
     }
 
     /// Runs one delta pass followed by one bounded mirror pass.
@@ -125,7 +136,7 @@ impl SyncEngine {
             ));
         }
         let generation = self.generation.load(Ordering::Acquire);
-        let was_signing_out = self.signing_out.load(Ordering::Acquire);
+        let was_signing_out = self.signing_out.load(Ordering::Acquire) > 0;
         if self
             .running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -217,7 +228,8 @@ impl SyncEngine {
             }
             match step {
                 MirrorStep::EnsureDir(dir) => {
-                    self.ensure_dir(&dir, local_root, &mut report).await?;
+                    self.ensure_dir(&dir, local_root, &token, generation, &mut report)
+                        .await?;
                 }
                 MirrorStep::Download(file) => {
                     let row = index.get(&file.id).copied().ok_or_else(|| {
@@ -268,7 +280,8 @@ impl SyncEngine {
                             path: item.path,
                             revision: item.revision,
                         };
-                        self.ensure_dir(&dir, local_root, &mut report).await?;
+                        self.ensure_dir(&dir, local_root, &token, generation, &mut report)
+                            .await?;
                     }
                 },
                 SyncItemKind::File => {
@@ -317,6 +330,7 @@ impl SyncEngine {
         let mut resync_seen: Option<HashSet<ItemId>> = if self.store.resync_pending().await? {
             // A previous rescan was interrupted. Restart it from scratch so the
             // seen set covers the complete drive before reconciling.
+            self.ensure_current(token, generation)?;
             self.store.clear_cursor().await?;
             Some(HashSet::new())
         } else {
@@ -346,10 +360,9 @@ impl SyncEngine {
             }
             match self.gateway.delta(cursor.as_ref(), token).await {
                 Ok(page) => {
-                    if self.is_stale(token, generation) {
-                        return Err(AppError::Cancelled);
-                    }
+                    self.ensure_current(token, generation)?;
                     self.store.apply_page(&page, root_id).await?;
+                    self.ensure_current(token, generation)?;
                     if let Some(seen) = resync_seen.as_mut() {
                         for change in page.changes() {
                             match change {
@@ -373,6 +386,7 @@ impl SyncEngine {
                                 let seen: Vec<ItemId> = seen.into_iter().collect();
                                 report.tombstoned +=
                                     self.store.tombstone_unseen(&seen).await? as usize;
+                                self.ensure_current(token, generation)?;
                                 self.store.finish_resync(delta).await?;
                             } else {
                                 self.store.save_cursor(delta).await?;
@@ -394,6 +408,7 @@ impl SyncEngine {
                     report.resynced = true;
                     seen_cursors.clear();
                     resync_seen = Some(HashSet::new());
+                    self.ensure_current(token, generation)?;
                     self.store.begin_resync().await?;
                 }
                 Err(error) => return Err(error),
@@ -405,14 +420,19 @@ impl SyncEngine {
         &self,
         dir: &PendingDir,
         local_root: &Path,
+        token: &CancelToken,
+        generation: u64,
         report: &mut SyncReport,
     ) -> AppResult<()> {
+        self.ensure_current(token, generation)?;
         let path = join_path(local_root, &dir.path);
         if let Err(error) = self.local.create_dir_all(local_root, &path).await {
+            self.ensure_current(token, generation)?;
             self.store.mark_failed(&dir.id, &error.to_string()).await?;
             report.failed += 1;
             return Ok(());
         }
+        self.ensure_current(token, generation)?;
         if self
             .store
             .mark_dir_ready_if_revision(&dir.id, &dir.revision)
@@ -435,7 +455,9 @@ impl SyncEngine {
         let destination = join_path(local_root, &file.path);
         let parent = destination.parent().unwrap_or(local_root);
 
+        self.ensure_current(token, generation)?;
         if let Err(error) = self.local.create_dir_all(local_root, parent).await {
+            self.ensure_current(token, generation)?;
             self.store.mark_failed(&file.id, &error.to_string()).await?;
             report.failed += 1;
             return Ok(());
@@ -445,15 +467,18 @@ impl SyncEngine {
         // destination missing and the user's file under `.pre-sync-*`. Restore
         // it before retrying so a failed network transfer still leaves the
         // original file at its path.
+        self.ensure_current(token, generation)?;
         if let Err(error) = self
             .restore_crash_backup(file, local_root, &destination)
             .await
         {
+            self.ensure_current(token, generation)?;
             self.store.mark_failed(&file.id, &error.to_string()).await?;
             report.failed += 1;
             return Ok(());
         }
 
+        self.ensure_current(token, generation)?;
         let transfer_id = sync_transfer_id()?;
         let mut sink = match self
             .local
@@ -476,6 +501,7 @@ impl SyncEngine {
             Ok(written) => written,
             Err(AppError::NotFound(_)) => {
                 sink.abort().await;
+                self.ensure_current(token, generation)?;
                 // Retry transient 404s. After a few consecutive misses, tombstone
                 // the row (the local file stays) so a deletion that happened
                 // during a 410 gap cannot retry forever.
@@ -534,8 +560,18 @@ impl SyncEngine {
             return Ok(());
         }
 
-        // Preserve the local copy only after the bytes are in the staging file:
+        // Flush and fsync the staged bytes before touching the destination so a
+        // slow disk flush cannot widen the overwrite race window.
+        if let Err(error) = sink.sync().await {
+            sink.abort().await;
+            self.store.mark_failed(&file.id, &error.to_string()).await?;
+            report.failed += 1;
+            return Ok(());
+        }
+
+        // Preserve the local copy only after the bytes are fsynced in staging:
         // a network failure must not move the user's file aside.
+        self.ensure_current(token, generation)?;
         let backup = match self
             .preserve_local(file, row, local_root, &destination)
             .await
@@ -548,14 +584,29 @@ impl SyncEngine {
                 return Ok(());
             }
         };
+        if self.is_stale(token, generation) {
+            sink.abort().await;
+            self.restore_local_backup(local_root, &destination, backup.as_ref())
+                .await;
+            return Err(AppError::Cancelled);
+        }
 
-        if let Err(error) = sink.finish().await {
+        let committed = match &backup {
+            Some(_) => sink.finish().await,
+            None => sink.finish_new().await,
+        };
+        if let Err(error) = committed {
             sink.abort().await;
             self.restore_local_backup(local_root, &destination, backup.as_ref())
                 .await;
             self.store.mark_failed(&file.id, &error.to_string()).await?;
             report.failed += 1;
             return Ok(());
+        }
+        if self.is_stale(token, generation) {
+            self.rollback_destination(local_root, &destination, backup.as_ref(), "cancel")
+                .await;
+            return Err(AppError::Cancelled);
         }
 
         let committed = match self.local.metadata(local_root, &destination).await {
@@ -634,6 +685,11 @@ impl SyncEngine {
                 return Ok(());
             }
         };
+        if self.is_stale(token, generation) {
+            self.rollback_destination(local_root, &destination, backup.as_ref(), "cancel")
+                .await;
+            return Err(AppError::Cancelled);
+        }
         if self
             .store
             .mark_downloaded_if_revision(
@@ -944,15 +1000,24 @@ struct NoopGuard;
 
 impl SyncRunGuard for NoopGuard {}
 
-pub struct SyncSignOutGuard<'a> {
-    engine: &'a SyncEngine,
-    _guard: Box<dyn SyncRunGuard>,
+struct SignOutCount<'a>(&'a AtomicUsize);
+
+impl<'a> SignOutCount<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
 }
 
-impl Drop for SyncSignOutGuard<'_> {
+impl Drop for SignOutCount<'_> {
     fn drop(&mut self) {
-        self.engine.signing_out.store(false, Ordering::Release);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+pub struct SyncSignOutGuard<'a> {
+    _count: SignOutCount<'a>,
+    _guard: Box<dyn SyncRunGuard>,
 }
 
 struct RunningGuard<'a>(&'a AtomicBool);

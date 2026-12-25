@@ -3481,7 +3481,6 @@ dependencies = [
  "directories",
  "flate2",
  "futures-util",
- "libc",
  "oauth2",
  "oo7",
  "open",

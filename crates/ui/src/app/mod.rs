@@ -206,6 +206,8 @@ pub(crate) struct TestBackend {
     pub(crate) created_folders: Vec<(ItemId, ItemName)>,
     pub(crate) queue_refreshes: usize,
     pub(crate) restore_attempts: usize,
+    pub(crate) folder_refreshes: usize,
+    pub(crate) update_checks: usize,
     next_id: u64,
 }
 
@@ -226,6 +228,7 @@ pub struct RunDriveApp {
     pending_upload_parent: Option<ItemId>,
     pending_file_request: Option<FileDialogRequest>,
     pending_toasts: Vec<ToastSpec>,
+    toast_seq: u64,
     #[cfg(test)]
     test_backend: Option<TestBackend>,
 }
@@ -271,6 +274,7 @@ impl RunDriveApp {
             pending_upload_parent: None,
             pending_file_request: None,
             pending_toasts: Vec::new(),
+            toast_seq: 0,
             #[cfg(test)]
             test_backend: None,
         }
@@ -298,6 +302,7 @@ impl RunDriveApp {
             pending_upload_parent: None,
             pending_file_request: None,
             pending_toasts: Vec::new(),
+            toast_seq: 0,
             #[cfg(test)]
             test_backend: None,
         }
@@ -441,7 +446,6 @@ impl RunDriveApp {
         self.restore();
         self.start_update_check(false);
         self.ensure_tray(&waker);
-        self.show_or_open_main(app);
         true
     }
 
@@ -451,7 +455,9 @@ impl RunDriveApp {
         }
         self.tray_tried = true;
         let Some(icon) = crate::app_icon() else {
-            tracing::warn!("tray unavailable; closing the last window quits");
+            tracing::warn!(
+                "could not decode the app icon; tray unavailable; closing the last window quits"
+            );
             return;
         };
         match Tray::new(crate::APP_ID, &icon) {
@@ -487,10 +493,25 @@ impl RunDriveApp {
     pub(crate) fn on_main_window_reopened(&mut self) {
         if self.state.is_signed_in() {
             self.refresh_queue();
+            if self.state.browser().has_drive() {
+                self.refresh();
+            }
         }
+        self.start_update_check(false);
         if should_retry_restore_on_reopen(self.state.status()) {
             self.restore();
         }
+    }
+
+    /// Drops pending dialog, draft, and toast state that belongs to the
+    /// current window/session.
+    fn clear_transient_state(&mut self) {
+        self.pending_download = None;
+        self.pending_upload_parent = None;
+        self.pending_file_request = None;
+        self.pending_toasts.clear();
+        self.search_response = None;
+        self.new_folder_name.clear();
     }
 
     fn drain_tray_events(&mut self, app: &mut AppControl<'_>) {
@@ -519,6 +540,12 @@ impl RunDriveApp {
     }
 
     fn poll_file_dialogs(&mut self, ui: &mut Ui<'_>) {
+        if !self.state.is_signed_in() {
+            self.pending_download = None;
+            self.pending_upload_parent = None;
+            self.pending_file_request = None;
+            return;
+        }
         if let Some(outcome) = ui.file_dialog_outcome(DOWNLOAD_DIALOG_KEY) {
             let result = super::app::transfers::SaveDialogResult::from_outcome(outcome);
             if let Some(item) = self.pending_download.take() {
@@ -541,7 +568,11 @@ impl RunDriveApp {
 
     fn flush_toasts(&mut self, ui: &mut Ui<'_>) {
         for toast in std::mem::take(&mut self.pending_toasts) {
-            let card = ui.toast(&toast.title).description(&toast.body);
+            self.toast_seq = self.toast_seq.wrapping_add(1);
+            let card = ui
+                .toast(&toast.title)
+                .description(&toast.body)
+                .key(self.toast_seq);
             match toast.tone {
                 ToastTone::Success => {
                     card.success();
@@ -554,6 +585,13 @@ impl RunDriveApp {
     }
 
     fn render_new_folder_dialog(&mut self, ui: &mut Ui<'_>) {
+        if !self.state.is_signed_in() {
+            self.new_folder_name.clear();
+            if ui.is_dialog_open("new-folder") {
+                ui.close_dialog("new-folder");
+            }
+            return;
+        }
         let mut create = false;
         let mut cancel = false;
         ui.dialog("new-folder").title("New folder").children(|ui| {
@@ -620,12 +658,7 @@ impl App for RunDriveApp {
     fn close_requested(&mut self, _window: Window) -> bool {
         // A dialog belongs to the window. If it is closed while a picker is open,
         // drop the pending request so a reopened window is not permanently busy.
-        self.pending_download = None;
-        self.pending_upload_parent = None;
-        self.pending_file_request = None;
-        self.pending_toasts.clear();
-        self.search_response = None;
-        self.new_folder_name.clear();
+        self.clear_transient_state();
         true
     }
 
@@ -709,6 +742,14 @@ mod tests {
             }
         }
         seen.join("\n")
+    }
+
+    fn status_descriptions(harness: &Harness<RunDriveApp>) -> Vec<String> {
+        harness
+            .all(Role::Status)
+            .iter()
+            .filter_map(|element| element.node.description().map(str::to_string))
+            .collect()
     }
 
     /// Every distinct piece of visible text and accessibility name currently drawn.
@@ -1207,6 +1248,7 @@ mod tests {
     #[test]
     fn reopening_a_closed_window_refreshes_the_queue_without_resetting_signed_in() {
         let mut app = RunDriveApp::with_state(signed_in_state()).with_test_backend();
+        app.environment.updates_enabled = true;
         let session_id = app.state().session_id();
         let account = app.state().account().cloned();
         app.on_main_window_reopened();
@@ -1216,6 +1258,8 @@ mod tests {
         let seam = app.test_backend.as_ref().unwrap();
         assert_eq!(seam.queue_refreshes, 1);
         assert_eq!(seam.restore_attempts, 0);
+        assert_eq!(seam.folder_refreshes, 1);
+        assert_eq!(seam.update_checks, 1);
     }
 
     #[test]
@@ -1275,9 +1319,7 @@ mod tests {
         assert!(app.close_requested(cpui::Window::MAIN));
     }
 
-    #[test]
-    fn closing_a_window_clears_pending_dialogs_and_drafts() {
-        let mut app = RunDriveApp::with_state(signed_in_state());
+    fn seed_pending_dialog_state(app: &mut RunDriveApp) {
         app.pending_download = Some(app.state().browser().items()[1].clone());
         app.pending_upload_parent = Some(app.state().browser().items()[0].id().clone());
         app.pending_file_request = Some(FileDialogRequest {
@@ -1286,13 +1328,73 @@ mod tests {
         });
         app.queue_toast("Queued", "Body", ToastTone::Success);
         app.new_folder_name = "draft".to_string();
+    }
 
-        assert!(app.close_requested(cpui::Window::MAIN));
+    fn assert_no_pending_dialog_state(app: &RunDriveApp) {
         assert!(app.pending_download.is_none());
         assert!(app.pending_upload_parent.is_none());
         assert!(app.pending_file_request.is_none());
         assert!(app.pending_toasts.is_empty());
         assert!(app.new_folder_name.is_empty());
+    }
+
+    #[test]
+    fn closing_a_window_clears_pending_dialogs_and_drafts() {
+        let mut app = RunDriveApp::with_state(signed_in_state());
+        seed_pending_dialog_state(&mut app);
+
+        assert!(app.close_requested(cpui::Window::MAIN));
+        assert_no_pending_dialog_state(&app);
+    }
+
+    #[test]
+    fn signing_out_clears_pending_dialogs_and_ignores_late_dialog_failures() {
+        let mut app = RunDriveApp::with_state(signed_in_state()).with_test_backend();
+        seed_pending_dialog_state(&mut app);
+        app.sign_out();
+        assert_no_pending_dialog_state(&app);
+        assert!(app.state().is_signed_in());
+
+        seed_pending_dialog_state(&mut app);
+        app.apply_ui_action(UiAction::SignedOut);
+        assert_no_pending_dialog_state(&app);
+        assert!(!app.state().is_signed_in());
+
+        let item = rundrive_domain::DriveItem::file(
+            rundrive_domain::ItemId::new("i1").unwrap(),
+            rundrive_domain::ItemName::new("report.pdf").unwrap(),
+            1024,
+            chrono::Utc::now(),
+        );
+        app.finish_download_prompt(item, crate::app::transfers::SaveDialogResult::Unavailable);
+        let parent = rundrive_domain::ItemId::new("root-1").unwrap();
+        app.finish_upload_prompt(
+            parent,
+            crate::app::transfers::UploadDialogResult::Unavailable,
+        );
+        assert_eq!(app.state().status(), &SessionStatus::SignedOut);
+        assert!(app.state().message().is_none());
+    }
+
+    #[test]
+    fn signed_in_without_a_drive_disables_browser_actions() {
+        let account = rundrive_domain::Account::new(
+            rundrive_domain::AccountId::new("account-1").unwrap(),
+            "Ada Lovelace".to_string(),
+        )
+        .unwrap();
+        let mut state = UiState::new();
+        state.apply(UiAction::RestoreFinished(Some(account)));
+        assert!(state.is_signed_in());
+        assert!(!state.browser().has_drive());
+        let mut harness = harness(state);
+        harness.frame();
+        for label in ["Refresh", "Upload", "New folder"] {
+            assert!(
+                harness.get(Role::Button, label).node.is_disabled(),
+                "{label} must stay disabled until the drive is loaded"
+            );
+        }
     }
 
     #[test]
@@ -1355,6 +1457,18 @@ mod tests {
         upload_app.prompt_upload();
         assert!(upload_app.pending_file_request.is_some());
         assert!(upload_app.pending_upload_parent.is_some());
+    }
+
+    #[test]
+    fn same_title_toasts_remain_distinct_cards() {
+        let mut app = RunDriveApp::with_state(signed_in_state());
+        app.queue_toast("Upload", "first batch", ToastTone::Success);
+        app.queue_toast("Upload", "second batch", ToastTone::Success);
+        let mut harness = new_harness(app);
+        harness.frame();
+        let descriptions = status_descriptions(&harness);
+        assert!(descriptions.contains(&"first batch".to_string()));
+        assert!(descriptions.contains(&"second batch".to_string()));
     }
 
     #[test]
@@ -1587,10 +1701,9 @@ mod tests {
         let names: Vec<_> = seam.uploads.iter().map(|u| u.name.as_str()).collect();
         assert_eq!(names, vec!["report.pdf", "notes.txt"]);
         assert!(harness.app.pending_upload_parent.is_none());
-        let toast = harness.get(Role::Status, "Upload");
-        assert_eq!(
-            toast.node.description(),
-            Some("2 upload(s) queued, 1 skipped (invalid name).")
+        assert!(
+            status_descriptions(&harness)
+                .contains(&"2 upload(s) queued, 1 skipped (invalid name).".to_string())
         );
 
         // All-invalid batch reports "Nothing uploaded" and queues nothing.
@@ -1618,8 +1731,11 @@ mod tests {
         ));
         harness.frame();
         assert_eq!(harness.app.test_backend.as_ref().unwrap().uploads.len(), 4);
-        let toast = harness.get(Role::Status, "Upload");
-        assert_eq!(toast.node.description(), Some("2 upload(s) queued."));
+        assert!(status_descriptions(&harness).contains(&"2 upload(s) queued.".to_string()));
+        assert!(
+            status_descriptions(&harness).contains(&"Nothing uploaded".to_string())
+                || rendered_text(&harness).contains("Nothing uploaded")
+        );
 
         // Cancelling and unavailable pickers do not enqueue anything.
         let output = harness.click(Role::Button, "Upload");
@@ -1710,7 +1826,6 @@ mod tests {
         assert!(!out.quit);
         harness.frame();
         assert!(harness.find(Role::Dialog, "New folder").is_some());
-        let input = harness.get(Role::TextInput, "Folder name");
         assert_eq!(
             harness.focused().and_then(|e| e.name().map(str::to_string)),
             Some("Folder name".to_string()),
@@ -1721,7 +1836,6 @@ mod tests {
                 .find(Role::Label, "Create a folder in the current folder.")
                 .is_some()
         );
-        assert!(!input.name().unwrap_or_default().is_empty());
 
         harness.click(Role::Button, "Cancel");
         harness.frame();

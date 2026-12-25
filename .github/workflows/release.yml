@@ -23,6 +23,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - run: bash .github/packaging/release/check-version.sh
 
   # 只发布 Linux（Wayland 与 X11 via CPUI）：x86_64 + aarch64。
@@ -47,6 +49,8 @@ jobs:
       # The publish job runs repository scripts (manifest generation and the
       # published-release check), so it needs the checked-out tree.
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Download artifacts
         uses: actions/download-artifact@v8
@@ -119,6 +123,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Download artifacts
         uses: actions/download-artifact@v8

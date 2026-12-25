@@ -2,8 +2,9 @@
 
 Status: MVP shipped; sync engine S0 (read-only mirror) implemented and tested;
 Linux-only packaging, AUR pipeline, nightly builds, and update channels added
-2026-12-19; governance passes through 2026-12-24 and Nightly AUR publishing on
-2026-12-24. **CPUI migration on branch `cpui-migration`**: the UI stack is now
+2026-12-19; governance passes through 2026-12-24, Nightly AUR publishing on
+2026-12-24, and a CPUI migration governance review on 2026-12-25.
+**CPUI migration on branch `cpui-migration`**: the UI stack is now
 CPUI 0.4.3 (Wayland and X11 on Linux; GPUI/GPUI Kit and ksni removed).
 Implementation and automated verification are complete; the live smoke so far
 covers the Wayland window render, tray registration, and D-Bus Quit, while the
@@ -37,13 +38,54 @@ This is the current status. The phase-by-phase TDD/change log is archived in
   aliases and `[patch]`/`[replace]` entries, and forbids residual
   `gpui`/`gpui-kit`/`ksni` anywhere. The retired Wayland-only feature assertion
   is removed (CPUI supports Wayland and X11).
-- Added `THIRD_PARTY_NOTICES.md` with CPUI's Apache-2.0 NOTICE and LICENSE, and
-  shipped it in the Linux tar.gz, deb/rpm/Arch/AppImage layouts, and AUR
-  PKGBUILD. Packaging tests assert the AppImage layout includes
-  `usr/share/doc/rundrive/THIRD_PARTY_NOTICES.md`.
 - Packaging tests pass (`python3 -m unittest discover -s
   .github/packaging/tests -v`). Architecture tests pass (`cargo test -p
   rundrive --test architecture --locked`).
+- Per follow-up request on 2026-12-25, the separate third-party notice file
+  and its packaging references were removed; packages ship `LICENSE` only.
+
+## CPUI migration governance pass (2026-12-25)
+
+Evidence-driven review across UI architecture, core layers, dependencies,
+security/reliability, tests/CI/packaging, and docs. Landed fixes:
+
+- **CPUI lifecycle:** startup uses `cpui::run` so window creation failures
+  propagate instead of leaving a headless process; tray reopen refreshes the
+  queue, reloads the current folder, re-runs the automatic update check, and
+  retries only a failed restore; sign-out/close share transient dialog/draft
+  cleanup and late dialog outcomes cannot move onboarding into `Error`; toolbar
+  actions are disabled until a drive exists; toasts use unique keys; file dialog
+  wildcard outcomes report failure instead of silent cancel; settings edits
+  clear stale save errors; the app icon is decoded once; release notes open
+  detached from the UI thread.
+- **Sync/transfer safety:** sync downloads fsync staging before preserving the
+  local file, re-check cancellation before durable commits, roll back a
+  cancelled post-commit download, and use no-replace hard-link commit when no
+  backup exists; overlapping sign-out barriers are reference-counted; user
+  download partials use `create_new` + `0600` so planted symlinks are refused;
+  the transfer queue pumps queued new-session jobs when a reset task releases
+  its slot; SQLite sidecars/lock file are hardened after WAL setup, and the
+  state lock now uses `std::fs::File::try_lock` (removed `libc` and the only
+  unsafe block).
+- **Trust boundary/ops:** upload-session URLs reject malformed/credentialed
+  values; update manifests require HTTPS, a valid SHA-256 digest, validated
+  asset/notes URLs, and re-validate the exact version on install (signature
+  verification remains a documented gap); config/data/log directories are
+  private (`0700`) with 7-day log retention; XDG failure exits nonzero.
+- **Packaging/release:** packages add the X11 runtime libraries `libXcursor`
+  and `libXi`; the desktop entry is `io.github.bookshiyi.rundrive.desktop` with
+  matching `StartupWMClass`; `check-version.sh` verifies workspace versions in
+  `Cargo.lock`; Nightly publishing is gated on the integrity workflow.
+- **Fitness/tests/docs:** architecture tests added infrastructure dependency
+  allowlists, CPUI-free state/pure-format source checks, CPUI-family pinning,
+  and source scans for retired GPUI/ksni references; added regression tests for
+  overlapping sign-out barriers, cancel-during-hash rollback, reset-slot
+  pumping, partial symlink refusal, contained no-replace commit, private DB
+  sidecars, upload URL validation, update digest/URL validation, sign-out
+  cleanup, reopen refresh/update-check, no-drive toolbar disabling, and
+  settings error clearing; packaging tests cover X11 runtime deps, desktop
+  identity, and lockfile version checks. Docs updated for CPUI/X11 deps,
+  desktop/app identity, sync parent contract, and historical snapshots.
 
 ## CPUI review-fix pass (2026-12-25)
 
@@ -55,8 +97,7 @@ This is the current status. The phase-by-phase TDD/change log is archived in
 - Synced build docs/CI/packaging with CPUI's Wayland+X11 Linux support:
   added `libx11-xcb-dev` to README/PLAN Ubuntu packages, removed
   Wayland-only wording from workflow comments and release notes, and clarified
-  the `THIRD_PARTY_NOTICES.md` paths in `INSTALL.txt` (deb/rpm/Arch under
-  `/usr/share/doc/rundrive/`, AUR under `/usr/share/licenses/$pkgname/`).
+  the Linux package layout paths in `INSTALL.txt`.
 - Updated active status/docs to reflect CPUI implementation complete with
   automated verification passing while the remaining manual GUI checks (real
   portal dialogs, tray Show/reopen, close-with-tray, live theme switch, X11)
@@ -168,19 +209,19 @@ cargo fmt --all -- --check                              # exit 0
 cargo check --workspace --all-targets --locked          # Finished
 cargo clippy --workspace --all-targets --locked -D warnings  # Finished
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked  # Finished
-cargo test --workspace --all-targets --locked           # 477 passed, 0 failed, 1 ignored
-python3 -m unittest discover -s .github/packaging/tests -v  # 31 passed
+cargo test --workspace --all-targets --locked           # 497 passed, 0 failed, 1 ignored
+python3 -m unittest discover -s .github/packaging/tests -v  # 38 passed
 cargo build -p rundrive --locked                        # Finished
 cargo tree -i cpui --locked                             # cpui 0.4.3 present
 ! cargo tree -i gpui --locked                           # gpui gone
 ```
 
-Test breakdown: app 14 (3 unit + 11 architecture), application 114 (9 unit +
-48 sync + 21 queue + 36 use-case), domain 49 (35 unit + 14 integration),
-infrastructure 167 passed + 1 ignored (26 unit + 2 config + 12 filesystem + 52
-graph + 5 loopback + 14 oauth + 10 settings + 5 stores + 6 sync_integration + 11
-sync_local + 24 sync_store), ui 133 (81 unit + 52 reducer); packaging scripts
-31. Total: 477 passed, 0 failed, 1 ignored.
+Test breakdown: app 17 (3 unit + 14 architecture), application 118 (9 unit +
+51 sync + 22 queue + 36 use-case), domain 49 (35 unit + 14 integration),
+infrastructure 176 passed + 1 ignored (29 unit + 3 config + 14 filesystem + 53
+graph + 5 loopback + 14 oauth + 10 settings + 5 stores + 6 sync_integration + 13
+sync_local + 24 sync_store), ui 137 (84 unit + 53 reducer); packaging scripts
+38. Total: 497 passed, 0 failed, 1 ignored.
 
 Linux desktop (Wayland and X11 via CPUI):
 
@@ -251,6 +292,14 @@ keyring daemon via
 - `cargo-deny` (advisories, licenses, duplicate versions) and `cargo-machete`
   (unused dependencies) are not wired into CI. Dependency hygiene is currently
   enforced by review plus the architecture test's explicit allowlists.
+- Governance follow-ups deliberately not taken in the 2026-12-25 pass:
+  release signature verification (only HTTPS + SHA-256 manifest validation is
+  enforced); GitHub Actions are tagged rather than SHA-pinned and runners use
+  `ubuntu-latest`; `self_update` keeps a second `reqwest` major in the graph;
+  the OAuth refresh mutex is still held across network/keyring calls; UI file
+  filtering still runs per frame; a panicking background task can leave a UI
+  status pending; the sync planner/store remain full-snapshot S0 implementations
+  pending a 100k-item benchmark.
 
 ## AppServices API
 
@@ -685,8 +734,10 @@ S0 limitations to address next:
 - No uploads and no local deletion propagation yet.
 - A live-account rehearsal has not been run; all automated tests use fake Graph
   and temporary directories.
-- Sign-out is now guarded by a held `SyncSignOutGuard`; a run started before it
-  is cancelled and cannot apply/commit after the barrier.
+- Sign-out is guarded by a held `SyncSignOutGuard` (reference-counted for
+  overlapping barriers); a run started before it is cancelled and re-checks
+  cancellation before each durable commit, and the gate still waits for the run
+  to leave before credentials are cleared.
 
 ## Sync review passes (2026-12-17)
 

@@ -61,14 +61,37 @@ class MetadataCliTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("usage:", result.stderr)
 
-    def test_third_party_notices_cover_cpui_and_ship_in_packages(self) -> None:
-        notices = (ROOT / "THIRD_PARTY_NOTICES.md").read_text()
-        self.assertIn("CPUI", notices)
-        self.assertIn("Apache License", notices)
-        self.assertIn("DEEIX AI", notices)
-        self.assertIn("THIRD_PARTY_NOTICES.md", metadata.TARBALL_FILES)
-        kinds = {kind for kind, _path, _mode in metadata.PACKAGE_LAYOUT}
-        self.assertIn("notices", kinds)
+    def test_x11_runtime_dependencies_include_xcursor_and_xi(self) -> None:
+        # winit's X11 backend dlopens libXcursor and libXi in addition to the
+        # X11/xcb libraries; these names are an independent curated list so a
+        # metadata edit cannot silently drop them or make the test tautological.
+        required = {
+            "deb": {"libxcursor1", "libxi6", "libx11-6", "libxkbcommon-x11-0"},
+            "rpm": {"libXcursor", "libXi", "libX11", "libxkbcommon-x11"},
+            "archlinux": {"libxcursor", "libxi", "libx11", "libxkbcommon-x11"},
+        }
+        for packager, names in required.items():
+            deps = set(metadata.PACKAGE_DEPENDS[packager])
+            missing = names - deps
+            self.assertFalse(missing, f"{packager} is missing {sorted(missing)}")
+
+    def test_desktop_entry_matches_cpui_app_id(self) -> None:
+        self.assertEqual(metadata.DESKTOP_FILE, f"{metadata.APP_ID}.desktop")
+        self.assertIn(
+            ("desktop", f"usr/share/applications/{metadata.DESKTOP_FILE}", 0o644),
+            metadata.PACKAGE_LAYOUT,
+        )
+        desktop = (
+            ROOT / ".github/packaging/linux" / metadata.DESKTOP_FILE
+        ).read_text()
+        self.assertIn(f"StartupWMClass={metadata.APP_ID}", desktop)
+        self.assertIn("Exec=rundrive", desktop)
+        self.assertIn("Icon=rundrive", desktop)
+        rust = (ROOT / "crates/ui/src/lib.rs").read_text()
+        self.assertIn(f'pub const APP_ID: &str = "{metadata.APP_ID}";', rust)
+        cli = run_script(METADATA_PY, "desktop-file")
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        self.assertEqual(cli.stdout.strip(), metadata.DESKTOP_FILE)
 
 
 class GenPkgbuildTests(unittest.TestCase):
@@ -110,7 +133,12 @@ class GenPkgbuildTests(unittest.TestCase):
             self.assertIn(f"sha256sums_aarch64=('{aarch64_sha}')", pkgbuild)
             self.assertIn('$srcdir/rundrive.png', pkgbuild)
             self.assertIn('$srcdir/LICENSE', pkgbuild)
-            self.assertIn('$srcdir/THIRD_PARTY_NOTICES.md', pkgbuild)
+            self.assertIn(
+                f'$srcdir/{metadata.DESKTOP_FILE}', pkgbuild
+            )
+            self.assertIn(
+                f'$pkgdir/usr/share/applications/{metadata.DESKTOP_FILE}', pkgbuild
+            )
             for dep in metadata.PACKAGE_DEPENDS["archlinux"]:
                 self.assertIn(f"'{dep}'", pkgbuild)
             for opt in metadata.AUR_OPTDEPENDS:
@@ -416,9 +444,8 @@ class PackageScriptTests(unittest.TestCase):
                     "INSTALL.txt",
                     "LICENSE",
                     "README.md",
-                    "THIRD_PARTY_NOTICES.md",
+                    "io.github.bookshiyi.rundrive.desktop",
                     "rundrive",
-                    "rundrive.desktop",
                     "rundrive.png",
                 ],
             )
@@ -506,9 +533,7 @@ class PackageScriptTests(unittest.TestCase):
             config = config_copy.read_text()
             self.assertIn('version: "1.2.3"', config)
             self.assertIn("arch: amd64", config)
-            self.assertIn(
-                "usr/share/doc/rundrive/THIRD_PARTY_NOTICES.md", config
-            )
+            self.assertIn("usr/share/doc/rundrive/LICENSE", config)
             for deps in metadata.PACKAGE_DEPENDS.values():
                 for dep in deps:
                     self.assertIn(f"- {dep}", config)
@@ -518,11 +543,114 @@ class PackageScriptTests(unittest.TestCase):
                 self.assertIn(f"--packager {packager}", log)
             self.assertIn("appimagetool --no-appstream", log)
             self.assertTrue(
-                (
-                    appdir_copy
-                    / "usr/share/doc/rundrive/THIRD_PARTY_NOTICES.md"
-                ).is_file()
+                (appdir_copy / "usr/share/doc/rundrive/LICENSE").is_file()
             )
+
+
+class CheckVersionTests(unittest.TestCase):
+    def make_tree(self, tmp: Path, version: str, lock_version: str | None = None) -> Path:
+        script = tmp / ".github/packaging/release/check-version.sh"
+        script.parent.mkdir(parents=True)
+        shutil.copy2(
+            ROOT / ".github/packaging/release/check-version.sh", script
+        )
+        (tmp / "Cargo.toml").write_text(
+            f'[workspace]\nmembers = []\n\n[workspace.package]\nversion = "{version}"\n'
+        )
+        lock_version = lock_version or version
+        packages = []
+        for name in (
+            "rundrive",
+            "rundrive-application",
+            "rundrive-domain",
+            "rundrive-infrastructure",
+            "rundrive-ui",
+        ):
+            packages.append(
+                f'[[package]]\nname = "{name}"\nversion = "{lock_version}"\n'
+            )
+        (tmp / "Cargo.lock").write_text("\n".join(packages))
+        return script
+
+    def run_script(
+        self, script: Path, tmp: Path, *args: str, tag: str | None = "v1.2.3"
+    ) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        if tag is None:
+            env.pop("GITHUB_REF_NAME", None)
+        else:
+            env["GITHUB_REF_NAME"] = tag
+        return subprocess.run(
+            ["bash", str(script), *args],
+            cwd=tmp,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    def test_matching_tag_version_and_lock_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            script = self.make_tree(tmp_path, "1.2.3")
+            result = self.run_script(script, tmp_path)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            printed = self.run_script(script, tmp_path, "--print", tag=None)
+            self.assertEqual(printed.returncode, 0, printed.stderr)
+            self.assertEqual(printed.stdout.strip(), "1.2.3")
+
+    def test_tag_mismatch_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            script = self.make_tree(tmp_path, "1.2.3")
+            result = self.run_script(script, tmp_path, tag="v1.2.4")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("does not match tag", result.stdout)
+
+    def test_stale_lockfile_version_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            script = self.make_tree(tmp_path, "1.2.3", lock_version="1.2.2")
+            result = self.run_script(script, tmp_path)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Cargo.lock", result.stdout)
+            self.assertIn("1.2.2", result.stdout)
+
+    def test_missing_lockfile_fails_with_actionable_message(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            script = self.make_tree(tmp_path, "1.2.3")
+            (tmp_path / "Cargo.lock").unlink()
+            result = self.run_script(script, tmp_path)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Cargo.lock is missing", result.stdout)
+
+    def test_duplicate_workspace_entry_fails_even_if_one_matches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            script = self.make_tree(tmp_path, "1.2.3")
+            lock = tmp_path / "Cargo.lock"
+            lock.write_text(
+                lock.read_text()
+                + '[[package]]\nname = "rundrive-ui"\nversion = "1.2.3"\n'
+            )
+            result = self.run_script(script, tmp_path)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("rundrive-ui=duplicate", result.stdout)
+
+    def test_missing_workspace_package_in_lockfile_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            script = self.make_tree(tmp_path, "1.2.3")
+            lock = tmp_path / "Cargo.lock"
+            lock.write_text(
+                lock.read_text().replace(
+                    '[[package]]\nname = "rundrive-ui"\nversion = "1.2.3"\n', ""
+                )
+            )
+            result = self.run_script(script, tmp_path)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("rundrive-ui=missing", result.stdout)
 
 
 class NightlyScriptTests(unittest.TestCase):
@@ -577,6 +705,17 @@ class NightlyScriptTests(unittest.TestCase):
         (repo / "Cargo.toml").write_text(
             '[workspace.package]\nversion = "0.1.0"\n'
         )
+        lock = "".join(
+            f'[[package]]\nname = "{name}"\nversion = "0.1.0"\n'
+            for name in (
+                "rundrive",
+                "rundrive-application",
+                "rundrive-domain",
+                "rundrive-infrastructure",
+                "rundrive-ui",
+            )
+        )
+        (repo / "Cargo.lock").write_text(lock)
         subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
         subprocess.run(["git", "config", "user.name", "test"], cwd=repo, check=True)
         subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)

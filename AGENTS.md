@@ -117,7 +117,7 @@ in sync with `docs/cpui-integration.md` and the packaging tests.
 
 ## Code style
 
-- Rust 2024 edition; use the latest stable toolchain (the project pins Rust 1.100+; CPUI 0.4.x requires 1.89+).
+- Rust 2024 edition; use the latest stable toolchain (the workspace declares MSRV Rust 1.100+; CPUI 0.4.x requires 1.89+).
 - `thiserror` for typed errors; avoid `anyhow` in domain/application public APIs.
 - `tracing` for logs; never log tokens or authorization codes.
 - Keep modules small and named by responsibility.

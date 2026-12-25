@@ -9,6 +9,8 @@ Use this after the automated suite passes. The automated tests do not need a Mic
   CPUI falls back to them).
 - A Secret Service provider (GNOME Keyring, KWallet, etc.); RunDrive talks to it
   through `oo7`.
+- On X11, `libXcursor` and `libXi` are required in addition to the X11/xcb
+  libraries because winit's X11 backend loads them dynamically.
 - A personal Microsoft account for the live flow. No Microsoft developer setup
   is required; the public client registration is compiled into the binary.
 

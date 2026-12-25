@@ -478,6 +478,9 @@ impl TransferQueue {
                 state.running = state.running.saturating_sub(1);
                 drop(state);
                 self.emit_changed();
+                // A queued transfer from the new session may now fit into the
+                // slot the old session's task was holding.
+                self.pump();
                 return;
             };
             // Idempotent: a duplicate completion callback must not release a

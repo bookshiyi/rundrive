@@ -25,12 +25,16 @@ impl RunDriveApp {
     }
 
     pub(super) fn load_first_page(&mut self, refresh: bool) {
-        let Some(services) = self.services() else {
-            return;
-        };
         if !self.state.browser().has_drive() {
             return;
         }
+        let Some(services) = self.services() else {
+            #[cfg(test)]
+            if let Some(seam) = &mut self.test_backend {
+                seam.folder_refreshes += 1;
+            }
+            return;
+        };
         let folder_id = self.state.browser().current_folder_id().cloned();
         let generation = self.state.browser().next_generation();
         self.state.apply(UiAction::Browser(if refresh {

@@ -19,11 +19,16 @@ impl RunDriveApp {
     /// traffic does not compete with session restore; automatic failures stay
     /// silent and retry on the next launch.
     pub(crate) fn start_update_check(&mut self, manual: bool) {
+        let can_check = self.state.update().can_check();
         let Some(services) = self.services().filter(|services| services.has_updater()) else {
+            #[cfg(test)]
+            if can_check && let Some(seam) = &mut self.test_backend {
+                seam.update_checks += 1;
+            }
             self.fail_update_check(manual, "Updates are only available in packaged builds.");
             return;
         };
-        if !self.state.update().can_check() {
+        if !can_check {
             return;
         }
         // Never let a development build replace itself unless explicitly asked.

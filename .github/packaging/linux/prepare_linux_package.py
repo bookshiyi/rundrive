@@ -37,11 +37,10 @@ def prepare_nfpm(
 ) -> None:
     source_map = {
         "binary": binary,
-        "desktop": ROOT / ".github/packaging/linux/rundrive.desktop",
+        "desktop": ROOT / f".github/packaging/linux/{metadata.DESKTOP_FILE}",
         "icon": ROOT / ".github/packaging/linux/rundrive.png",
         "readme": ROOT / "README.md",
         "license": ROOT / "LICENSE",
-        "notices": ROOT / "THIRD_PARTY_NOTICES.md",
         "install": ROOT / ".github/packaging/linux/INSTALL.txt",
     }
     root = stage / "pkgroot"
@@ -82,17 +81,16 @@ def prepare_appdir(binary: Path, stage: Path) -> None:
     appdir = stage / "AppDir"
     source_map = {
         "binary": binary,
-        "desktop": ROOT / ".github/packaging/linux/rundrive.desktop",
+        "desktop": ROOT / f".github/packaging/linux/{metadata.DESKTOP_FILE}",
         "icon": ROOT / ".github/packaging/linux/rundrive.png",
         "readme": ROOT / "README.md",
         "license": ROOT / "LICENSE",
-        "notices": ROOT / "THIRD_PARTY_NOTICES.md",
         "install": ROOT / ".github/packaging/linux/INSTALL.txt",
     }
     copy_layout(source_map, appdir)
     shutil.copyfile(
-        ROOT / ".github/packaging/linux/rundrive.desktop",
-        appdir / "rundrive.desktop",
+        ROOT / f".github/packaging/linux/{metadata.DESKTOP_FILE}",
+        appdir / metadata.DESKTOP_FILE,
     )
     shutil.copyfile(
         ROOT / ".github/packaging/linux/rundrive.png",

@@ -8,6 +8,20 @@ fn paths_resolve_rundrive_directories() {
     assert!(paths.logs_dir().ends_with("logs"));
 }
 
+#[cfg(unix)]
+#[test]
+fn ensure_directories_creates_private_directories() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = AppPaths::with_roots(dir.path().join("config"), dir.path().join("data"));
+    paths.ensure_directories().unwrap();
+    for path in [paths.config_dir(), paths.data_dir(), paths.logs_dir()] {
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{} must be private", path.display());
+    }
+}
+
 #[test]
 fn test_roots_keep_logs_under_the_data_directory() {
     let paths = AppPaths::with_roots("/tmp/config".into(), "/tmp/data".into());

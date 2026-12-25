@@ -2,10 +2,10 @@
 
 #![recursion_limit = "1024"]
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use cpui::{Bitmap, Options};
-use rundrive_application::{AppEvent, AppServices};
+use rundrive_application::{AppEvent, AppServices, TaskSpawner};
 
 pub mod app;
 pub mod components;
@@ -14,7 +14,6 @@ pub mod theme;
 pub mod views;
 
 pub use app::{RunDriveApp, UiEnvironment};
-pub use rundrive_application::TaskSpawner;
 pub use state::{
     BrowserAction, BrowserState, FolderStatus, QueueAction, QueueState, Screen, SessionStatus,
     SettingsAction, SettingsState, ThemeChoice, UiAction, UiSessionId, UiState, UpdateAction,
@@ -36,15 +35,20 @@ pub struct UiLaunch {
     pub environment: UiEnvironment,
 }
 
-/// Decodes the embedded RunDrive application icon for the window and tray.
+/// Decodes the embedded RunDrive application icon once for the window and tray.
 pub(crate) fn app_icon() -> Option<Bitmap> {
-    match Bitmap::from_png(include_bytes!("../assets/rundrive.png")) {
-        Ok(bitmap) => Some(bitmap),
-        Err(error) => {
-            tracing::warn!(%error, "could not decode the RunDrive app icon");
-            None
-        }
-    }
+    static APP_ICON: OnceLock<Option<Bitmap>> = OnceLock::new();
+    APP_ICON
+        .get_or_init(
+            || match Bitmap::from_png(include_bytes!("../assets/rundrive.png")) {
+                Ok(bitmap) => Some(bitmap),
+                Err(error) => {
+                    tracing::warn!(%error, "could not decode the RunDrive app icon");
+                    None
+                }
+            },
+        )
+        .clone()
 }
 
 /// Builds the initial CPUI window options (also used when reopening from the tray).
@@ -72,7 +76,7 @@ pub fn run(launch: UiLaunch) -> Result<(), String> {
         launch.events,
         launch.environment,
     );
-    cpui::run_in_background(main_window_options(theme), app).map_err(|error| {
+    cpui::run(main_window_options(theme), app).map_err(|error| {
         tracing::error!(%error, "the CPUI event loop failed");
         error.to_string()
     })

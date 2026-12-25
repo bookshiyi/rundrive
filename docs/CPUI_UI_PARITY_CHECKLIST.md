@@ -1,5 +1,9 @@
 # RunDrive CPUI UI parity checklist (Phase 0B)
 
+> Historical Phase 0B snapshot: the GPUI paths and `crates/app/src/tray.rs`
+> named below were removed by the CPUI migration. See `docs/PROGRESS.md` and
+> `docs/cpui-integration.md` for the current implementation.
+
 Status: reference for Phases 1–4. Sources inspected: `crates/ui/src/{lib.rs,theme.rs}`,
 `crates/ui/src/app/*.rs`, `crates/ui/src/views/*.rs`, `crates/ui/src/components/*.rs`,
 `crates/ui/src/state/*.rs`, `crates/ui/tests/browser_ui_state.rs`,

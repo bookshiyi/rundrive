@@ -18,7 +18,9 @@ impl SaveDialogResult {
             },
             FileDialogOutcome::Cancelled => Self::Cancelled,
             FileDialogOutcome::Unavailable => Self::Unavailable,
-            _ => Self::Cancelled,
+            // A future non-exhaustive CPUI outcome is an unknown dialog failure,
+            // not a user cancellation; report it instead of swallowing it.
+            _ => Self::Unavailable,
         }
     }
 }
@@ -37,7 +39,7 @@ impl UploadDialogResult {
             FileDialogOutcome::Chosen(paths) => Self::Chosen(paths.to_vec()),
             FileDialogOutcome::Cancelled => Self::Cancelled,
             FileDialogOutcome::Unavailable => Self::Unavailable,
-            _ => Self::Cancelled,
+            _ => Self::Unavailable,
         }
     }
 }
@@ -81,6 +83,9 @@ impl RunDriveApp {
     }
 
     pub(crate) fn finish_download_prompt(&mut self, item: DriveItem, result: SaveDialogResult) {
+        if !self.state.is_signed_in() {
+            return;
+        }
         match result {
             SaveDialogResult::Chosen(path) => self.enqueue_download(item, path),
             SaveDialogResult::Cancelled => {}
@@ -156,6 +161,9 @@ impl RunDriveApp {
     }
 
     pub(crate) fn finish_upload_prompt(&mut self, parent_id: ItemId, result: UploadDialogResult) {
+        if !self.state.is_signed_in() {
+            return;
+        }
         match result {
             UploadDialogResult::Chosen(paths) if !paths.is_empty() => {
                 self.enqueue_uploads(paths, parent_id);

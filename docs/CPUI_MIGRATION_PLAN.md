@@ -104,7 +104,8 @@ crates/app
 - `domain` and `application` must not depend on CPUI.
 - `infrastructure` must not depend on CPUI or `rundrive-ui`.
 - `ui` may depend on `rundrive-application`, `rundrive-domain`, `chrono`,
-  `tracing`, `tokio`, `cpui`, `cpui-desktop`; no infrastructure crates.
+  `tracing`, `tokio`, `cpui`, `cpui-desktop`, and `open` (CPUI has no URL
+  opener API); no infrastructure crates.
 - `app` remains the only composition root. CPUI runtime calls live behind a
   small `rundrive_ui` launch entry point so `app` does not need UI framework
   types beyond that entry point (or, if `cpui::Options` is needed there, add
@@ -126,14 +127,14 @@ crates/app
   the CPUI build/package docs); remove Vulkan/GPUI-only requirements if they are
   no longer needed. Verify whether dev headers are required to compile.
 - Keep `xdg-desktop-portal` for file dialogs.
-- Distribution must include CPUI's Apache-2.0 license/NOTICE obligations.
+- Distribution ships the project `LICENSE`; the separate third-party notice
+  file was removed on 2026-12-25 per follow-up request. Review CPUI's
+  Apache-2.0 redistribution/NOTICE obligations before publishing a release.
 
 ## Phase plan and subagent assignments
 
-Subagents must work only in this worktree:
-`/home/bookshiyi/.local/share/opencode/worktree/cdeb42/cpui-migration`.
-Do not modify the main checkout. Read this plan before starting and update
-`docs/PROGRESS.md` with what changed and verified.
+Work happens on the `cpui-migration` branch. Read this plan before starting and
+update `docs/PROGRESS.md` with what changed and verified.
 
 ### Phase 0 — API inventory and parity checklist (parallel, docs only)
 
@@ -232,7 +233,8 @@ Do not modify the main checkout. Read this plan before starting and update
     including X11/xcb/xkbcommon-x11 and Wayland);
   - remove Vulkan dependency if CPUI no longer needs it; update
     `.github/packaging/metadata.py` and `test_packaging.py`;
-  - include CPUI license/NOTICE in distribution as required.
+  - keep the project `LICENSE` in distribution (the separate third-party
+    notice file was removed on 2026-12-25 per follow-up request).
 - Update docs:
   - replace `docs/gpui-kit-integration.md` with `docs/cpui-integration.md`
     and remove stale GPUI links;

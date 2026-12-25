@@ -247,6 +247,7 @@ fn render_toolbar(app: &mut RunDriveApp, ui: &mut Ui<'_>) {
         .map(|item| !item.is_folder())
         .unwrap_or(false);
     let signed_in = app.state().is_signed_in();
+    let can_browse = signed_in && app.state().browser().has_drive();
     let crumbs = app.state().browser().breadcrumbs();
 
     ui.container(
@@ -277,7 +278,7 @@ fn render_toolbar(app: &mut RunDriveApp, ui: &mut Ui<'_>) {
             .icon_only()
             .tooltip("Refresh")
             .loading(loading)
-            .disabled(!signed_in)
+            .disabled(!can_browse)
             .clicked()
         {
             app.refresh();
@@ -294,7 +295,7 @@ fn render_toolbar(app: &mut RunDriveApp, ui: &mut Ui<'_>) {
         if ui
             .button("Upload")
             .icon(IconName::Upload)
-            .disabled(!signed_in)
+            .disabled(!can_browse)
             .clicked()
         {
             app.prompt_upload();
@@ -302,7 +303,7 @@ fn render_toolbar(app: &mut RunDriveApp, ui: &mut Ui<'_>) {
         let new_folder = ui
             .button("New folder")
             .icon(IconName::FolderPlus)
-            .disabled(!signed_in)
+            .disabled(!can_browse)
             .clicked();
         if new_folder {
             app.open_new_folder_dialog(ui);

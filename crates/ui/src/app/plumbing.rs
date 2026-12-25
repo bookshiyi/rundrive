@@ -48,6 +48,10 @@ impl RunDriveApp {
             UiAction::RestoreFinished(Some(_)) | UiAction::SignInFinished(_)
         );
         let update_installed = matches!(&action, UiAction::Update(UpdateAction::Installed));
+        let signed_out = matches!(
+            &action,
+            UiAction::SignedOut | UiAction::SignedOutWithError(_)
+        );
         let saved_channel = match &action {
             UiAction::Settings(SettingsAction::SaveSucceeded { update_channel, .. }) => {
                 Some(*update_channel)
@@ -80,6 +84,9 @@ impl RunDriveApp {
         };
 
         self.state.apply(action);
+        if signed_out {
+            self.clear_transient_state();
+        }
 
         if session_ready {
             // A reopened window (or a restored session) must show transfers that

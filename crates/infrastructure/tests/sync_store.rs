@@ -525,6 +525,19 @@ async fn the_state_file_and_its_directory_are_private() {
         & 0o777;
     assert_eq!(file_mode, 0o600);
     assert_eq!(dir_mode, 0o700);
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
+        if sidecar.exists() {
+            let mode = std::fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{} must be private", sidecar.display());
+        }
+    }
+    let lock_mode = std::fs::metadata(path.with_extension("lock"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(lock_mode, 0o600);
 }
 
 #[tokio::test]

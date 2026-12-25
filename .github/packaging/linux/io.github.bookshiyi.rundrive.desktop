@@ -9,4 +9,4 @@ Terminal=false
 Categories=Network;
 Keywords=OneDrive;cloud;files;browse;
 StartupNotify=true
-StartupWMClass=RunDrive
+StartupWMClass=io.github.bookshiyi.rundrive

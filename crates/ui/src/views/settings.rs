@@ -214,7 +214,7 @@ pub fn render(app: &mut RunDriveApp, ui: &mut Ui<'_>) {
                         }
                         if let Some(url) = info.notes_url().map(str::to_string)
                             && ui.button("View release notes").small().clicked()
-                            && let Err(error) = open::that(&url)
+                            && let Err(error) = open::that_detached(&url)
                         {
                             open_error =
                                 Some(format!("Could not open the release notes: {error}"));

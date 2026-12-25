@@ -138,10 +138,12 @@ impl SettingsState {
             }
             SettingsAction::ThemeChanged(theme) => {
                 self.theme = theme;
+                self.save_error = None;
                 self.note = None;
             }
             SettingsAction::UpdateChannelChanged(update_channel) => {
                 self.update_channel = update_channel;
+                self.save_error = None;
                 self.note = None;
             }
             SettingsAction::SaveRequested => {

@@ -157,7 +157,22 @@ pub trait Clock: Send + Sync {
 #[async_trait]
 pub trait DownloadSink: Send {
     async fn write_chunk(&mut self, chunk: &[u8]) -> AppResult<()>;
+    /// Flushes and fsyncs the staged bytes without moving them into place.
+    ///
+    /// The sync engine calls this before preserving an existing local file so
+    /// a slow disk flush cannot widen the window in which a concurrently
+    /// created destination could be overwritten.
+    async fn sync(&mut self) -> AppResult<()> {
+        Ok(())
+    }
     async fn finish(&mut self) -> AppResult<()>;
+    /// Commits the staged bytes only when the destination does not exist yet.
+    ///
+    /// Sinks that cannot do a no-replace commit fall back to `finish`; the sync
+    /// engine verifies absence before calling this.
+    async fn finish_new(&mut self) -> AppResult<()> {
+        self.finish().await
+    }
     async fn abort(&mut self);
 }
 

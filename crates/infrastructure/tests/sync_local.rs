@@ -42,6 +42,52 @@ async fn a_sink_commits_an_atomic_destination() {
 }
 
 #[tokio::test]
+async fn finish_new_refuses_to_replace_a_file_created_during_the_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("a.txt");
+    let files = LocalFiles::new();
+    let transfer_id = TransferId::new("sync-1").unwrap();
+
+    let mut sink = files
+        .create_sink(dir.path(), &target, &transfer_id)
+        .await
+        .unwrap();
+    sink.write_chunk(b"remote").await.unwrap();
+    tokio::fs::write(&target, b"local newcomer").await.unwrap();
+    let error = sink
+        .finish_new()
+        .await
+        .expect_err("finish_new must not replace a concurrently created file");
+    assert!(matches!(error, AppError::Conflict(_)), "{error}");
+    assert_eq!(tokio::fs::read(&target).await.unwrap(), b"local newcomer");
+    assert!(
+        files
+            .metadata(dir.path(), &dir.path().join("a.txt.sync-1.partial"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_second_finish_on_a_committed_sink_keeps_its_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("a.txt");
+    let files = LocalFiles::new();
+    let transfer_id = TransferId::new("sync-1").unwrap();
+    let mut sink = files
+        .create_sink(dir.path(), &target, &transfer_id)
+        .await
+        .unwrap();
+    sink.write_chunk(b"committed").await.unwrap();
+    sink.finish_new().await.unwrap();
+    assert!(sink.finish_new().await.is_err());
+    assert_eq!(tokio::fs::read(&target).await.unwrap(), b"committed");
+    sink.abort().await;
+    assert_eq!(tokio::fs::read(&target).await.unwrap(), b"committed");
+}
+
+#[tokio::test]
 async fn rename_and_mtime_are_applied_to_the_destination() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source.txt");

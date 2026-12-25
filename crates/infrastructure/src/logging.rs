@@ -10,6 +10,9 @@ pub enum LoggingError {
     #[error("could not create the log directory: {0}")]
     Directory(String),
 
+    #[error("could not open the log file: {0}")]
+    Appender(String),
+
     #[error("could not initialise tracing: {0}")]
     Init(String),
 }
@@ -26,7 +29,18 @@ pub struct LoggingGuard {
 pub fn init(logs_dir: &Path, verbose: bool) -> Result<LoggingGuard, LoggingError> {
     std::fs::create_dir_all(logs_dir)
         .map_err(|error| LoggingError::Directory(error.to_string()))?;
-    let file_appender = tracing_appender::rolling::daily(logs_dir, "rundrive.log");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(logs_dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| LoggingError::Directory(error.to_string()))?;
+    }
+    let file_appender = tracing_appender::rolling::RollingFileAppender::builder()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("rundrive.log")
+        .max_log_files(7)
+        .build(logs_dir)
+        .map_err(|error| LoggingError::Appender(error.to_string()))?;
     let (non_blocking, file_guard) = tracing_appender::non_blocking(file_appender);
 
     let default_filter = if verbose {

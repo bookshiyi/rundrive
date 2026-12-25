@@ -86,10 +86,11 @@ jobs:
             clang libclang-dev cmake pkg-config lld
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev
             libx11-dev libx11-xcb-dev libxcb1-dev
+            libxcursor-dev libxi-dev
             libfontconfig1-dev libfreetype-dev
             squashfs-tools
           # 换了 Ubuntu 大版本或包列表就递增。
-          version: 3.0
+          version: 4.0
 
       # 普通 CI 用 debug（不带 --target，复用原生 target 缓存）；
       # 发布构建用 release + 显式 target。

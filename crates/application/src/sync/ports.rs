@@ -85,9 +85,10 @@ pub trait SyncStateStore: Send + Sync {
 
     /// Applies one delta page transactionally.
     ///
-    /// `root_id` is the configured drive root. A non-root item whose
+    /// `root_id` is the configured drive root. A new non-root item whose
     /// `parentReference` is missing stays an orphan (`parent_id = NULL`) and is
-    /// reported by the planner; it is never guessed into the root.
+    /// reported by the planner; it is never guessed into the root. An update
+    /// whose delta entry omits the parent keeps the stored parent.
     async fn apply_page(&self, page: &DeltaPage, root_id: &ItemId) -> AppResult<()>;
 
     /// Tombstones live rows whose ids were not returned by a complete rescan.

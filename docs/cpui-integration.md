@@ -84,13 +84,16 @@ The probe compiled on Arch Linux with `pkg-config`, `wayland-client` 1.26.0,
     dialog reports `FileDialogOutcome::Unavailable`.
   - Desktop appearance/text settings use the portal on Wayland and XSETTINGS on
     X11.
-  - The existing `.github/packaging/metadata.py` runtime deps (libwayland,
-    libx11, libx11-xcb, libxcb, libxkbcommon, libxkbcommon-x11, fontconfig,
-    freetype, xdg-desktop-portal) are aligned with CPUI's observed needs.
+  - The `.github/packaging/metadata.py` runtime deps (libwayland, libx11,
+    libx11-xcb, libxcb, libXcursor, libXi, libxkbcommon, libxkbcommon-x11,
+    fontconfig, freetype, xdg-desktop-portal) cover CPUI/winit's observed needs:
+    winit's X11 backend also dlopens `libXcursor.so.1` and `libXi.so.6`.
     `xdg-desktop-portal-gtk` / `-kde` remain optdepends.
 - Licenses: `cpui`, `cpui-desktop`, `cpui-notify` are Apache-2.0.
-  `cpui-test` is Apache-2.0 AND OFL-1.1 (test fonts only). Distribution needs
-  the CPUI Apache-2.0 LICENSE/NOTICE obligations.
+  `cpui-test` is Apache-2.0 AND OFL-1.1 (test fonts only). Packages currently
+  ship the project `LICENSE` only; the separate third-party notice file was
+  removed on 2026-12-25 per follow-up request, so CPUI's Apache-2.0
+  redistribution/NOTICE obligations should be reviewed before release.
 
 ### zbus / async runtime interaction [V from probe graph and current workspace]
 

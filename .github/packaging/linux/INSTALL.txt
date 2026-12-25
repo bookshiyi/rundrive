@@ -13,12 +13,13 @@ Prefer your distribution package when one is provided:
     or install `rundrive-bin` from the AUR.
   * AppImage: `chmod +x rundrive-<version>-<arch>.AppImage` and run it
     (on systems without FUSE2 use `APPIMAGE_EXTRACT_AND_RUN=1 ./rundrive-*.AppImage`).
-    The AppImage relies on the host Wayland/X11/fontconfig/portal stack.
+    The AppImage relies on the host Wayland/X11 (including Xcursor/Xi)/
+    fontconfig/portal stack.
 
 Portable tar.gz install
 -----------------------
   install -Dm755 rundrive ~/.local/bin/rundrive
-  install -Dm644 rundrive.desktop ~/.local/share/applications/rundrive.desktop
+  install -Dm644 io.github.bookshiyi.rundrive.desktop ~/.local/share/applications/io.github.bookshiyi.rundrive.desktop
   install -Dm644 rundrive.png ~/.local/share/icons/hicolor/256x256/apps/rundrive.png
   update-desktop-database ~/.local/share/applications 2>/dev/null || true
   gtk-update-icon-cache ~/.local/share/icons/hicolor 2>/dev/null || true
@@ -30,21 +31,10 @@ Then launch "RunDrive" from your application launcher, or run:
 Requirements
 ------------
   * A Linux desktop on Wayland or X11 (GNOME, KDE Plasma, Sway, X11 WM, ...)
-  * libxkbcommon, libxkbcommon-x11, X11/xcb libraries, Wayland libraries and fontconfig
+  * Wayland client and X11/xcb/xkbcommon/fontconfig libraries; winit's X11
+    backend also loads libXcursor and libXi dynamically
   * xdg-desktop-portal plus a desktop portal backend (native file dialogs; zenity or kdialog also work)
   * Secret Service (gnome-keyring, KWallet, or the desktop secret portal)
-
-Third-party notices
--------------------
-  * RunDrive bundles CPUI (cpui, cpui-desktop), licensed under the Apache
-    License 2.0. Its attribution and license text are in
-    THIRD_PARTY_NOTICES.md:
-      - deb/rpm/Arch packages: /usr/share/doc/rundrive/THIRD_PARTY_NOTICES.md
-      - AUR packages (rundrive-bin / rundrive-nightly-bin):
-        /usr/share/licenses/$pkgname/THIRD_PARTY_NOTICES.md
-      - portable tar.gz: THIRD_PARTY_NOTICES.md next to the binary
-      - AppImage: usr/share/doc/rundrive/THIRD_PARTY_NOTICES.md inside the
-        image
 
 Where files go
 --------------

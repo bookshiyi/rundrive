@@ -122,6 +122,7 @@ impl RunDriveApp {
     }
 
     pub(crate) fn sign_out(&mut self) {
+        self.clear_transient_state();
         let Some(services) = self.services() else {
             return;
         };

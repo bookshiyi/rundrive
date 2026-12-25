@@ -31,7 +31,7 @@ fn main() {
         Ok(paths) => paths,
         Err(error) => {
             eprintln!("RunDrive cannot resolve its XDG directories: {error}");
-            return;
+            std::process::exit(1);
         }
     };
     let _logging_guard = match rundrive_infrastructure::logging::init(paths.logs_dir(), false) {
@@ -49,7 +49,7 @@ fn main() {
         Ok(runtime) => Arc::new(runtime),
         Err(error) => {
             eprintln!("RunDrive could not start its background runtime: {error}");
-            return;
+            std::process::exit(1);
         }
     };
 
@@ -63,7 +63,7 @@ fn main() {
         Err(error) => {
             tracing::error!(%error, "could not build application services");
             eprintln!("RunDrive could not start: {error}");
-            return;
+            std::process::exit(1);
         }
     };
 
