@@ -166,13 +166,9 @@ pub trait DownloadSink: Send {
         Ok(())
     }
     async fn finish(&mut self) -> AppResult<()>;
-    /// Commits the staged bytes only when the destination does not exist yet.
-    ///
-    /// Sinks that cannot do a no-replace commit fall back to `finish`; the sync
-    /// engine verifies absence before calling this.
-    async fn finish_new(&mut self) -> AppResult<()> {
-        self.finish().await
-    }
+    /// Commits the staged bytes only when the destination does not exist yet,
+    /// returning `AppError::Conflict` if a file appeared during the download.
+    async fn finish_new(&mut self) -> AppResult<()>;
     async fn abort(&mut self);
 }
 

@@ -5,16 +5,8 @@ use async_trait::async_trait;
 use cap_std::fs::{Dir, OpenOptions};
 use rundrive_application::{AppResult, DownloadSink};
 use rundrive_domain::{AppError, LocalPath, TransferId};
-use tokio::io::AsyncWriteExt;
-use tokio::io::BufWriter;
 
-enum SinkState {
-    Open(BufWriter<tokio::fs::File>),
-    /// `finish` is awaiting fsync/rename; Drop must still clean the partial.
-    Closing,
-    Committed,
-    Aborted,
-}
+use crate::fs::staged::StagedWriter;
 
 /// A staging file created and renamed beneath a capability directory.
 ///
@@ -25,7 +17,7 @@ pub struct ContainedPartialFile {
     dir: Arc<Dir>,
     partial: PathBuf,
     destination: PathBuf,
-    state: SinkState,
+    writer: StagedWriter,
 }
 
 impl ContainedPartialFile {
@@ -35,9 +27,7 @@ impl ContainedPartialFile {
         destination: &Path,
         transfer_id: &TransferId,
     ) -> AppResult<Self> {
-        let relative = destination
-            .strip_prefix(root)
-            .map_err(|_| AppError::Protocol("a sync path escaped the local root".to_string()))?;
+        let relative = crate::fs::relative_path(root, destination)?;
         let parent = relative.parent().unwrap_or(Path::new("."));
         let parent = if parent.as_os_str().is_empty() {
             Path::new(".")
@@ -66,33 +56,12 @@ impl ContainedPartialFile {
         let file = dir.open_with(&partial, &options).map_err(|error| {
             AppError::Io(format!("could not create {}: {error}", partial.display()))
         })?;
-        let file = tokio::fs::File::from_std(file.into_std());
         Ok(Self {
             dir,
             partial,
             destination: relative.to_path_buf(),
-            state: SinkState::Open(BufWriter::new(file)),
+            writer: StagedWriter::new(file.into_std()),
         })
-    }
-}
-
-impl ContainedPartialFile {
-    async fn flush_staged(&mut self) -> AppResult<()> {
-        let mut writer = match std::mem::replace(&mut self.state, SinkState::Closing) {
-            SinkState::Open(writer) => writer,
-            other => {
-                self.state = other;
-                return Err(AppError::Io(
-                    "sync download target is already closed".to_string(),
-                ));
-            }
-        };
-        let flushed = match writer.flush().await {
-            Ok(()) => writer.get_ref().sync_all().await,
-            Err(error) => Err(error),
-        };
-        drop(writer);
-        flushed.map_err(|error| AppError::Io(error.to_string()))
     }
 
     fn sync_committed_parent(&self) {
@@ -109,129 +78,98 @@ impl ContainedPartialFile {
     fn record_commit_result(&mut self, result: AppResult<()>) -> AppResult<()> {
         if result.is_ok() {
             self.sync_committed_parent();
-            self.state = SinkState::Committed;
+            self.writer.mark_committed();
         } else {
-            self.state = SinkState::Aborted;
+            self.writer.mark_aborted();
             let _ = self.dir.remove_file(&self.partial);
         }
         result
+    }
+
+    async fn commit(&mut self, replace: bool) -> AppResult<()> {
+        let writer = self.writer.take_for_commit()?;
+        let flushed = StagedWriter::flush_writer(writer).await;
+        let result = match flushed {
+            Ok(()) => {
+                reject_symlink_parent_components(&self.dir, &self.destination).and_then(|()| {
+                    if replace {
+                        self.dir
+                            .rename(&self.partial, &self.dir, &self.destination)
+                            .map_err(|error| {
+                                AppError::Io(format!(
+                                    "could not commit {}: {error}",
+                                    self.destination.display()
+                                ))
+                            })
+                    } else {
+                        // A hard link creates the destination atomically and fails
+                        // with AlreadyExists if a local file appeared after the
+                        // engine's check, so that file is never silently replaced.
+                        self.dir
+                            .hard_link(&self.partial, &self.dir, &self.destination)
+                            .map_err(|error| {
+                                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                                    AppError::Conflict(format!(
+                                        "{} appeared while syncing",
+                                        self.destination.display()
+                                    ))
+                                } else {
+                                    AppError::Io(format!(
+                                        "could not commit {}: {error}",
+                                        self.destination.display()
+                                    ))
+                                }
+                            })?;
+                        if let Err(error) = self.dir.remove_file(&self.partial)
+                            && error.kind() != std::io::ErrorKind::NotFound
+                        {
+                            tracing::warn!(
+                                path = %self.partial.display(),
+                                error = %error,
+                                "could not remove the staged sync file after linking it into place"
+                            );
+                        }
+                        Ok(())
+                    }
+                })
+            }
+            Err(error) => Err(error),
+        };
+        self.record_commit_result(result)
     }
 }
 
 #[async_trait]
 impl DownloadSink for ContainedPartialFile {
     async fn write_chunk(&mut self, chunk: &[u8]) -> AppResult<()> {
-        let SinkState::Open(writer) = &mut self.state else {
-            return Err(AppError::Io(
-                "sync download target is already closed".to_string(),
-            ));
-        };
-        writer
-            .write_all(chunk)
-            .await
-            .map_err(|error| AppError::Io(error.to_string()))
+        self.writer.write_chunk(chunk).await
     }
 
     async fn sync(&mut self) -> AppResult<()> {
-        let SinkState::Open(writer) = &mut self.state else {
-            return Err(AppError::Io(
-                "sync download target is already closed".to_string(),
-            ));
-        };
-        writer
-            .flush()
-            .await
-            .map_err(|error| AppError::Io(error.to_string()))?;
-        writer
-            .get_ref()
-            .sync_all()
-            .await
-            .map_err(|error| AppError::Io(error.to_string()))
+        self.writer.sync().await
     }
 
     async fn finish(&mut self) -> AppResult<()> {
-        if !matches!(self.state, SinkState::Open(_) | SinkState::Closing) {
-            return Err(AppError::Io(
-                "sync download target is already closed".to_string(),
-            ));
-        }
-        let flushed = self.flush_staged().await;
-        let result = match flushed {
-            Ok(()) => {
-                reject_symlink_parent_components(&self.dir, &self.destination).and_then(|()| {
-                    self.dir
-                        .rename(&self.partial, &self.dir, &self.destination)
-                        .map_err(|error| {
-                            AppError::Io(format!(
-                                "could not commit {}: {error}",
-                                self.destination.display()
-                            ))
-                        })
-                })
-            }
-            Err(error) => Err(error),
-        };
-        self.record_commit_result(result)
+        self.commit(true).await
     }
 
     async fn finish_new(&mut self) -> AppResult<()> {
-        if !matches!(self.state, SinkState::Open(_) | SinkState::Closing) {
-            return Err(AppError::Io(
-                "sync download target is already closed".to_string(),
-            ));
-        }
-        let flushed = self.flush_staged().await;
-        let result = match flushed {
-            Ok(()) => {
-                reject_symlink_parent_components(&self.dir, &self.destination).and_then(|()| {
-                    // A hard link creates the destination atomically and fails
-                    // with AlreadyExists if a local file appeared after the
-                    // engine's check, so that file is never silently replaced.
-                    self.dir
-                        .hard_link(&self.partial, &self.dir, &self.destination)
-                        .map_err(|error| {
-                            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                                AppError::Conflict(format!(
-                                    "{} appeared while syncing",
-                                    self.destination.display()
-                                ))
-                            } else {
-                                AppError::Io(format!(
-                                    "could not commit {}: {error}",
-                                    self.destination.display()
-                                ))
-                            }
-                        })?;
-                    if let Err(error) = self.dir.remove_file(&self.partial)
-                        && error.kind() != std::io::ErrorKind::NotFound
-                    {
-                        tracing::warn!(
-                            path = %self.partial.display(),
-                            error = %error,
-                            "could not remove the staged sync file after linking it into place"
-                        );
-                    }
-                    Ok(())
-                })
-            }
-            Err(error) => Err(error),
-        };
-        self.record_commit_result(result)
+        self.commit(false).await
     }
 
     async fn abort(&mut self) {
-        if !matches!(self.state, SinkState::Open(_) | SinkState::Closing) {
+        if !self.writer.is_active() {
             return;
         }
-        self.state = SinkState::Aborted;
+        self.writer.mark_aborted();
         let _ = self.dir.remove_file(&self.partial);
     }
 }
 
 impl Drop for ContainedPartialFile {
     fn drop(&mut self) {
-        if matches!(self.state, SinkState::Open(_) | SinkState::Closing) {
-            self.state = SinkState::Aborted;
+        if self.writer.is_active() {
+            self.writer.mark_aborted();
             let _ = self.dir.remove_file(&self.partial);
         }
     }

@@ -28,7 +28,7 @@ It is deliberately narrower than the research survey in
 crates/domain/src/sync.rs
     DeltaToken, ContentHash, RemoteVersion, RemoteItem, RemoteChange,
     DeltaPage, SyncItemKind, SyncItem, PendingDir, PendingFile,
-    MirrorStep, plan_mirror, relative_path, revision, backup_name
+    MirrorStep, plan_mirror, path_key, revision, backup_name, backup_key
 
 crates/application/src/sync/mod.rs
     pub mod engine;
@@ -36,7 +36,7 @@ crates/application/src/sync/mod.rs
     pub mod ports;
 
 crates/application/src/sync/ports.rs
-    SyncGateway, SyncStateStore, SyncLocalStore
+    SyncGateway, SyncStateStore, SyncLocalStore, SyncRunGate
 
 crates/application/src/sync/engine.rs
     SyncEngine, SyncReport, run_once
@@ -50,8 +50,8 @@ crates/infrastructure/src/sync/store.rs
 crates/infrastructure/src/sync/gate.rs
     TokioRunGate
 
-crates/infrastructure/src/fs/contained.rs
-    ContainedPartialFile (cap-std Dir staging/rename)
+crates/infrastructure/src/fs/{contained,partial,staged}.rs
+    ContainedPartialFile / PartialFile sharing StagedWriter
 
 crates/infrastructure/src/local_files.rs
     LocalFiles implements SyncLocalStore with cap-std Dir handles
@@ -133,8 +133,9 @@ A folder is pending when `deleted = false`, `kind = Folder`, and
 
 ### 3.3 Safety helpers
 
-- `relative_path(id, root, items)` walks parent ids, detects cycles/orphans and
-  returns the validated name segments below the root. It never uses a remote
+- Path derivation walks parent ids, detects cycles/orphans, and returns the
+  validated name segments below the root during planning (`relative_path` is a
+  test-only reference wrapper for the same algorithm). It never uses a remote
   `path` string.
 - `backup_name(name, kind, timestamp, attempt)` returns
   `<name>.pre-sync-<YYYYMMDDHHMMSS>` (or `.pre-sync-dir-...`), never
@@ -182,9 +183,10 @@ CREATE INDEX items_pending_dirs
 `meta` keys: `delta_link`, `account_id`, `root_id`, `local_root` (the canonical
 sync root), and an optional `resync_pending` marker. The schema version is
 stored in `PRAGMA user_version` (v1→v2 adds `downloaded_path`, v2→v3 adds
-`downloaded_local_hash`, v3→v4 adds `not_found_count`, v4→v5 removes the
-unused `hash`/`ctag` columns from fresh databases). Every migration also
-ensures `meta`/`items`/indexes exist. The first run binds the database to one
+`downloaded_local_hash`, v3→v4 adds `not_found_count`; v5 fresh schemas omit
+the legacy `hash`/`ctag` columns, while existing v4 tables may keep them and
+they are ignored). Every supported schema version idempotently ensures
+`meta`/`items`/columns/indexes exist, including a database claiming v5. The first run binds the database to one
 account, one root, and one canonical local root; a different account, root, or
 local root clears the items and cursor (local files are untouched) and forces a
 full rescan.
@@ -213,7 +215,7 @@ Rules:
 Path derivation:
 
 S0 loads the complete `items` snapshot and derives each path in Rust with
-`relative_path` + `path_key`. This keeps one tested algorithm and avoids SQL
+parent-chain resolution + `path_key`. This keeps one tested algorithm and avoids SQL
 string building. It is O(items) per run; measure it at 100k items before S1 and
 move to a recursive CTE or a materialized path only if the profile requires it.
 
@@ -274,7 +276,7 @@ Properties:
 - A failed download is recorded in `last_error` and retried on the next run.
   The cursor is already saved, so the retry is driven by the pending row.
 - A remote deletion in S0 only sets `deleted = 1`; the local file stays.
-- If `relative_path` fails (cycle, orphan, invalid name), the row is marked with
+- If path derivation fails (cycle, orphan, invalid name), the row is marked with
   an error and skipped; it is never given an unsafe path.
 
 ### 5.1 Overwrite protection
@@ -369,7 +371,11 @@ full enumeration; that is the conservative path.
 ```rust
 #[async_trait]
 pub trait SyncGateway: Send + Sync {
-    async fn delta(&self, cursor: Option<&DeltaToken>) -> AppResult<DeltaPage>;
+    async fn delta(
+        &self,
+        cursor: Option<&DeltaToken>,
+        cancel: &CancelToken,
+    ) -> AppResult<DeltaPage>;
     async fn download_item(
         &self,
         item_id: &ItemId,
@@ -496,7 +502,7 @@ correctly and preserves the local file/backup.
 | domain | `DeltaToken` redaction; revision precedence; path cycles/orphans; backup naming; `plan_mirror` ordering |
 | application | fake gateway + in-memory store + tempdir: first sync, incremental, deletion stays local, 410 rescan, cursor after pages, failed download retry, local backup, short body rejected, folder rename, single-flight, local-delete repair, bounded 404 retry/tombstone, repeated cursor, post-commit size mismatch, failed-commit restore, sign-out gate |
 | Graph | wiremock: first delta, nextLink, deltaLink, 410→ResyncRequired, untrusted host/userinfo/path, deleted facet, missing name/id, QuickXorHash mapping, HTTP-date Retry-After |
-| SQLite | migration (v0/v1/v2/v3/v4→v5), upsert preserves the downloaded baseline and parent COALESCE, tombstone, resync marker, orphan parent, oversized-size skip, corrupt-row skip, private file/dir modes, conditional mark, bounded 404 counter |
+| SQLite | migration (v0/v1/v2/v3/v4→v5 plus a v5 database with missing tables), upsert preserves the downloaded baseline and parent COALESCE, tombstone, resync marker, orphan parent, oversized-size skip, corrupt-row skip, private file/dir modes, conditional mark/failure, bounded 404 counter |
 | local | cap-std tempdir: create dirs, contained partial commit, backup rename, set mtime, symlink detection/escape, nofollow mtime |
 | app | services wire without a live account |
 
@@ -530,8 +536,8 @@ tokens, URLs, or file contents.
     and forces a full rescan; the local files remain.
 16. A non-empty root without the `.rundrive-sync:root` marker is refused.
 17. A numeric-string delta size is accepted.
-18. `cargo test --workspace` and `cargo clippy --workspace --all-targets -D warnings`
-    pass.
+18. `cargo test --workspace --all-targets --locked` and
+    `cargo clippy --workspace --all-targets --locked -- -D warnings` pass.
 
 ## 12. Open questions
 

@@ -327,6 +327,24 @@ impl SyncStateStore for MemoryStore {
         }
         Ok(())
     }
+
+    async fn mark_failed_if_revision(
+        &self,
+        id: &ItemId,
+        expected: &str,
+        error: &str,
+    ) -> AppResult<bool> {
+        let error: String = error.chars().take(300).collect();
+        let mut items = self.items.lock().unwrap();
+        let Some(row) = items.get_mut(id) else {
+            return Ok(false);
+        };
+        if row.revision != expected || row.deleted {
+            return Ok(false);
+        }
+        row.last_error = Some(error);
+        Ok(true)
+    }
 }
 
 #[derive(Default)]
@@ -455,6 +473,19 @@ impl DownloadSink for FileSink {
         tokio::fs::write(&self.destination, &self.bytes)
             .await
             .map_err(|error| AppError::Io(error.to_string()))
+    }
+
+    async fn finish_new(&mut self) -> AppResult<()> {
+        if tokio::fs::try_exists(&self.destination)
+            .await
+            .unwrap_or(false)
+        {
+            return Err(AppError::Conflict(format!(
+                "{} appeared while syncing",
+                self.destination.display()
+            )));
+        }
+        self.finish().await
     }
 
     async fn abort(&mut self) {
@@ -2135,16 +2166,24 @@ async fn a_hash_failure_restores_the_local_backup() {
 
 #[tokio::test]
 async fn the_home_directory_is_refused() {
-    let Some(home) = std::env::var_os("HOME") else {
-        return;
-    };
-    let (engine, gateway, _store, _dir) = harness();
+    let (engine, gateway, _store, _local, home) = harness_with_local();
+    let engine = engine.with_home_dir(home.path());
     let error = engine
-        .run_once(&account(), &item_id("root"), Path::new(&home))
+        .run_once(&account(), &item_id("root"), home.path())
         .await
         .unwrap_err();
     assert!(matches!(error, AppError::Configuration(_)), "{error}");
     assert!(gateway.calls().is_empty());
+    assert!(
+        tokio::fs::read_dir(home.path())
+            .await
+            .unwrap()
+            .next_entry()
+            .await
+            .unwrap()
+            .is_none(),
+        "the home directory must not be touched"
+    );
 }
 
 #[tokio::test]
@@ -2407,6 +2446,49 @@ async fn an_unrelated_prefixed_sibling_is_not_treated_as_a_crash_backup() {
     assert_eq!(report.downloaded, 1);
     assert_eq!(tokio::fs::read(&unrelated).await.unwrap(), b"user notes");
     assert_eq!(tokio::fs::read(&destination).await.unwrap(), b"hi");
+}
+
+#[tokio::test]
+async fn an_existing_backup_collision_uses_the_next_attempt_suffix() {
+    let (engine, gateway, _store, dir) = harness();
+    gateway.push_page(tree_page());
+    gateway.set_content(item_id("a"), b"hi");
+    engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+
+    let destination = dir.path().join("docs/a.txt");
+    tokio::fs::write(&destination, b"local edit").await.unwrap();
+    let existing = dir.path().join("docs/a.txt.pre-sync-19700101000000");
+    tokio::fs::write(&existing, b"older backup").await.unwrap();
+
+    gateway.push_page(page(
+        vec![RemoteChange::Upsert(file(
+            "a",
+            Some("docs"),
+            "a.txt",
+            "c2",
+            2,
+        ))],
+        "2",
+    ));
+    gateway.set_content(item_id("a"), b"v2");
+    let report = engine
+        .run_once(&account(), &item_id("root"), dir.path())
+        .await
+        .unwrap();
+
+    assert_eq!(report.downloaded, 1);
+    assert_eq!(report.backed_up, 1);
+    assert_eq!(tokio::fs::read(&existing).await.unwrap(), b"older backup");
+    assert_eq!(
+        tokio::fs::read(dir.path().join("docs/a.txt.pre-sync-19700101000000-2"))
+            .await
+            .unwrap(),
+        b"local edit"
+    );
+    assert_eq!(tokio::fs::read(&destination).await.unwrap(), b"v2");
 }
 
 #[tokio::test]

@@ -10,95 +10,92 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$root"
 
-version="$(
-    awk '
-        /^\[workspace\.package\]/ { in_section = 1; next }
-        /^\[/ { in_section = 0 }
-        in_section && /^version[[:space:]]*=/ {
-            sub(/^version[[:space:]]*=[[:space:]]*"/, "")
-            sub(/".*$/, "")
-            print
-            exit
-        }
-    ' Cargo.toml
-)"
+python3 - "$root" "$@" <<'PY'
+from __future__ import annotations
 
-if [ -z "$version" ]; then
-    echo "::error::could not read [workspace.package] version from Cargo.toml"
-    exit 1
-fi
+import os
+import re
+import sys
+import tomllib
+from pathlib import Path
 
-if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    echo "::error::Cargo.toml version ($version) must be a plain X.Y.Z release version"
-    exit 1
-fi
 
-# Cargo.lock pins the workspace crate versions too; a --locked release build
-# fails if the lockfile was not refreshed after bumping Cargo.toml.
-if [ ! -r Cargo.lock ]; then
-    echo "::error::Cargo.lock is missing or unreadable; run cargo update --workspace and commit Cargo.lock"
-    exit 1
-fi
-if ! lock_errors="$(
-    awk -v expected="$version" '
-        function check() {
-            if (name in wanted) {
-                if (name in seen) {
-                    dup[name] = 1
-                }
-                seen[name] = 1
-                if (ver == expected) {
-                    good[name] = 1
-                } else {
-                    bad[name] = ver
-                }
-            }
-        }
-        BEGIN {
-            count = split("rundrive rundrive-domain rundrive-application rundrive-infrastructure rundrive-ui", names, " ")
-            for (i = 1; i <= count; i++) {
-                wanted[names[i]] = 1
-            }
-        }
-        /^\[\[package\]\]/ { check(); name = ""; ver = ""; next }
-        name == "" && /^name = "/ {
-            name = $0; sub(/^name = "/, "", name); sub(/"$/, "", name)
-        }
-        name != "" && ver == "" && /^version = "/ {
-            ver = $0; sub(/^version = "/, "", ver); sub(/"$/, "", ver)
-        }
-        END {
-            check()
-            failed = 0
-            for (n in wanted) {
-                if ((n in dup) || (n in bad) || !(n in good)) {
-                    if (n in bad) {
-                        printf "%s=%s ", n, (bad[n] == "" ? "missing-version" : bad[n])
-                    } else if (n in dup) {
-                        printf "%s=duplicate ", n
-                    } else {
-                        printf "%s=missing ", n
-                    }
-                    failed = 1
-                }
-            }
-            exit failed
-        }
-    ' Cargo.lock
-)"; then
-    echo "::error::Cargo.lock workspace versions do not match Cargo.toml ($version); run cargo update --workspace and commit Cargo.lock: $lock_errors"
-    exit 1
-fi
+def fail(message: str) -> "NoReturn":
+    print(f"::error::{message}")
+    raise SystemExit(1)
 
-if [ "${1:-}" = "--print" ]; then
-    echo "$version"
-    exit 0
-fi
 
-tag="${GITHUB_REF_NAME:?GITHUB_REF_NAME is required}"
-if [ "${tag#v}" != "$version" ]; then
-    echo "::error::Cargo.toml version ($version) does not match tag ($tag)"
-    exit 1
-fi
+root = Path(sys.argv[1])
+args = sys.argv[2:]
 
-echo "version $version matches tag $tag"
+try:
+    workspace = tomllib.loads((root / "Cargo.toml").read_text())
+except (OSError, tomllib.TOMLDecodeError) as error:
+    fail(f"could not read Cargo.toml: {error}")
+
+version = workspace.get("workspace", {}).get("package", {}).get("version")
+if not isinstance(version, str) or not version:
+    fail("could not read [workspace.package] version from Cargo.toml")
+if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+    fail(f"Cargo.toml version ({version}) must be a plain X.Y.Z release version")
+
+names: list[str] = []
+for member in workspace.get("workspace", {}).get("members", []):
+    manifest = root / member / "Cargo.toml"
+    if not manifest.is_file():
+        fail(f"workspace member {member} has no Cargo.toml")
+    try:
+        name = tomllib.loads(manifest.read_text()).get("package", {}).get("name")
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        fail(f"could not read {member}/Cargo.toml: {error}")
+    if not isinstance(name, str) or not name:
+        fail(f"workspace member {member} has no package.name")
+    names.append(name)
+if not names:
+    fail("[workspace] members must list the workspace crates")
+
+lock_path = root / "Cargo.lock"
+if not lock_path.is_file():
+    fail(
+        "Cargo.lock is missing or unreadable; run cargo update --workspace and commit Cargo.lock"
+    )
+try:
+    lock = tomllib.loads(lock_path.read_text())
+except (OSError, tomllib.TOMLDecodeError) as error:
+    fail(f"Cargo.lock is not valid TOML: {error}")
+
+wanted = set(names)
+found: dict[str, list[str]] = {}
+for package in lock.get("package", []):
+    name = package.get("name")
+    if name in wanted:
+        found.setdefault(name, []).append(package.get("version", ""))
+
+errors: list[str] = []
+for name in names:
+    versions = found.get(name, [])
+    if not versions:
+        errors.append(f"{name}=missing")
+    elif len(versions) > 1:
+        errors.append(f"{name}=duplicate")
+    elif versions[0] != version:
+        errors.append(f"{name}={versions[0] or 'missing-version'}")
+if errors:
+    fail(
+        f"Cargo.lock workspace versions do not match Cargo.toml ({version}); "
+        f"run cargo update --workspace and commit Cargo.lock: {' '.join(errors)}"
+    )
+
+if args == ["--print"]:
+    print(version)
+    raise SystemExit(0)
+if args:
+    fail("usage: check-version.sh [--print]")
+
+tag = os.environ.get("GITHUB_REF_NAME")
+if not tag:
+    fail("GITHUB_REF_NAME is required")
+if tag.removeprefix("v") != version:
+    fail(f"Cargo.toml version ({version}) does not match tag ({tag})")
+print(f"version {version} matches tag {tag}")
+PY

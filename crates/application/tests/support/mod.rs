@@ -458,6 +458,10 @@ impl DownloadSink for SharedSink {
         Ok(())
     }
 
+    async fn finish_new(&mut self) -> AppResult<()> {
+        self.finish().await
+    }
+
     async fn abort(&mut self) {
         self.0.lock().unwrap().aborted = true;
     }

@@ -29,6 +29,7 @@ tracing-appender.workspace = true
 tiny_http.workspace = true
 open.workspace = true
 url.workspace = true
+httpdate.workspace = true
 futures-util.workspace = true
 thiserror.workspace = true
 self_update.workspace = true

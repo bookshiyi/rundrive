@@ -32,8 +32,9 @@ Project docs:
 - `docs/PLAN.md` — architecture and API plan
 - `docs/SYNC_PLAN.md` — sync engine architecture, safety rules, S0–S3
 - `docs/SYNC_ENGINE_RESEARCH.md` — upstream engine survey and Graph facts
-- `docs/CPUI_MIGRATION_PLAN.md` — active CPUI migration goal, phases, and acceptance criteria
+- `docs/CPUI_MIGRATION_PLAN.md` — completed CPUI migration plan, phases, and remaining manual checks
 - `docs/cpui-integration.md` — CPUI 0.4.x integration notes
+- `docs/microsoft-app-registration.md` — public client registration and `config/app.toml`
 - `docs/VERIFICATION.md` — manual live-account verification checklist
 - `docs/PROGRESS.md` — current status, API, and verification
 - `docs/HISTORY.md` — archived phase/TDD log
@@ -50,7 +51,8 @@ sudo pacman -S --needed base-devel pkgconf clang cmake lld fontconfig \
   wayland libxkbcommon libx11 libxcb libxkbcommon-x11 libxcursor libxi
 ```
 
-Ubuntu/Debian (the same set CI installs):
+Ubuntu/Debian (the same set CI installs; add `squashfs-tools` when building
+the AppImage locally):
 
 ```bash
 sudo apt install -y build-essential pkg-config clang libclang-dev cmake lld \
@@ -85,9 +87,10 @@ a version like `0.1.0-nightly.20261219.42`, which also determines the default
 channel when no preference is saved.
 
 Debug builds disable all update checks (including manual checks) unless
-`RUNDRIVE_UPDATE_DEV=1` is set; that opt-in also accepts
+`RUNDRIVE_UPDATE_DEV=1` is set; that opt-in also accepts the runtime
 `RUNDRIVE_UPDATE_MANIFEST=<url>` for local testing. Release builds ignore the
-manifest override.
+runtime manifest override; a compile-time `RUNDRIVE_UPDATE_MANIFEST` still
+overrides the Stable manifest URL at build time.
 
 ## CI, packaging, and releases
 
@@ -96,8 +99,8 @@ Wayland and X11 are both supported through CPUI):
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| `integrity.yml` | called by CI/release/nightly | packaging-script tests, `fmt --check`, CPUI dependency check, `clippy -D warnings`, `doc` with denied warnings, `test --workspace --all-targets` |
-| `build.yml` | called by CI/release | Linux x86_64/aarch64 matrix; release builds package every format |
+| `integrity.yml` | called by CI/release/nightly | packaging-script tests, `fmt --check`, CPUI dependency check, `clippy -- -D warnings`, `doc` with denied warnings, `test --workspace --all-targets` |
+| `build.yml` | called by CI/release/nightly | Linux x86_64/aarch64 matrix; release builds package every format (Nightly calls it in archives-only mode) |
 | `ci.yml` | every branch/PR | integrity and debug builds run in parallel |
 | `release.yml` | `v*` tags | tag/version check + release builds/packaging + checksums + `latest.json` + GitHub Release + stable `rundrive-bin` AUR publish |
 | `nightly.yml` | daily UTC 00:00 schedule / manual | rebuilds main when it has new commits, gates publishing on integrity, injects a nightly version, publishes rolling `nightly` Release + `latest.json`, and publishes `rundrive-nightly-bin` to AUR |
@@ -127,8 +130,9 @@ the host at publish time. Nightly PKGBUILDs normalize the version for Arch
 sources.
 
 Nightly builds are rolling pre-releases at the fixed `nightly` tag. They contain
-only the x86_64/aarch64 tar.gz archives used by the in-app updater, `SHA256SUMS`,
-and `latest.json`.
+only the versioned x86_64/aarch64 tar.gz archives used by the in-app updater
+(the current version, plus the previous version during the retention grace
+period), `SHA256SUMS`, and `latest.json`.
 
 Cut a release by bumping `[workspace.package] version` in `Cargo.toml`, running
 `cargo update --workspace` to refresh the pinned workspace versions in
@@ -155,6 +159,7 @@ python3 -m unittest discover -s .github/packaging/tests -v
 cargo fmt --all --check
 cargo check --workspace --all-targets --locked
 cargo tree -i cpui --locked
+! cargo tree -i gpui --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked
 cargo test --workspace --all-targets --locked   # includes the crate-boundary tests
@@ -168,6 +173,9 @@ cargo test --workspace --all-targets --locked   # includes the crate-boundary te
 - Access tokens are kept in memory.
 - Microsoft Graph v1.0 only; no beta endpoints.
 - Logs never include tokens, authorization codes, or pre-authenticated URLs.
+  Debug logs for a live check can be enabled with `RUST_LOG` (for example
+  `RUST_LOG=rundrive_application=debug,rundrive_infrastructure=debug`); the log
+  file keeps 7 daily files under the XDG state/`logs` directory.
 - In-app updates verify the SHA-256 digest from the static GitHub manifest over
   HTTPS; release signature verification is not integrated yet.
 

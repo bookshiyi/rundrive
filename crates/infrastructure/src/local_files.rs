@@ -16,6 +16,7 @@ use crate::fs::contained::{
     ContainedPartialFile, reject_symlink_components, reject_symlink_parent_components,
 };
 use crate::fs::partial::PartialFile;
+use crate::fs::relative_path;
 
 /// Local filesystem implementation of `LocalFileStore` and `SyncLocalStore`.
 ///
@@ -32,7 +33,13 @@ impl LocalFiles {
     }
 
     async fn root_dir(&self, root: &Path) -> AppResult<Arc<cap_std::fs::Dir>> {
-        if let Some(dir) = self.roots.lock().unwrap().get(root).cloned() {
+        if let Some(dir) = self
+            .roots
+            .lock()
+            .map_err(|_| AppError::Other("the sync root cache lock was poisoned".to_string()))?
+            .get(root)
+            .cloned()
+        {
             return Ok(dir);
         }
         let root_path = root.to_path_buf();
@@ -47,7 +54,10 @@ impl LocalFiles {
                 AppError::Io(format!("could not open {}: {error}", root_path.display()))
             })?,
         );
-        let mut roots = self.roots.lock().unwrap();
+        let mut roots = self
+            .roots
+            .lock()
+            .map_err(|_| AppError::Other("the sync root cache lock was poisoned".to_string()))?;
         Ok(roots
             .entry(root.to_path_buf())
             .or_insert_with(|| dir.clone())
@@ -81,12 +91,13 @@ struct FileSource {
 
 impl FileSource {
     async fn open(path: &Path) -> AppResult<Self> {
-        let metadata = tokio::fs::metadata(path)
-            .await
-            .map_err(|error| AppError::Io(format!("could not stat {}: {error}", path.display())))?;
         let file = tokio::fs::File::open(path)
             .await
             .map_err(|error| AppError::Io(format!("could not open {}: {error}", path.display())))?;
+        let metadata = file
+            .metadata()
+            .await
+            .map_err(|error| AppError::Io(format!("could not stat {}: {error}", path.display())))?;
         Ok(Self {
             file,
             size: metadata.len(),
@@ -193,7 +204,6 @@ impl SyncLocalStore for LocalFiles {
         let path = path.to_path_buf();
         tokio::task::spawn_blocking(move || {
             use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
-            use std::io::Read;
             reject_symlink_components(&dir, &relative)?;
             let mut options = cap_std::fs::OpenOptions::new();
             options.read(true).follow(FollowSymlinks::No);
@@ -204,16 +214,9 @@ impl SyncLocalStore for LocalFiles {
                 })?
                 .into_std();
             let mut hasher = blake3::Hasher::new();
-            let mut buffer = [0u8; 64 * 1024];
-            loop {
-                let read = file.read(&mut buffer).map_err(|error| {
-                    AppError::Io(format!("could not read {}: {error}", path.display()))
-                })?;
-                if read == 0 {
-                    break;
-                }
-                hasher.update(&buffer[..read]);
-            }
+            std::io::copy(&mut file, &mut hasher).map_err(|error| {
+                AppError::Io(format!("could not read {}: {error}", path.display()))
+            })?;
             Ok(hasher.finalize().to_hex().to_string())
         })
         .await
@@ -412,17 +415,6 @@ impl SyncLocalStore for LocalFiles {
         .await
         .map_err(|error| AppError::Io(format!("mtime task failed: {error}")))?
     }
-}
-
-fn relative_path<'a>(root: &Path, path: &'a Path) -> AppResult<&'a Path> {
-    let relative = path
-        .strip_prefix(root)
-        .map_err(|_| AppError::Protocol("a sync path escaped the local root".to_string()))?;
-    Ok(if relative.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        relative
-    })
 }
 
 #[cfg(test)]

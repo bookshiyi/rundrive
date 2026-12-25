@@ -51,6 +51,7 @@ oauth2 = { version = "5.0.0", default-features = false, features = [
     "rustls-tls",
 ] }
 url = "2.5.7"
+httpdate = "1.0.3"
 # Keep oo7 on the same async-std/async-io runtime feature as CPUI's
 # zbus/accesskit stack: enabling oo7's tokio feature alongside it enables both
 # ashpd runtimes and fails to build.
@@ -68,10 +69,9 @@ open = "5.3.2"
 # 应用内更新：只读 GitHub Release 上的 latest.json，不经过 GitHub API。
 # 只校验 manifest 里的 SHA-256 digest；签名尚未接入。
 self_update = { version = "1.4", default-features = false, features = [
-    "reqwest",
+    "ureq",
     "rustls",
     "manifest",
-    "archive-tar",
     "compression-tar-gz",
     "checksums",
 ] }

@@ -39,8 +39,13 @@ Requirements
 Where files go
 --------------
   * Configuration: ~/.config/rundrive/
-  * Logs:          ~/.local/state/rundrive/logs/ (or the XDG state dir)
+  * Data:          ~/.local/share/rundrive/ (account.json, sync-state.sqlite3
+                   plus its lock/WAL sidecars)
+  * Logs:          ~/.local/state/rundrive/logs/ (or the XDG state dir; 7 daily logs)
   * Refresh token: Secret Service only, never on disk in plain text
+
+For debug logs, run with:
+  RUST_LOG=rundrive_application=debug,rundrive_infrastructure=debug rundrive
 
 Security
 --------

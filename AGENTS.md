@@ -4,7 +4,7 @@
 
 RunDrive is a Linux desktop client for a **single personal Microsoft OneDrive account**. Phase 1 (Plan C: remote browser + on-demand upload/download) is shipped. Phase 2 adds an **independent, safe OneDrive sync engine** in this workspace; S0 (read-only mirror) is implemented and tested; the next slice is a minimal UI/trigger (S0.5). The engine must not wrap `rclone` or `abraunegg/onedrive`.
 
-**CPUI migration (branch `cpui-migration`)**: the UI stack has been replaced from GPUI Kit/GPUI with **CPUI 0.4.x**; implementation and automated verification are complete, with remaining manual GUI checks tracked in `docs/CPUI_MIGRATION_PLAN.md`. CPUI's supported Linux targets (Wayland and X11) are used. See `docs/cpui-integration.md` for verified CPUI APIs and gaps.
+**CPUI migration (merged to `main` in PR #10, 2026-12-25)**: the UI stack was replaced from GPUI Kit/GPUI with **CPUI 0.4.x**; implementation and automated verification are complete, with remaining manual GUI checks tracked in `docs/CPUI_MIGRATION_PLAN.md`. CPUI's supported Linux targets (Wayland and X11) are used. See `docs/cpui-integration.md` for verified CPUI APIs and gaps.
 
 Read these first:
 
@@ -12,17 +12,18 @@ Read these first:
 - `docs/PLAN.md` — architecture, stack, API details
 - `docs/SYNC_PLAN.md` — sync engine architecture, state schema, safety rules, S0–S3
 - `docs/SYNC_ENGINE_RESEARCH.md` — upstream projects, licenses, Graph delta/Socket.IO facts
-- `docs/CPUI_MIGRATION_PLAN.md` — active CPUI migration goal, phases, and acceptance criteria
+- `docs/CPUI_MIGRATION_PLAN.md` — completed CPUI migration plan, phases, and remaining manual checks
 - `docs/cpui-integration.md` — verified CPUI 0.4.x bootstrap/components/tray notes (replaces the old GPUI notes)
+- `docs/microsoft-app-registration.md` — public client registration and `config/app.toml`
 - `docs/VERIFICATION.md` — manual Wayland/X11/live-account verification checklist
 - `docs/PROGRESS.md` — current status and next step
 - `docs/HISTORY.md` — archived phase/TDD log (read only when you need history)
 
 ## Non-negotiable stack choices
 
-- UI: **CPUI**, crate `cpui` 0.4.x, plus official optional crates where needed (`cpui-desktop` for tray/window integration, `cpui-test` for tests). GPUI/GPUI Kit and `ksni` are removed on this branch; do not add them back.
+- UI: **CPUI**, crate `cpui` 0.4.x, plus official optional crates where needed (`cpui-desktop` for tray/window integration, `cpui-test` for tests). GPUI/GPUI Kit and `ksni` have been removed; do not add them back.
 - Keep CPUI types inside `crates/ui`; `domain` and `application` stay UI-framework-free, and `infrastructure` never depends on the UI.
-- Linux desktop support follows CPUI's supported backends: both Wayland and X11 are allowed on this migration branch. No Windows/macOS target, no autostart.
+- Linux desktop support follows CPUI's supported backends: both Wayland and X11 are supported. No Windows/macOS target, no autostart.
 - In-app updates use `self_update` plus the static GitHub `latest.json` manifest
   (no GitHub API, no credentials); this is an accepted post-MVP feature.
 - Microsoft Graph **v1.0 only**. Never call beta endpoints.
@@ -153,13 +154,10 @@ If you inherit code without tests, add the missing tests before extending it. A 
 
 ## Security and legal
 
-- App name: RunDrive. Publisher: bookshiyi.
-- Do not use Microsoft/OneDrive logos or imply official affiliation.
-- Description: “RunDrive is a Linux client that works with Microsoft OneDrive.”
-- Store refresh tokens only in the OS keyring/Secret Service.
-- Use least-privilege scopes: `Files.ReadWrite offline_access User.Read`.
-- The sync engine must never log file contents, tokens, authorization codes, or
-  pre-authenticated URLs. Real-account sync tests are opt-in and read-only until
-  the user explicitly approves a write test.
-- Do not copy GPL-3.0 code from upstream OneDrive clients into this MIT project.
-- Do not position the app as a backup/system-data tool.
+Follow the product/legal constraints in `GOAL.md` §Product/legal constraints.
+Key agent rules: app name RunDrive / publisher bookshiyi; no Microsoft/OneDrive
+logos or affiliation; refresh tokens only in OS keyring/Secret Service;
+least-privilege scopes `Files.ReadWrite offline_access User.Read`; never log
+contents, tokens, authorization codes, or pre-authenticated URLs; do not copy
+GPL-2.0/GPL-3.0 code from upstream clients into this MIT project; do not
+position the app as a backup/system-data tool.

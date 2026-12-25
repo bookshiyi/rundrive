@@ -6,6 +6,12 @@ use crate::transfer::TransferId;
 
 const NAME_MAX_CHARS: usize = 255;
 
+/// Returns the longest prefix of `value` that fits in `max_bytes` UTF-8 bytes.
+pub(crate) fn truncate_utf8_to_bytes(value: &str, max_bytes: usize) -> &str {
+    let end = value.floor_char_boundary(max_bytes.min(value.len()));
+    &value[..end]
+}
+
 /// A validated OneDrive item name.
 ///
 /// The same rules are used for uploads and for validating the leaf of a local
@@ -153,14 +159,7 @@ impl LocalPath {
         let suffix = format!(".{id}.partial");
         let max_base = 255usize.saturating_sub(suffix.len()).max(1);
         let base = name.to_string_lossy();
-        let mut cut = 0;
-        for (index, character) in base.char_indices() {
-            if index + character.len_utf8() > max_base {
-                break;
-            }
-            cut = index + character.len_utf8();
-        }
-        let partial = format!("{}{suffix}", &base[..cut]);
+        let partial = format!("{}{suffix}", truncate_utf8_to_bytes(&base, max_base));
         Ok(self.0.with_file_name(partial))
     }
 }

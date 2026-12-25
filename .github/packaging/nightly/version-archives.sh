@@ -15,12 +15,7 @@ if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$ ]]; the
 fi
 
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
-mapfile -t targets < <(python3 -c '
-import sys
-sys.path.insert(0, sys.argv[1])
-import metadata
-print("\n".join(metadata.UPDATE_TARGETS))
-' "$root/.github/packaging")
+mapfile -t targets < <(python3 "$root/.github/packaging/metadata.py" update-targets)
 
 for target in "${targets[@]}"; do
     versioned="$dist/rundrive-${version}-${target}.tar.gz"

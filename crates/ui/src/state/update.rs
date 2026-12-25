@@ -172,7 +172,9 @@ impl UpdateState {
                 };
             }
             UpdateAction::Progress { downloaded, total } => {
-                self.status = UpdateStatus::Downloading { downloaded, total };
+                if matches!(self.status, UpdateStatus::Downloading { .. }) {
+                    self.status = UpdateStatus::Downloading { downloaded, total };
+                }
             }
             UpdateAction::Installed => {
                 self.status = UpdateStatus::Installed;
@@ -191,5 +193,38 @@ impl UpdateState {
                 self.manual = false;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_progress_does_not_replace_a_terminal_install_status() {
+        let mut state = UpdateState::new();
+        state.apply(UpdateAction::InstallStarted);
+        state.apply(UpdateAction::Progress {
+            downloaded: 1,
+            total: Some(4),
+        });
+        state.apply(UpdateAction::InstallFailed("boom".to_string()));
+        state.apply(UpdateAction::Progress {
+            downloaded: 2,
+            total: Some(4),
+        });
+        assert_eq!(
+            state.status(),
+            &UpdateStatus::InstallFailed("boom".to_string())
+        );
+
+        let mut installed = UpdateState::new();
+        installed.apply(UpdateAction::InstallStarted);
+        installed.apply(UpdateAction::Installed);
+        installed.apply(UpdateAction::Progress {
+            downloaded: 4,
+            total: Some(4),
+        });
+        assert_eq!(installed.status(), &UpdateStatus::Installed);
     }
 }

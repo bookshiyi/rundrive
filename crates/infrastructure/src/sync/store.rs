@@ -66,24 +66,12 @@ impl SqliteSyncStore {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
         {
-            std::fs::create_dir_all(parent).map_err(|error| {
+            crate::fs::create_private_dir(parent).map_err(|error| {
                 AppError::Io(format!(
                     "could not create the sync state directory {}: {error}",
                     parent.display()
                 ))
             })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(
-                    |error| {
-                        AppError::Io(format!(
-                            "could not restrict the sync state directory {}: {error}",
-                            parent.display()
-                        ))
-                    },
-                )?;
-            }
         }
         let lock = acquire_lock(path)?;
         let connection = Connection::open(path).map_err(map_sql)?;
@@ -142,7 +130,9 @@ fn harden_database_files(path: &Path) -> AppResult<()> {
         let candidate = if suffix.is_empty() {
             path.to_path_buf()
         } else {
-            std::path::PathBuf::from(format!("{}{suffix}", path.display()))
+            let mut name = path.as_os_str().to_os_string();
+            name.push(suffix);
+            std::path::PathBuf::from(name)
         };
         match std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o600)) {
             Ok(()) => {}
@@ -248,18 +238,16 @@ fn migrate(connection: &mut Connection) -> AppResult<()> {
     let version: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(map_sql)?;
-    if version == SCHEMA_VERSION {
-        return Ok(());
-    }
     if !(0..=SCHEMA_VERSION).contains(&version) {
         return Err(AppError::Configuration(format!(
             "sync state schema version {version} is not supported"
         )));
     }
     let transaction = connection.transaction().map_err(map_sql)?;
-    // Every older version heals to the same schema idempotently: a legacy
+    // Every supported version heals to the same schema idempotently: a legacy
     // database may already contain an `items` table with a stale version and a
-    // missing column, so ensure all columns rather than branching per version.
+    // missing column, and a damaged database may claim the current version
+    // without containing any tables at all.
     transaction.execute_batch(SCHEMA_TABLES).map_err(map_sql)?;
     for (column, declaration) in [
         ("downloaded_revision", "TEXT"),
@@ -745,7 +733,7 @@ impl SyncStateStore for SqliteSyncStore {
 
     async fn mark_failed(&self, id: &ItemId, error: &str) -> AppResult<()> {
         let id = id.as_str().to_string();
-        let error = truncate(error, 300);
+        let error = crate::text::truncate_chars(error, 300);
         self.call(move |connection| {
             connection
                 .execute(
@@ -754,6 +742,28 @@ impl SyncStateStore for SqliteSyncStore {
                 )
                 .map_err(map_sql)?;
             Ok(())
+        })
+        .await
+    }
+
+    async fn mark_failed_if_revision(
+        &self,
+        id: &ItemId,
+        expected: &str,
+        error: &str,
+    ) -> AppResult<bool> {
+        let id = id.as_str().to_string();
+        let expected = expected.to_string();
+        let error = crate::text::truncate_chars(error, 300);
+        self.call(move |connection| {
+            let changed = connection
+                .execute(
+                    "UPDATE items SET last_error = ?3
+                     WHERE cloud_id = ?1 AND revision = ?2 AND deleted = 0",
+                    params![id, expected, error],
+                )
+                .map_err(map_sql)?;
+            Ok(changed == 1)
         })
         .await
     }
@@ -847,25 +857,6 @@ fn parse_mtime(raw: &str) -> AppResult<DateTime<Utc>> {
         .with_timezone(&Utc))
 }
 
-fn truncate(value: &str, max: usize) -> String {
-    if value.chars().count() <= max {
-        value.to_string()
-    } else {
-        value.chars().take(max).collect()
-    }
-}
-
 fn map_sql(error: rusqlite::Error) -> AppError {
     AppError::Io(format!("sync state database error: {error}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn truncate_keeps_at_most_the_limit() {
-        assert_eq!(truncate("abcdef", 3), "abc");
-        assert_eq!(truncate("ab", 3), "ab");
-    }
 }

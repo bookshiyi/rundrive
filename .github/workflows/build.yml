@@ -117,10 +117,8 @@ jobs:
         shell: bash
         env:
           RUNDRIVE_ARCHIVES_ONLY: ${{ inputs.archives_only && '1' || '0' }}
+          RUNDRIVE_BUILD_VERSION: ${{ inputs.version }}
         run: |
-          if [ "$RUNDRIVE_ARCHIVES_ONLY" != "1" ]; then
-            export PATH="$RUNNER_TEMP/tools:$PATH"
-          fi
           bash .github/packaging/linux/package.sh \
             "${{ matrix.target }}" \
             "target/${{ matrix.target }}/release/rundrive"

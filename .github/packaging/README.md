@@ -26,6 +26,18 @@ CI 和发布相关的脚本、静态资源。运行时业务代码不依赖这�
 | `nightly/mark-nightly.sh` | 线上回验成功后写入构建提交标记 |
 | `tests/test_packaging.py` | 打包元数据/清单/PKGBUILD/Nightly/AUR/Tooling 脚本测试 |
 
+## 常用脚本参数与环境变量
+
+| 入口 | 参数 / 环境变量 |
+| --- | --- |
+| `linux/package.sh` | `<target-triple> <binary> [out-dir]`；`RUNDRIVE_ARCHIVES_ONLY=1` 只产 tar.gz；`RUNDRIVE_BUILD_VERSION` 覆盖版本；`SOURCE_DATE_EPOCH` 固定归档时间 |
+| `metadata.py` | `target-shell`、`tarball-files`、`desktop-file`、`update-targets` |
+| `release/check-version.sh` | `<tag>`；读取 workspace 版本并校验 `Cargo.lock` |
+| `release/gen_manifest.py` | `<dist> <version> <tag> <owner/repo>` |
+| `release/verify-url.sh` | `<manifest-url> <expected-version> <expected-tag>` |
+| `aur/gen_pkgbuild.py` | `<dist> <version> <out> [owner/repo]` |
+| `nightly.yml` 手动触发 | 可选输入 `force=true` 跳过“有新提交”检查 |
+
 ## Linux 产物
 
 每次 `v*` Release 为 x86_64 和 aarch64 生成：
@@ -47,10 +59,12 @@ CI 和发布相关的脚本、静态资源。运行时业务代码不依赖这�
 - 每个 `v*` Release 额外上传 `latest.json`；客户端通过
   `https://github.com/bookshiyi/rundrive/releases/latest/download/latest.json`
   检查稳定版更新，不调用 GitHub API，也不需要身份验证。
-- Nightly 使用固定 tag `nightly`（prerelease、不占最新正式版指针），资产
-  每天滚动覆盖；版本号为 `X.Y.Z-nightly.YYYYMMDD.RUN`，清单地址是
+- Nightly 使用固定 tag `nightly`（prerelease、不占最新正式版指针），版本号为
+  `X.Y.Z-nightly.YYYYMMDD.RUN`，资产按版本号命名；每次发布替换旧版本，但保留
+  上一个版本作为宽限期。清单地址是
   `https://github.com/bookshiyi/rundrive/releases/download/nightly/latest.json`。
-  Nightly 只上传两个 tar.gz、`SHA256SUMS` 和 `latest.json`。
+  Nightly 只上传 x86_64/aarch64 两个 tar.gz、`SHA256SUMS` 和 `latest.json`
+  （不发布 deb/rpm/Arch 包或 AppImage）。
 - `gen_manifest.py` 接收 `<dist> <version> <tag> <owner/repo>`，稳定版与
   Nightly 共用同一份清单生成逻辑。
 

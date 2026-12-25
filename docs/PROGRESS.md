@@ -4,8 +4,8 @@ Status: MVP shipped; sync engine S0 (read-only mirror) implemented and tested;
 Linux-only packaging, AUR pipeline, nightly builds, and update channels added
 2026-12-19; governance passes through 2026-12-24, Nightly AUR publishing on
 2026-12-24, and a CPUI migration governance review on 2026-12-25.
-**CPUI migration on branch `cpui-migration`**: the UI stack is now
-CPUI 0.4.3 (Wayland and X11 on Linux; GPUI/GPUI Kit and ksni removed).
+**CPUI migration (merged to `main` in PR #10, 2026-12-25)**: the UI stack is
+now CPUI 0.4.3 (Wayland and X11 on Linux; GPUI/GPUI Kit and ksni removed).
 Implementation and automated verification are complete; the live smoke so far
 covers the Wayland window render, tray registration, and D-Bus Quit, while the
 remaining manual GUI checks are still pending (see
@@ -16,7 +16,7 @@ Last updated: 2026-12-25
 This is the current status. The phase-by-phase TDD/change log is archived in
 `docs/HISTORY.md`.
 
-## Active CPUI migration goal
+## CPUI migration goal (merged; remaining manual GUI checks)
 
 - [x] CPUI migration plan written: `docs/CPUI_MIGRATION_PLAN.md`; AGENTS.md and GOAL.md updated to the CPUI stack
 - [x] Phase 0A: verified CPUI 0.4.3 integration notes (`docs/cpui-integration.md`) — probe compiled and 10 cpui-test tests passed; no URL API, file dialog/tray gaps documented
@@ -26,6 +26,43 @@ This is the current status. The phase-by-phase TDD/change log is archived in
 - [x] Phase 3: CPUI tests, architecture/CI/packaging/docs
 - [x] Phase 4 automated verification (fmt/check/clippy/doc/tests/packaging pass; live smoke recorded for Wayland signed-in shell render, tray SNI registration, and D-Bus Quit exit)
 - [ ] Phase 4 remaining manual GUI checks (real portal save/open/new-folder dialogs, tray Show/reopen, close-with-tray lifecycle, live theme switch, and X11 live checks; dialogs/theme/transfer controls are covered by headless CPUI tests)
+
+## Repository review pass (2026-12-25)
+
+Full-repository audit (docs, architecture, dependencies/packaging/CI, sync/tests)
+with subagents; landed fixes:
+
+- **Sync safety:** the generation check now runs immediately after gate
+  acquisition (before root creation/marker writes) and before every per-item
+  durable failure write through a conditional `mark_failed_if_revision`;
+  `sqlite` migrations heal a database claiming v5 with missing tables.
+- **Duplication/hand-rolled code:** extracted `StagedWriter` + private-file and
+  parent-fsync helpers shared by `PartialFile`/`ContainedPartialFile`;
+  required explicit `DownloadSink::finish_new`; moved UTF-8-safe backup
+  formatting/parsing into domain using `floor_char_boundary`; shared
+  `truncate_chars`, URL validation, private-dir creation, path-containment helper
+  and transfer failure/event helpers; BLAKE3 now uses `std::io::copy`;
+  `Retry-After` HTTP dates use `httpdate`; sync transfer ids use the injected
+  clock plus a sequence; the home directory is injected instead of read from
+  the process environment; loopback parses the callback URL once; local file
+  source opens before stat; UI ignores late update progress after a terminal
+  state; `open::that_detached` is used for browser launch.
+- **Dependencies/packaging:** `self_update` uses its `ureq` backend instead of a
+  second `reqwest` major (dropping `reqwest 0.13` from the build graph) and the
+  redundant `archive-tar` feature; `check-version.sh` now uses `tomllib` and
+  derives workspace member names; `metadata.py` exposes `update-targets` for
+  `version-archives.sh`; Nightly package step receives `RUNDRIVE_BUILD_VERSION`;
+  packaging docs/env table and installed file locations updated.
+- **Docs drift:** updated CPUI migration status (merged PR #10), current test
+  counts, historical banners, sync schema/port/helper descriptions, clippy
+  commands, `open::that_detached`, Nightly asset retention, update override
+  semantics, `RUST_LOG` debug logging, and app-registration config keys.
+- **Tests:** added domain backup-key round-trip, backup collision, conditional
+  failure mark, v5-missing-tables repair, late update-progress, and metadata
+  CLI tests.
+
+Verification for this pass: fmt/check/clippy/doc/tests/packaging all pass;
+502 tests passed, 1 ignored; packaging 39 passed; architecture 14 passed.
 
 ## CPUI Phase 3 support (2026-12-25)
 
@@ -112,8 +149,9 @@ security/reliability, tests/CI/packaging, and docs. Landed fixes:
   hidden selected items under search are not downloadable; blank table clicks
   clear selection; close clears pending toasts; tray reopen refreshes the queue
   and retries only a failed session restore; stale GPUI comments removed.
-- Final local verification: fmt/check/clippy/doc/tests/packaging all pass;
-  477 tests passed, 1 ignored; packaging 31 passed; architecture 11 passed.
+- Checkpoint verification at this pass: fmt/check/clippy/doc/tests/packaging
+  passed; 477 tests passed, 1 ignored; packaging 31 passed; architecture 11
+  passed (superseded by the Verification section below).
 
 ## Checklist
 
@@ -207,21 +245,21 @@ crates/ui/src/components/{files_table,format,state_views}.rs
 ```bash
 cargo fmt --all -- --check                              # exit 0
 cargo check --workspace --all-targets --locked          # Finished
-cargo clippy --workspace --all-targets --locked -D warnings  # Finished
+cargo clippy --workspace --all-targets --locked -- -D warnings  # Finished
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked  # Finished
-cargo test --workspace --all-targets --locked           # 497 passed, 0 failed, 1 ignored
-python3 -m unittest discover -s .github/packaging/tests -v  # 38 passed
+cargo test --workspace --all-targets --locked           # 502 passed, 0 failed, 1 ignored
+python3 -m unittest discover -s .github/packaging/tests -v  # 39 passed
 cargo build -p rundrive --locked                        # Finished
 cargo tree -i cpui --locked                             # cpui 0.4.3 present
 ! cargo tree -i gpui --locked                           # gpui gone
 ```
 
-Test breakdown: app 17 (3 unit + 14 architecture), application 118 (9 unit +
-51 sync + 22 queue + 36 use-case), domain 49 (35 unit + 14 integration),
-infrastructure 176 passed + 1 ignored (29 unit + 3 config + 14 filesystem + 53
+Test breakdown: app 17 (3 unit + 14 architecture), application 119 (9 unit +
+52 sync + 22 queue + 36 use-case), domain 50 (36 unit + 14 integration),
+infrastructure 178 passed + 1 ignored (29 unit + 3 config + 14 filesystem + 53
 graph + 5 loopback + 14 oauth + 10 settings + 5 stores + 6 sync_integration + 13
-sync_local + 24 sync_store), ui 137 (84 unit + 53 reducer); packaging scripts
-38. Total: 497 passed, 0 failed, 1 ignored.
+sync_local + 26 sync_store), ui 138 (85 unit + 53 reducer); packaging scripts
+39. Total: 502 passed, 0 failed, 1 ignored.
 
 Linux desktop (Wayland and X11 via CPUI):
 
@@ -267,8 +305,8 @@ keyring daemon via
 - Search filters loaded pages client-side; it does not query Graph.
 - The CPUI file dialog reports `Unavailable` without an error detail string;
   RunDrive shows a generic "system file dialog is unavailable" banner.
-- CPUI has no URL-opening API, so release notes use the existing `open` crate
-  (`open::that`).
+- CPUI has no URL-opening API, so release notes use `open::that_detached` from
+  the existing `open` crate.
 - The update install path replaces the running binary, so a real packaged-archive
   install remains a manual check. No tag has been pushed, so the release
   workflow (checkout, packaging, manifest, digest verification) has not run
@@ -295,11 +333,15 @@ keyring daemon via
 - Governance follow-ups deliberately not taken in the 2026-12-25 pass:
   release signature verification (only HTTPS + SHA-256 manifest validation is
   enforced); GitHub Actions are tagged rather than SHA-pinned and runners use
-  `ubuntu-latest`; `self_update` keeps a second `reqwest` major in the graph;
-  the OAuth refresh mutex is still held across network/keyring calls; UI file
-  filtering still runs per frame; a panicking background task can leave a UI
-  status pending; the sync planner/store remain full-snapshot S0 implementations
-  pending a 100k-item benchmark.
+  `ubuntu-latest`; the OAuth refresh mutex is still held across
+  network/keyring calls; UI file filtering still runs per frame; a panicking
+  background task can leave a UI status pending; the sync planner/store remain
+  full-snapshot S0 implementations pending a 100k-item benchmark.
+- CPUI is Apache-2.0 and ships a NOTICE file. The separate third-party notice
+  file was removed from packaging on 2026-12-25 by explicit follow-up request;
+  the CPUI redistribution/NOTICE obligation must be resolved before publishing
+  the first tagged release (see `docs/cpui-integration.md` and
+  `docs/CPUI_MIGRATION_PLAN.md`).
 
 ## AppServices API
 
@@ -357,6 +399,12 @@ Session and drive transitions are returned directly by their use cases; there is
 no second event copy. Signing out through `AppServices::sign_out()` is the only
 supported teardown; it cancels and waits for an in-flight sync run.
 
+## Historical change log (2026-12-14 → 2026-12-25)
+
+> Archived snapshots: statements below describe the tree at the time of each
+> pass (including the pre-CPUI GPUI/Wayland-only era). Current status is in the
+> sections above; `docs/HISTORY.md` holds the earlier phase log.
+
 ## Architecture review (2026-12-14 → 15)
 
 The review removed drift, dead code, and defensive fallbacks. Behavior changes
@@ -391,7 +439,8 @@ failure at startup.
   quadratic scan.
 - `GraphClient` validates its base URL once and stores a parsed `Url`; Graph
   error bodies are capped at 4 KiB; OAuth error classification does not match
-  upstream message strings; the update manifest override is debug-only.
+  upstream message strings; the runtime update manifest override is debug-only
+  (a compile-time override is still honored for the Stable manifest).
 - The tray vocabulary lives in `app`; the duplicate UI enum/mapping is gone.
 - `docs/UI_TASKS.md` and `docs/UI_PROGRESS.md` were removed as stale
   duplicates; current status is here, history is in `docs/HISTORY.md`.
@@ -545,8 +594,9 @@ load-more retry, chunk retry, error surfaces, and stricter error classification.
 - Wayland-only CI now asserts `gpui_platform_linux` has `wayland` and no `x11`;
   `x11rb` / `x11-dl` remain absent from the dependency graph.
 - Updated AGENTS, PLAN, gpui-kit integration notes, and VERIFICATION for the
-  new package/feature layout. `cargo fmt --all -- --check`, `cargo check`,
-  `cargo clippy -D warnings`, `cargo doc -D warnings`, all workspace tests
+  new package/feature layout. `cargo fmt --all --check`, `cargo check`,
+  `cargo clippy --workspace --all-targets --locked -- -D warnings`,
+  `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked`, all workspace tests
   (including architecture), the 21 packaging tests, and the Wayland feature
   assertion pass locally.
 
@@ -769,7 +819,8 @@ Independent read-only reviews of S0 found and we fixed:
   `.rundrive-sync:root` marker is required;
 - a numeric-string delta size failed JSON decode — it is accepted; a
   `deleted: false` facet no longer tombstones a live item; each delta item is
-  parsed independently and a non-array top-level `value` is treated as empty;
+  parsed independently (a non-array top-level `value` was later made a
+  protocol error);
 - a successful response body was unbounded and a decode error could echo a
   pre-auth URL — responses are capped at 8 MiB and decoded without the URL;
 - a 404 on a persisted delta cursor could wedge forever — it maps to
@@ -789,8 +840,8 @@ Independent read-only reviews of S0 found and we fixed:
 - `$HOME` was not actually refused and IO used the raw root — canonical root is
   now used for all operations and home/root are refused;
 - sign-out could release the gate before credentials were cleared — a held
-  `SyncSignOutGuard` now covers the whole sign-out and a generation check runs
-  before any FS/DB mutation;
+  `SyncSignOutGuard` now covers the whole sign-out, and a generation check runs
+  before every page commit, download commit, and per-item durable write;
 - repair downloads bypassed `max_steps` and a file replacing a synced folder
   aborted the run — repairs share the step budget and type conflicts are
   per-item failures;

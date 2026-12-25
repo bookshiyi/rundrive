@@ -117,7 +117,8 @@ def target_for(triple: str) -> dict[str, str]:
 USAGE = (
     "usage: metadata.py target-shell <target>\n"
     "       metadata.py tarball-files [ignored-arg]\n"
-    "       metadata.py desktop-file"
+    "       metadata.py desktop-file\n"
+    "       metadata.py update-targets"
 )
 
 
@@ -151,6 +152,11 @@ def main() -> None:
         if len(args) != 1:
             sys.exit("usage: metadata.py desktop-file")
         print(DESKTOP_FILE)
+    elif command == "update-targets":
+        if len(args) != 1:
+            sys.exit("usage: metadata.py update-targets")
+        for target in UPDATE_TARGETS:
+            print(target)
     else:
         sys.exit(f"unknown command: {command}")
 

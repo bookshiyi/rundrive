@@ -513,9 +513,10 @@ pub enum Appearance { #[default] System, Light, Dark }
 - **No `open_url`/`open_uri` API exists in `cpui 0.4.3` or `cpui-desktop 0.4.3`**
   (searched crate sources; CPUI has copy-to-clipboard and drag-out but no URL
   opener). At Phase 0, RunDrive called `cx.open_url(&url)` (GPUI-only; now
-  removed in favor of `open::that`).
+  removed in favor of `open::that_detached`).
 - Fallback: keep using the workspace's existing `open` crate:
-  `open::that(url)` (already used in `crates/infrastructure/src/auth/oauth.rs`;
+  `open::that_detached(url)` (also used in
+  `crates/infrastructure/src/auth/oauth.rs`;
   workspace pins `open = "5.3.2"`, lock has 5.4.5). It shells out to the desktop
   opener (`xdg-open` on Linux). Alternative if avoiding the dep:
   `std::process::Command::new("xdg-open").arg(url).spawn()`. Map errors to the
@@ -1311,11 +1312,11 @@ Probe tests run: 10 passed (`button_and_label_state`,
 
 ---
 
-## 11. RunDrive mapping notes
+## 11. RunDrive mapping notes (Phase 0 guidance; see code for final choices)
 
 | Current RunDrive need | CPUI 0.4.3 mapping | Notes / gaps |
 |---|---|---|
-| `cpui::App` shell / `RunDriveApp` | `impl cpui::App` with `ui(&mut self, &mut Ui)` + `update(&mut self, &mut AppControl)`; startup in first `update`; `close_requested` controls close | `UiState` stays pure; `Ui` drawing functions take `&mut Ui` + state; no GPUI entities/window handles |
+| `cpui::App` shell / `RunDriveApp` | `impl cpui::App` with `ui(&mut self, &mut Ui)` + `update(&mut self, &mut AppControl)`; startup in first `update`; `close_requested` controls close | Implemented with `cpui::run(main_window_options, app)` (main window first) and tray creation in the first `update`. `UiState` stays pure; `Ui` drawing functions take `&mut Ui` + state; no GPUI entities/window handles |
 | Main window launch | `cpui::run_in_background` (tray-first) with `Options::new("RunDrive").size(1120, 760).min_size(..).app_id("io.github.bookshiyi.rundrive").appearance(theme)`; open `Window::MAIN` in first `update` or via tray | If tray unavailable, open main window and use last-window-closed quit; `Options::app_id` shared |
 | Old `crates/app/src/tray.rs` (`ksni`) | `cpui-desktop::{Tray, TrayMenu, TrayItem, TrayEvent}` in `crates/ui` app state; create in `App::update`, keep alive until quit; `Show RunDrive` + separator + `Quit` menu; handle `Clicked` like Show | `Tray::new` fails on no StatusNotifierWatcher (GNOME without AppIndicator extension); log & fallback; `Tray` must stay on UI thread; menu is immutable description, call `set_menu` again if state changes; drop removes icon |
 | Close-window-to-tray / reopen / focus | Default `close_requested -> true`; in `update`, if tray exists don't quit when `app.windows().is_empty()`; tray Show: `focus_window(Window::MAIN)` if `windows().contains(&Window::MAIN)` else `open_window(Window::MAIN, options)`; Quit: `app.quit()` | Avoid `hide_window` for tray (ignored on Wayland after shown). On Wayland `focus_window` asks attention unless activation token; close/reopen works on both Wayland/X11. Per-window focus/scroll is lost on close (state preserved in `RunDriveApp`). |
@@ -1330,7 +1331,7 @@ Probe tests run: 10 passed (`button_and_label_state`,
 | Toasts / in-window notifications | `ui.toast(title).description(...).success()/warning()/danger()/primary()`, `.duration`, `.key`, `.persistent()`, `ui.set_toast_position(ToastPosition::TopRight)` / `ui.set_toast_insets(Edges)`; banners via `ui.alert(...)` | No `cpui-notify` needed (in-window only). Toast stack max 3 visible; reusing key updates/restarts; pointer/focus pauses. For persistent queue/session banners prefer in-layout `ui.alert`/containers; transient confirmations can use toast |
 | Alert confirm dialogs (sign-out/quit/delete if any) | `ui.open_dialog("...")` + `ui.alert_dialog("...", title).description(...).confirm(...).cancel(...).danger().confirmed()`; `ui.dialog_dismissed(...)` for cancel | `.danger()` puts initial focus on Cancel; Escape cancels; confirm closes automatically |
 | Theme settings System/Light/Dark | `ThemeChoice -> cpui::Appearance`; call `ui.set_appearance(...)` (and `Options::appearance(initial)` on startup); `ui.set_themes(Theme::light(), Theme::dark())` only if customizing palette; `ui.theme()` for palette colors | `Appearance::System` follows Linux portal/XSETTINGS automatically; persist existing `ThemeChoice` settings unchanged; `ui.set_theme(t)` overrides both palettes (avoid for 3-way choice) |
-| Release notes "View release notes" URL | No CPUI URL API. Use existing workspace `open` crate: `open::that(&url)` (or `xdg-open` fallback) and report error via toast/banner | GPUI `cx.open_url` was removed in Phase 1; do not add a CPUI dependency for this. Not compiled in probe. |
+| Release notes "View release notes" URL | No CPUI URL API. Use existing workspace `open` crate: `open::that_detached(&url)` and report error via toast/banner | GPUI `cx.open_url` was removed in Phase 1; do not add a CPUI dependency for this. Implemented detached so the UI thread never waits on the launcher. |
 | App/window icon, file/folder/action icons | `Bitmap::from_png(include_bytes!(...))` for app/tray icon; `Options::icon(bitmap)` and `Tray::new(...,&bitmap)`; `IconName::{Folder, FolderOpen, FileText, ...}` for UI; `IconSource::Bitmap` only for custom bitmaps | No runtime SVG loader/custom stroke icon registration; map old GPUI Kit icon names to CPUI names; embed existing `rundrive.png` as PNG/RGBA |
 | Async bridge (`TaskSpawner` -> UI) | Keep Tokio runtime outside CPUI; in `update` capture `app.waker()` (or `ui.waker()`), clone into spawned task; send results over `tokio::sync::mpsc`/channel, call `waker.wake()`; drain in `ui` (and `update` for no-window case), apply pure `UiState` reducer | No Tokio runtime inside CPUI event loop; wake runs `update` then redraws windows. Do not lose actions when window closed: drain/apply in `update` too, or keep receiver on App state and apply even with no window; reopen shows state. |
 | Headless smoke tests (replace 16 GPUI tests) | Replace `#[gpui_kit::test]` with `#[test]` + `cpui_test::Harness::new/with`; test view rendering/labels/roles, button clicks, table row selection/double-click via `Role::Label`/`Role::Row`, text input typing/Enter, dialogs via `Role::Dialog`/Escape, toasts via `Role::Status`; inspect `harness.app` state | Harness does not call `update`/`close_requested`/waker; keep state reducer calls in `ui` or shared helper; test tray/quit policy as plain unit tests; no pixel snapshots required |
@@ -1364,7 +1365,7 @@ reference, so verbs like "currently" refer to the pre-migration tree.
   columns Name/Size/Modified, sort icons, right alignment, folder/file icons
   (`IconName::Folder`/`FileText`), empty/loading/error state helpers.
 - `crates/ui/src/views/settings.rs`: theme buttons -> `ui.set_appearance`
-  (System/Light/Dark); release notes button -> `open::that(url)`; update
+  (System/Light/Dark); release notes button -> `open::that_detached(url)`; update
   progress uses `ui.progress(Some(percent/100))` / `ui.progress(None)`; about
   card retains labels.
 - `crates/ui/src/views/shell.rs` / `files.rs`: banners as `ui.alert`/containers;
