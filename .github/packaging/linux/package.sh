@@ -58,8 +58,10 @@ stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 
 install -m 0755 "$binary" "$stage/rundrive"
+desktop_file="$(python3 .github/packaging/metadata.py desktop-file)" || exit 1
+
 install -m 0644 README.md LICENSE .github/packaging/linux/INSTALL.txt "$stage/"
-install -m 0644 .github/packaging/linux/rundrive.desktop "$stage/"
+install -m 0644 ".github/packaging/linux/${desktop_file}" "$stage/"
 install -m 0644 .github/packaging/linux/rundrive.png "$stage/"
 
 # 只剥离发布副本：本地构建产物不受影响，归档体积能小很多。

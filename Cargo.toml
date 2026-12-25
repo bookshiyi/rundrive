@@ -51,14 +51,14 @@ oauth2 = { version = "5.0.0", default-features = false, features = [
     "rustls-tls",
 ] }
 url = "2.5.7"
-# Keep oo7 on the same async-std/async-io runtime feature as gpui_platform_linux:
-# enabling oo7's tokio feature alongside it enables both ashpd runtimes and fails to build.
+# Keep oo7 on the same async-std/async-io runtime feature as CPUI's
+# zbus/accesskit stack: enabling oo7's tokio feature alongside it enables both
+# ashpd runtimes and fails to build.
 oo7 = { version = "0.7.3", default-features = false, features = [
     "async-std",
     "native_crypto",
 ] }
 directories = "6.0.0"
-ksni = { version = "0.3.9", features = ["blocking"] }
 toml = "1.2.3"
 toml_edit = "0.25.21"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
@@ -81,14 +81,11 @@ flate2 = "1"
 sha2 = "0.11"
 tar = "0.4"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
-libc = "0.2"
 blake3 = "1.8"
 cap-std = "4.0"
 cap-fs-ext = "4.0"
 
-# UI: Longbridge GPUI Kit on the Wayland-only official GPUI engine.
-gpui-kit = { version = "1.1.0", default-features = false, features = [
-    "gpui-pre",
-    "component",
-    "assets",
-] }
+# UI: CPUI 0.4.x with its official desktop (tray/window) and test crates.
+cpui = "0.4.3"
+cpui-desktop = "0.4.3"
+cpui-test = "0.4.3"

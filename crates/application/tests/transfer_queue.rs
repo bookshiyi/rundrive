@@ -739,6 +739,53 @@ async fn sign_out_cancels_running_transfers_without_emitting_failed() {
 }
 
 #[tokio::test]
+async fn an_old_task_releasing_a_reset_slot_starts_a_queued_new_job() {
+    let graph = Arc::new(
+        FakeGraph::new(test_account(), test_drive(), test_item("a", 1))
+            .with_download_chunks(vec![b"x"]),
+    );
+    graph.gate_downloads();
+    let local = Arc::new(FakeLocalFiles::default());
+    let events = Arc::new(FakeEvents::default());
+    let clock = Arc::new(ManualClock::default());
+    let timer = Arc::new(ManualTimer::default());
+    let services = test_services(graph.clone(), local, events.clone(), clock, timer);
+
+    services.enqueue_download(download_request("old", "item-old", 1));
+    wait_for_active(&graph, 1).await;
+    services.sign_out().await.unwrap();
+
+    // The old task still holds one slot, so only two of the three new jobs can
+    // start immediately; the third stays queued.
+    for index in 0..3 {
+        services.enqueue_download(download_request(
+            &format!("new-{index}"),
+            &format!("item-new-{index}"),
+            1,
+        ));
+    }
+    wait_for_active(&graph, 3).await;
+    assert_eq!(graph.download_calls(), 3);
+
+    // Release exactly one permit: the old task was first in line, so it ends
+    // and must hand its slot to the queued new job.
+    graph.release_downloads(1);
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if graph.download_calls() == 4 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("releasing a reset task's slot must pump the queued new job");
+
+    graph.release_downloads(3);
+    graph.release_downloads(3);
+}
+
+#[tokio::test]
 async fn a_new_session_stays_within_the_limit_while_old_tasks_drain() {
     let graph = Arc::new(
         FakeGraph::new(test_account(), test_drive(), test_item("a", 1))

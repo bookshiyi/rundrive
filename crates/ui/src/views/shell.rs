@@ -1,97 +1,63 @@
 //! Main shell: sidebar, toolbar, breadcrumb, content, status bar.
 
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    input::Input,
-    label::Label,
-    sidebar::{Sidebar, SidebarCollapsible, SidebarMenu, SidebarMenuItem, SidebarToggleButton},
-    status_bar::StatusBar,
-    toolbar::Toolbar,
-    v_flex,
-};
-use gpui_kit::{
-    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement, Styled,
-    Window, div, px,
-};
+use cpui::{IconName, Key, Style, Ui};
 
 use crate::app::RunDriveApp;
 use crate::state::Screen;
 
-pub fn render(
-    app: &mut RunDriveApp,
-    window: &mut Window,
-    cx: &mut Context<RunDriveApp>,
-) -> AnyElement {
-    let background = cx.theme().background;
-    let border = cx.theme().border;
-
-    let sidebar = render_sidebar(app, cx);
-    let message = app.state().message().map(str::to_string);
-    let content = match app.state().screen() {
-        Screen::Files => crate::views::files::render(app, window, cx),
-        Screen::Transfers => crate::views::transfers::render(app, cx),
-        Screen::Settings => crate::views::settings::render(app, window, cx),
-    };
-
-    let mut main = v_flex()
-        .flex_1()
-        .min_w_0()
-        .h_full()
-        .border_l_1()
-        .border_color(border)
-        .child(render_toolbar(app, cx));
-    if let Some(message) = message {
-        main = main.child(render_message_banner(&message, cx));
-    }
-    main = main
-        .child(div().flex_1().min_h_0().child(content))
-        .child(render_status_bar(app, cx));
-
-    h_flex()
-        .size_full()
-        .flex_row()
+pub fn render(app: &mut RunDriveApp, ui: &mut Ui<'_>) {
+    let theme = ui.theme();
+    ui.row()
+        .fill()
         .items_stretch()
-        .bg(background)
-        .child(sidebar)
-        .child(main)
-        .into_any_element()
+        .bg(theme.background)
+        .children(|ui| {
+            render_sidebar(app, ui);
+            ui.container(Style::column().fill()).children(|ui| {
+                render_toolbar(app, ui);
+                if let Some(message) = app.state().message().map(str::to_string) {
+                    render_message_banner(app, ui, &message);
+                }
+                let screen = app.state().screen();
+                ui.container(Style::column().fill())
+                    .children(|ui| match screen {
+                        Screen::Files => crate::views::files::render(app, ui),
+                        Screen::Transfers => crate::views::transfers::render(app, ui),
+                        Screen::Settings => crate::views::settings::render(app, ui),
+                    });
+                render_status_bar(app, ui);
+            });
+        });
 }
 
 /// Dismissible banner for session-level messages while signed in.
-fn render_message_banner(message: &str, cx: &mut Context<RunDriveApp>) -> AnyElement {
-    let border = cx.theme().border;
-    let muted = cx.theme().muted_foreground;
-    let entity = cx.entity();
-
-    h_flex()
-        .id("message-banner")
-        .w_full()
+fn render_message_banner(app: &mut RunDriveApp, ui: &mut Ui<'_>, message: &str) {
+    let theme = ui.theme();
+    ui.row()
+        .w_fill()
         .items_center()
-        .gap_2()
-        .px_3()
-        .py_2()
-        .border_b_1()
-        .border_color(border)
-        .child(Label::new(message).flex_1().min_w_0())
-        .child(
-            Button::new("dismiss-message")
+        .gap(8.0)
+        .px(12.0)
+        .py(8.0)
+        .border(1.0, theme.border)
+        .text_color(theme.muted_foreground)
+        .children(|ui| {
+            ui.text(message.to_string()).w_fill();
+            if ui
+                .button("Dismiss message")
                 .ghost()
                 .icon(IconName::Close)
+                .icon_only()
                 .tooltip("Dismiss")
-                .accessibility_label("Dismiss message")
-                .on_click(move |_, _, cx| {
-                    entity.update(cx, |this, cx| this.dismiss_message(cx));
-                }),
-        )
-        .text_color(muted)
-        .into_any_element()
+                .clicked()
+            {
+                app.dismiss_message();
+            }
+        });
 }
 
-fn render_sidebar(app: &mut RunDriveApp, cx: &mut Context<RunDriveApp>) -> AnyElement {
-    let muted = cx.theme().muted_foreground;
-    let border = cx.theme().border;
+fn render_sidebar(app: &mut RunDriveApp, ui: &mut Ui<'_>) {
+    let theme = ui.theme();
     let screen = app.state().screen();
     let collapsed = app.state().sidebar_collapsed();
     let account = app
@@ -108,299 +74,292 @@ fn render_sidebar(app: &mut RunDriveApp, cx: &mut Context<RunDriveApp>) -> AnyEl
     let update_ready = app.state().update().can_install();
     let update_busy = app.state().update().is_installing();
 
-    let entity = cx.entity();
-    let to_files = entity.clone();
-    let to_transfers = entity.clone();
-    let to_settings = entity.clone();
-    let to_update = entity.clone();
-    let toggle = entity;
+    let style = if collapsed {
+        Style::column()
+            .h_fill()
+            .w(48.0)
+            .py(8.0)
+            .px(4.0)
+            .gap(8.0)
+            .border(1.0, theme.border)
+            .bg(theme.background)
+    } else {
+        Style::column()
+            .h_fill()
+            .w(240.0)
+            .p(8.0)
+            .gap(8.0)
+            .border(1.0, theme.border)
+            .bg(theme.background)
+    };
 
-    let update_control: Option<AnyElement> = if update_ready {
-        let label = update_info
-            .as_ref()
-            .map(|info| format!("Update to v{}", info.version()))
-            .unwrap_or_else(|| "Update available".to_string());
-        let button = Button::new("sidebar-update")
-            .ghost()
-            .compact()
-            .accessibility_label("Update RunDrive")
-            .tooltip("Update available")
-            .on_click(move |_, _, cx| {
-                to_update.update(cx, |this, cx| this.show_screen(Screen::Settings, cx));
+    ui.container(style).children(|ui| {
+        // Header: drive icon, identity, and the collapse/expand toggle.
+        if collapsed {
+            ui.container(Style::column().w_fill().items_center().gap(4.0))
+                .children(|ui| {
+                    ui.icon(IconName::HardDrive)
+                        .size(14.0)
+                        .text_color(theme.muted_foreground);
+                    if sidebar_toggle(ui, true) {
+                        app.toggle_sidebar();
+                    }
+                });
+        } else {
+            ui.row().w_fill().items_center().gap(8.0).children(|ui| {
+                ui.icon(IconName::HardDrive)
+                    .size(14.0)
+                    .text_color(theme.muted_foreground);
+                ui.container(Style::column().w_fill().gap(2.0))
+                    .children(|ui| {
+                        ui.text("RunDrive").text_size(18.0).font_semibold();
+                        ui.text("works with Microsoft OneDrive")
+                            .text_sm()
+                            .text_color(theme.muted_foreground);
+                    });
+                if sidebar_toggle(ui, false) {
+                    app.toggle_sidebar();
+                }
             });
-        let button = if collapsed {
-            button.icon(IconName::ArrowUp)
+        }
+
+        // Navigation: only My files and Transfers. Settings lives on the account control.
+        let mut current = screen;
+        let files_clicked = ui
+            .sidebar_item(&mut current, Screen::Files, "My files")
+            .icon(IconName::Folder)
+            .response()
+            .clicked();
+        if files_clicked {
+            if screen == Screen::Files {
+                app.navigate_root();
+            } else {
+                app.show_screen(Screen::Files);
+            }
+        }
+        let transfers_label = if active_transfers > 0 {
+            format!("Transfers ({active_transfers})")
         } else {
-            button
-                .w_full()
-                .justify_start()
-                .child(Icon::new(IconName::ArrowUp).small())
-                .child(div().min_w_0().truncate().child(label))
+            "Transfers".to_string()
         };
-        Some(button.into_any_element())
-    } else if update_busy && !collapsed {
-        Some(
-            Label::new("Updating RunDrive…")
-                .text_xs()
-                .text_color(muted)
-                .into_any_element(),
-        )
-    } else {
-        None
-    };
+        let mut current = app.state().screen();
+        let transfers_clicked = ui
+            .sidebar_item(&mut current, Screen::Transfers, transfers_label)
+            .icon(IconName::ArrowDown)
+            .response()
+            .clicked();
+        if transfers_clicked {
+            app.show_screen(Screen::Transfers);
+        }
 
-    // The Sidebar already pads its header/footer (px_3 expanded, px_2 collapsed),
-    // so the content below must not add its own padding: the collapsed width is
-    // 48px and text is hidden there to avoid overflow.
-    let header: AnyElement = if collapsed {
-        v_flex()
-            .w_full()
-            .items_center()
-            .gap_1()
-            .child(Icon::new(IconName::HardDrive).small().text_color(muted))
-            .child(sidebar_toggle_button(toggle.clone(), true))
-            .into_any_element()
-    } else {
-        h_flex()
-            .w_full()
-            .items_center()
-            .gap_2()
-            .child(Icon::new(IconName::HardDrive).small().text_color(muted))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_1()
-                    .child(Label::new("RunDrive").text_lg())
-                    .child(
-                        Label::new("works with Microsoft OneDrive")
-                            .text_xs()
-                            .text_color(muted),
-                    ),
-            )
-            .child(sidebar_toggle_button(toggle.clone(), false))
-            .into_any_element()
-    };
+        ui.spacer();
 
-    let footer: AnyElement = if collapsed {
-        v_flex()
-            .w_full()
-            .items_center()
-            .pt_2()
-            .border_t_1()
-            .border_color(border)
-            .children(update_control)
-            .child(account_button(to_settings, None))
-            .into_any_element()
-    } else {
-        v_flex()
-            .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(border)
-            .children(update_control)
-            .child(account_button(to_settings, Some(account)))
-            .child(Label::new(quota).text_xs().text_color(muted))
-            .into_any_element()
-    };
-
-    Sidebar::new("rundrive-sidebar")
-        .collapsible(SidebarCollapsible::Icon)
-        .collapsed(collapsed)
-        .header(header)
-        .child(
-            SidebarMenu::new()
-                .child(
-                    SidebarMenuItem::new("My files")
-                        .id("nav-files")
-                        .icon(IconName::FolderClosed)
-                        .active(screen == Screen::Files)
-                        .on_click(move |_, window, cx| {
-                            to_files.update(cx, |this, cx| {
-                                if this.state().screen() == Screen::Files {
-                                    this.navigate_root(window, cx);
-                                } else {
-                                    this.show_screen(Screen::Files, cx);
-                                }
-                            });
-                        }),
-                )
-                .child(
-                    SidebarMenuItem::new(if active_transfers > 0 {
-                        format!("Transfers ({active_transfers})")
-                    } else {
-                        "Transfers".to_string()
-                    })
-                    .id("nav-transfers")
-                    .icon(IconName::ArrowDown)
-                    .active(screen == Screen::Transfers)
-                    .on_click(move |_, _, cx| {
-                        to_transfers.update(cx, |this, cx| this.show_screen(Screen::Transfers, cx));
-                    }),
-                ),
-        )
-        .footer(footer)
-        .into_any_element()
-}
-
-/// Account chip (expanded) or avatar (collapsed): opens Settings.
-///
-/// A GPUI Kit `Button` keeps keyboard activation and gives the icon-only rail an
-/// accessible name; the expanded variant shows the account name and truncates it.
-fn account_button(entity: Entity<RunDriveApp>, account: Option<String>) -> Button {
-    let button = Button::new("sidebar-account")
-        .ghost()
-        .accessibility_label("Settings")
-        .tooltip("Settings")
-        .on_click(move |_, _, cx| {
-            entity.update(cx, |this, cx| this.show_screen(Screen::Settings, cx));
-        });
-    match account {
-        Some(name) => button
-            .compact()
-            .w_full()
-            .justify_start()
-            .child(Icon::new(IconName::CircleUser).small())
-            .child(div().min_w_0().truncate().child(name)),
-        None => button.compact().icon(IconName::CircleUser),
-    }
-}
-
-/// Panel toggle: icon-only, so it carries an explicit accessible name.
-fn sidebar_toggle_button(entity: Entity<RunDriveApp>, collapsed: bool) -> SidebarToggleButton {
-    SidebarToggleButton::new()
-        .collapsed(collapsed)
-        .accessibility_label(if collapsed {
-            "Expand sidebar"
+        // Footer: update indicator, account control, quota.
+        let footer_style = if collapsed {
+            Style::column().w_fill().items_center().gap(8.0)
         } else {
-            "Collapse sidebar"
-        })
-        .on_click(move |_, _, cx| {
-            entity.update(cx, |this, cx| this.toggle_sidebar(cx));
-        })
+            Style::column().w_fill().gap(8.0)
+        };
+        ui.container(footer_style).children(|ui| {
+            if update_ready {
+                let label = update_info
+                    .as_ref()
+                    .map(|info| format!("Update to v{}", info.version()))
+                    .unwrap_or_else(|| "Update available".to_string());
+                let clicked = if collapsed {
+                    ui.button("Update RunDrive")
+                        .ghost()
+                        .icon(IconName::ArrowUp)
+                        .icon_only()
+                        .tooltip("Update available")
+                        .clicked()
+                } else {
+                    ui.button(label)
+                        .ghost()
+                        .icon(IconName::ArrowUp)
+                        .aria_label("Update RunDrive")
+                        .tooltip("Update available")
+                        .w_fill()
+                        .clicked()
+                };
+                if clicked {
+                    app.show_screen(Screen::Settings);
+                }
+            } else if update_busy && !collapsed {
+                ui.text("Updating RunDrive…")
+                    .text_sm()
+                    .text_color(theme.muted_foreground);
+            }
+
+            let settings_clicked = if collapsed {
+                ui.button("Settings")
+                    .ghost()
+                    .icon(IconName::User)
+                    .icon_only()
+                    .tooltip("Settings")
+                    .clicked()
+            } else {
+                ui.button(account)
+                    .ghost()
+                    .icon(IconName::User)
+                    .aria_label("Settings")
+                    .tooltip("Settings")
+                    .w_fill()
+                    .clicked()
+            };
+            if settings_clicked {
+                app.show_screen(Screen::Settings);
+            }
+
+            if !collapsed {
+                ui.text(quota).text_sm().text_color(theme.muted_foreground);
+            }
+        });
+    });
 }
 
-fn render_toolbar(app: &mut RunDriveApp, cx: &mut Context<RunDriveApp>) -> AnyElement {
-    let border = cx.theme().border;
+fn sidebar_toggle(ui: &mut Ui<'_>, collapsed: bool) -> bool {
+    let label = if collapsed {
+        "Expand sidebar"
+    } else {
+        "Collapse sidebar"
+    };
+    ui.button(label)
+        .ghost()
+        .icon(if collapsed {
+            IconName::Sidebar
+        } else {
+            IconName::SidebarCollapsed
+        })
+        .icon_only()
+        .tooltip(label)
+        .clicked()
+}
+
+fn render_toolbar(app: &mut RunDriveApp, ui: &mut Ui<'_>) {
+    let theme = ui.theme();
     let can_go_up = app.state().browser().can_go_up();
     let loading = app.state().browser().is_loading();
     let selected_file = app
         .state()
         .browser()
-        .selected_item()
+        .selected_visible_item()
         .map(|item| !item.is_folder())
         .unwrap_or(false);
     let signed_in = app.state().is_signed_in();
-
-    let breadcrumb = render_breadcrumb(app, cx);
-    let search = app.search_input().cloned();
-
-    let mut bar = Toolbar::new("files-toolbar").content(
-        h_flex()
-            .gap_1()
-            .items_center()
-            .child(
-                Button::new("go-up")
-                    .ghost()
-                    .icon(IconName::ArrowUp)
-                    .tooltip("Up one folder")
-                    .disabled(!can_go_up)
-                    .on_click(cx.listener(|this, _, window, cx| this.navigate_up(window, cx))),
-            )
-            .child(
-                Button::new("refresh")
-                    .ghost()
-                    .icon(IconName::RefreshCw)
-                    .tooltip("Refresh")
-                    .loading(loading)
-                    .disabled(!signed_in)
-                    .on_click(cx.listener(|this, _, _window, cx| this.refresh(cx))),
-            )
-            .child(div().w(px(8.)))
-            .child(
-                Button::new("download")
-                    .secondary()
-                    .icon(IconName::ArrowDown)
-                    .label("Download")
-                    .disabled(!selected_file)
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.download_selected(window, cx)),
-                    ),
-            )
-            .child(
-                Button::new("upload")
-                    .secondary()
-                    .icon(IconName::ArrowUp)
-                    .label("Upload")
-                    .disabled(!signed_in)
-                    .on_click(cx.listener(|this, _, window, cx| this.prompt_upload(window, cx))),
-            )
-            .child(
-                Button::new("new-folder")
-                    .secondary()
-                    .icon(IconName::FolderOpen)
-                    .label("New folder")
-                    .disabled(!signed_in)
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.open_new_folder_dialog(window, cx)),
-                    ),
-            ),
-    );
-
-    bar = bar.content(
-        h_flex()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .child(breadcrumb),
-    );
-
-    if let Some(search) = search {
-        bar = bar.content(div().w(px(220.)).child(Input::new(&search).small()));
-    }
-
-    v_flex()
-        .w_full()
-        .border_b_1()
-        .border_color(border)
-        .child(bar)
-        .into_any_element()
-}
-
-fn render_breadcrumb(app: &mut RunDriveApp, cx: &mut Context<RunDriveApp>) -> AnyElement {
-    use gpui_kit::component::breadcrumb::{Breadcrumb, BreadcrumbItem};
-
-    let muted = cx.theme().muted_foreground;
+    let can_browse = signed_in && app.state().browser().has_drive();
     let crumbs = app.state().browser().breadcrumbs();
-    let entity = cx.entity();
 
-    let last = crumbs.len().saturating_sub(1);
-    let mut crumb = Breadcrumb::new();
-    for (index, segment) in crumbs.iter().enumerate() {
-        let item = if index == last {
-            BreadcrumbItem::new(segment.name.clone()).disabled(true)
-        } else {
-            let entity = entity.clone();
-            BreadcrumbItem::new(segment.name.clone()).on_click(move |_, window, cx| {
-                entity.update(cx, |this, cx| this.navigate_to(index, window, cx));
+    ui.container(
+        Style::row()
+            .w_fill()
+            .items_center()
+            .gap(4.0)
+            .px(8.0)
+            .py(6.0)
+            .border(1.0, theme.border),
+    )
+    .children(|ui| {
+        if ui
+            .button("Up one folder")
+            .ghost()
+            .icon(IconName::ArrowUp)
+            .icon_only()
+            .tooltip("Up one folder")
+            .disabled(!can_go_up)
+            .clicked()
+        {
+            app.navigate_up();
+        }
+        if ui
+            .button("Refresh")
+            .ghost()
+            .icon(IconName::Refresh)
+            .icon_only()
+            .tooltip("Refresh")
+            .loading(loading)
+            .disabled(!can_browse)
+            .clicked()
+        {
+            app.refresh();
+        }
+        ui.container(Style::row().w(8.0));
+        if ui
+            .button("Download")
+            .icon(IconName::Download)
+            .disabled(!selected_file)
+            .clicked()
+        {
+            app.download_selected();
+        }
+        if ui
+            .button("Upload")
+            .icon(IconName::Upload)
+            .disabled(!can_browse)
+            .clicked()
+        {
+            app.prompt_upload();
+        }
+        let new_folder = ui
+            .button("New folder")
+            .icon(IconName::FolderPlus)
+            .disabled(!can_browse)
+            .clicked();
+        if new_folder {
+            app.open_new_folder_dialog(ui);
+        }
+
+        ui.spacer();
+        let navigate_to = ui.row().gap(6.0).items_center().children(|ui| {
+            ui.icon(IconName::FolderOpen)
+                .size(14.0)
+                .text_color(theme.muted_foreground);
+            ui.breadcrumb().children(|path| {
+                let last = crumbs.len().saturating_sub(1);
+                let mut navigate = None;
+                for (index, segment) in crumbs.iter().enumerate() {
+                    if index == last {
+                        path.current(segment.name.clone());
+                    } else if path.item(segment.name.clone()).clicked() {
+                        navigate = Some(index);
+                    }
+                }
+                navigate
             })
-        };
-        crumb = crumb.child(item);
-    }
+        });
+        if let Some(index) = navigate_to {
+            app.navigate_to(index);
+        }
 
-    h_flex()
-        .gap_1()
-        .items_center()
-        .text_color(muted)
-        .child(Icon::new(IconName::FolderOpen).small())
-        .child(crumb)
-        .into_any_element()
+        // CPUI's TextInput consumes Escape by clearing focus before its response
+        // is checked. Handle Escape first, while the previous frame's focused
+        // search response still matches the current focus, and take the key so
+        // the input keeps focus for further typing.
+        if let Some(previous) = app.search_response
+            && ui.key_pressed_on(&previous, Key::Escape)
+            && ui.take_key(Key::Escape)
+        {
+            app.search_text.clear();
+            app.search_changed(String::new());
+        }
+        let search = ui
+            .text_input(&mut app.search_text)
+            .placeholder("Search this folder")
+            .small()
+            .w(220.0)
+            .icon(IconName::Search)
+            .aria_label("Search this folder")
+            .response();
+        app.search_response = Some(search);
+        if search.changed() {
+            let value = app.search_text.clone();
+            app.search_changed(value);
+        }
+    });
 }
 
-fn render_status_bar(app: &mut RunDriveApp, cx: &mut Context<RunDriveApp>) -> AnyElement {
-    let muted = cx.theme().muted_foreground;
+fn render_status_bar(app: &mut RunDriveApp, ui: &mut Ui<'_>) {
+    let theme = ui.theme();
     let account = app
         .state()
         .account()
@@ -411,44 +370,40 @@ fn render_status_bar(app: &mut RunDriveApp, cx: &mut Context<RunDriveApp>) -> An
     let queue_text = queue.summary_text();
     let error = queue.last_error().map(str::to_string);
 
-    let mut bar = StatusBar::new()
-        .left(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .child(Icon::new(IconName::CircleUser).small())
-                .child(Label::new(account)),
-        )
-        .right(Label::new(queue_text));
-
-    if !quota.is_empty() {
-        bar = bar.right(
-            h_flex()
-                .gap_1()
-                .items_center()
-                .child(Icon::new(IconName::HardDrive).small())
-                .child(Label::new(quota)),
-        );
-    }
-    if let Some(error) = error {
-        let entity = cx.entity();
-        bar = bar.right(
-            h_flex()
-                .gap_1()
-                .items_center()
-                .child(Label::new(error).text_color(muted))
-                .child(
-                    Button::new("dismiss-queue-error")
-                        .ghost()
-                        .icon(IconName::Close)
-                        .tooltip("Dismiss")
-                        .accessibility_label("Dismiss transfer error")
-                        .on_click(move |_, _, cx| {
-                            entity.update(cx, |this, cx| this.dismiss_queue_error(cx));
-                        }),
-                ),
-        );
-    }
-
-    bar.into_any_element()
+    ui.container(
+        Style::row()
+            .w_fill()
+            .items_center()
+            .gap(8.0)
+            .px(12.0)
+            .py(6.0)
+            .border(1.0, theme.border),
+    )
+    .children(|ui| {
+        ui.icon(IconName::User)
+            .size(14.0)
+            .text_color(theme.muted_foreground);
+        ui.text(account);
+        ui.spacer();
+        ui.text(queue_text).text_sm();
+        if !quota.is_empty() {
+            ui.icon(IconName::HardDrive)
+                .size(14.0)
+                .text_color(theme.muted_foreground);
+            ui.text(quota).text_sm();
+        }
+        if let Some(error) = error {
+            ui.text(error).text_sm().text_color(theme.muted_foreground);
+            if ui
+                .button("Dismiss transfer error")
+                .ghost()
+                .icon(IconName::Close)
+                .icon_only()
+                .tooltip("Dismiss")
+                .clicked()
+            {
+                app.dismiss_queue_error();
+            }
+        }
+    });
 }

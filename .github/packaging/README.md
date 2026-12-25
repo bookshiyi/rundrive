@@ -8,13 +8,13 @@ CI 和发布相关的脚本、静态资源。运行时业务代码不依赖这�
 | `linux/package.sh` | 把一个 Linux 二进制打成 tar.gz、deb、rpm、Arch 包和 AppImage |
 | `linux/prepare_linux_package.py` | 由 `metadata.py` 生成 nfpm 配置/pkgroot 与 AppImage AppDir |
 | `linux/install-tools.sh` | 下载固定版本的 nfpm 与 appimagetool（带 SHA-256 校验） |
-| `linux/rundrive.desktop` | XDG 桌面入口（`Exec=rundrive`，`Icon=rundrive`） |
+| `linux/io.github.bookshiyi.rundrive.desktop` | XDG 桌面入口（`Exec=rundrive`，`Icon=rundrive`，与 `APP_ID`/`StartupWMClass` 一致） |
 | `linux/rundrive.png` / `.svg` | 256×256 PNG 打包图标与 SVG 源文件（打包脚本使用 PNG） |
 | `linux/INSTALL.txt` | 归档内的安装/配置/依赖说明 |
 | `aur/gen_pkgbuild.py` | 由两个 Linux tar.gz 生成 `PKGBUILD` 和 `.SRCINFO`：稳定版为 `rundrive-bin`，Nightly 为 `rundrive-nightly-bin` |
 | `aur/publish.sh` | 提交并推送 `PKGBUILD`/`.SRCINFO` 到 AUR |
 | `aur/setup-ssh.sh` | 根据 `AUR_SSH_PRIVATE_KEY` 与 `AUR_KNOWN_HOSTS` 配置 AUR SSH key/known_hosts/config（缺少主机密钥时失败，不扫描） |
-| `release/check-version.sh` | 读取 workspace 版本；校验 tag 与该版本一致 |
+| `release/check-version.sh` | 读取 workspace 版本；校验 `Cargo.lock` 中 workspace crate 版本与 tag 一致 |
 | `release/gen_manifest.py` | 由两个 Linux tar.gz 生成 `latest.json`（稳定版/Nightly 共用，含 SHA-256） |
 | `release/verify_manifest.py` | 验发布后的 `latest.json` 版本、digest 和资产可达性 |
 | `release/verify-published.sh` | 用客户端实际访问的稳定 URL 轮询验证发布结果 |
@@ -84,9 +84,9 @@ Release。如果配置了 `AUR_SSH_PRIVATE_KEY` 但缺少 `AUR_KNOWN_HOSTS`，�
 使用这些文件的 workflow：
 
 - `.github/workflows/integrity.yml`：fmt + 打包脚本测试 + clippy + doc + test
-  + Wayland feature 检查
+  + CPUI dependency 检查
 - `.github/workflows/build.yml`：Linux x86_64/aarch64 构建；release 时打包
   所有 Linux 格式
 - `.github/workflows/ci.yml`：分支/PR 验证（integrity 与多架构 build 并行）
 - `.github/workflows/release.yml`：`v*` 标签发布、校验与稳定版 `rundrive-bin` AUR 推送
-- `.github/workflows/nightly.yml`：每天 UTC 00:00/手动 Nightly 构建、滚动发布与 `rundrive-nightly-bin` AUR 推送
+- `.github/workflows/nightly.yml`：每天 UTC 00:00/手动 Nightly 构建，先经过 integrity 门禁，再滚动发布与 `rundrive-nightly-bin` AUR 推送

@@ -1,104 +1,135 @@
 use super::*;
+use cpui::FileDialogOutcome;
+
+/// The result of the save-download file dialog once CPUI delivers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SaveDialogResult {
+    Chosen(PathBuf),
+    Cancelled,
+    Unavailable,
+}
+
+impl SaveDialogResult {
+    pub(crate) fn from_outcome(outcome: FileDialogOutcome<'_>) -> Self {
+        match outcome {
+            FileDialogOutcome::Chosen(paths) => match paths.first() {
+                Some(path) => Self::Chosen(path.clone()),
+                None => Self::Cancelled,
+            },
+            FileDialogOutcome::Cancelled => Self::Cancelled,
+            FileDialogOutcome::Unavailable => Self::Unavailable,
+            // A future non-exhaustive CPUI outcome is an unknown dialog failure,
+            // not a user cancellation; report it instead of swallowing it.
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+/// The result of the upload file picker once CPUI delivers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UploadDialogResult {
+    Chosen(Vec<PathBuf>),
+    Cancelled,
+    Unavailable,
+}
+
+impl UploadDialogResult {
+    pub(crate) fn from_outcome(outcome: FileDialogOutcome<'_>) -> Self {
+        match outcome {
+            FileDialogOutcome::Chosen(paths) => Self::Chosen(paths.to_vec()),
+            FileDialogOutcome::Cancelled => Self::Cancelled,
+            FileDialogOutcome::Unavailable => Self::Unavailable,
+            _ => Self::Unavailable,
+        }
+    }
+}
 
 impl RunDriveApp {
     // -----------------------------------------------------------------------
     // Download / upload / new folder
     // -----------------------------------------------------------------------
 
-    pub(crate) fn download_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(item) = self.state.browser().selected_item().cloned() else {
+    fn file_dialog_busy(&self) -> bool {
+        self.pending_download.is_some()
+            || self.pending_upload_parent.is_some()
+            || self.pending_file_request.is_some()
+    }
+
+    pub(crate) fn download_selected(&mut self) {
+        let Some(item) = self.state.browser().selected_visible_item().cloned() else {
             return;
         };
         if item.is_folder() {
             return;
         }
-        self.prompt_download(item, window, cx);
+        self.prompt_download(item);
     }
 
-    pub(super) fn prompt_download(
-        &mut self,
-        item: DriveItem,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.is_connected() {
+    pub(crate) fn prompt_download(&mut self, item: DriveItem) {
+        // The save picker is UI-only; headless tests (and a window without a
+        // backend) can request it, while queueing still requires a backend.
+        if self.file_dialog_busy() {
             return;
         }
-        let directory = self.environment.download_dir.clone();
         let suggested = item.name().to_string();
-        let receiver = cx.prompt_for_new_path(&directory, Some(&suggested));
-        cx.spawn_in(window, async move |this, cx| {
-            let result = match receiver.await {
-                Ok(result) => result,
-                Err(error) => {
-                    tracing::warn!(%error, "save dialog channel closed");
-                    return;
-                }
-            };
-            let result = result.map_err(|error| error.to_string());
-            this.update_in(cx, |this, window, cx| {
-                this.finish_download_prompt(item, result, window, cx);
-            })
-            .unwrap_or_else(|_| tracing::debug!("window closed before the save dialog finished"));
-        })
-        .detach();
+        let dialog = FileDialog::save_file()
+            .directory(self.environment.download_dir.clone())
+            .file_name(suggested);
+        self.pending_download = Some(item);
+        self.pending_file_request = Some(FileDialogRequest {
+            key: DOWNLOAD_DIALOG_KEY,
+            dialog,
+        });
     }
 
-    pub(super) fn finish_download_prompt(
-        &mut self,
-        item: DriveItem,
-        result: Result<Option<PathBuf>, String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn finish_download_prompt(&mut self, item: DriveItem, result: SaveDialogResult) {
+        if !self.state.is_signed_in() {
+            return;
+        }
         match result {
-            Ok(Some(path)) => self.enqueue_download(item, path, window, cx),
-            Ok(None) => {}
-            Err(error) => self.report_failure(format!("The save dialog failed: {error}"), cx),
+            SaveDialogResult::Chosen(path) => self.enqueue_download(item, path),
+            SaveDialogResult::Cancelled => {}
+            SaveDialogResult::Unavailable => self.report_failure(
+                "The save dialog failed: the system file dialog is unavailable.".to_string(),
+            ),
         }
     }
 
-    pub(super) fn enqueue_download(
-        &mut self,
-        item: DriveItem,
-        path: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(services) = self.services() else {
+    pub(crate) fn enqueue_download(&mut self, item: DriveItem, path: PathBuf) {
+        if !self.can_use_transfer_backend() {
             return;
-        };
+        }
         if !self.state.browser().has_drive() {
             return;
         }
         let destination = match LocalPath::new(path) {
             Ok(path) => path,
             Err(error) => {
-                self.report_failure(error.to_string(), cx);
+                self.report_failure(error.to_string());
                 return;
             }
         };
         let name = match ItemName::new(item.name()) {
             Ok(name) => name,
             Err(error) => {
-                self.report_failure(error.to_string(), cx);
+                self.report_failure(error.to_string());
                 return;
             }
         };
         // Two transfers must not race the same final destination. The queue is
         // authoritative, so the check also covers transfers from a window that
         // was closed and reopened.
-        if services.has_active_download(&destination) {
-            window.push_notification(
-                Notification::warning(
-                    "A download to this file is already queued or running. Wait for it to finish or choose another destination.",
-                )
-                .title("Already downloading"),
-                cx,
+        if self.has_active_download_in_queue(&destination) {
+            self.queue_toast(
+                "Already downloading",
+                "A download to this file is already queued or running. Wait for it to finish or choose another destination.",
+                ToastTone::Warning,
             );
             return;
         }
-        let transfer_id = services.next_transfer_id("download");
+        let Some(transfer_id) = self.next_transfer_id_for("download") else {
+            return;
+        };
         let request = DownloadRequest {
             item_id: item.id().clone(),
             name,
@@ -107,200 +138,156 @@ impl RunDriveApp {
             transfer_id,
             cancel: CancelToken::new(),
         };
-        services.enqueue_download(request);
-        window.push_notification(
-            Notification::success(format!("Downloading {}.", item.name())).title("Download queued"),
-            cx,
+        self.enqueue_download_request(request);
+        self.queue_toast(
+            "Download queued",
+            format!("Downloading {}.", item.name()),
+            ToastTone::Success,
         );
     }
 
-    pub(crate) fn prompt_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_connected() {
+    pub(crate) fn prompt_upload(&mut self) {
+        if self.file_dialog_busy() {
             return;
         }
         let Some(parent_id) = self.state.browser().upload_parent_id().cloned() else {
             return;
         };
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Upload to OneDrive".into()),
+        self.pending_upload_parent = Some(parent_id);
+        self.pending_file_request = Some(FileDialogRequest {
+            key: UPLOAD_DIALOG_KEY,
+            dialog: FileDialog::open_files().title("Upload to OneDrive"),
         });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = match receiver.await {
-                Ok(result) => result,
-                Err(error) => {
-                    tracing::warn!(%error, "file picker channel closed");
-                    return;
-                }
-            };
-            this.update_in(cx, |this, window, cx| match result {
-                Ok(Some(paths)) if !paths.is_empty() => {
-                    this.enqueue_uploads(paths, parent_id, window, cx)
-                }
-                Ok(_) => {}
-                Err(error) => this.report_failure(format!("The file picker failed: {error}"), cx),
-            })
-            .unwrap_or_else(|_| tracing::debug!("window closed before the file picker finished"));
-        })
-        .detach();
     }
 
-    pub(super) fn enqueue_uploads(
-        &mut self,
-        paths: Vec<PathBuf>,
-        parent_id: ItemId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(services) = self.services() else {
+    pub(crate) fn finish_upload_prompt(&mut self, parent_id: ItemId, result: UploadDialogResult) {
+        if !self.state.is_signed_in() {
             return;
-        };
+        }
+        match result {
+            UploadDialogResult::Chosen(paths) if !paths.is_empty() => {
+                self.enqueue_uploads(paths, parent_id);
+            }
+            UploadDialogResult::Chosen(_) | UploadDialogResult::Cancelled => {}
+            UploadDialogResult::Unavailable => self.report_failure(
+                "The file picker failed: the system file dialog is unavailable.".to_string(),
+            ),
+        }
+    }
+
+    pub(crate) fn enqueue_uploads(&mut self, paths: Vec<PathBuf>, parent_id: ItemId) {
+        if !self.can_use_transfer_backend() {
+            return;
+        }
         if !self.state.browser().has_drive() {
             return;
         }
         let plan = plan_uploads(paths);
         let queued = plan.uploads.len();
         for upload in plan.uploads {
-            services.enqueue_upload(UploadRequest {
+            let Some(transfer_id) = self.next_transfer_id_for("upload") else {
+                return;
+            };
+            let request = UploadRequest {
                 parent_id: parent_id.clone(),
                 name: upload.name,
                 source: upload.source,
-                transfer_id: services.next_transfer_id("upload"),
+                transfer_id,
                 cancel: CancelToken::new(),
-            });
+            };
+            self.enqueue_upload_request(request);
         }
         for name in &plan.invalid {
             tracing::warn!(name = %name, "skipped an upload with an invalid name");
         }
         match (queued, plan.invalid.len()) {
             (0, 0) => {}
-            (0, count) => window.push_notification(
-                Notification::warning(format!(
-                    "{count} file(s) were skipped: the name is not valid in OneDrive."
-                ))
-                .title("Nothing uploaded"),
-                cx,
+            (0, count) => self.queue_toast(
+                "Nothing uploaded",
+                format!("{count} file(s) were skipped: the name is not valid in OneDrive."),
+                ToastTone::Warning,
             ),
-            (queued, 0) => window.push_notification(
-                Notification::success(format!("{queued} upload(s) queued.")).title("Upload"),
-                cx,
+            (queued, 0) => self.queue_toast(
+                "Upload",
+                format!("{queued} upload(s) queued."),
+                ToastTone::Success,
             ),
-            (queued, count) => window.push_notification(
-                Notification::warning(format!(
-                    "{queued} upload(s) queued, {count} skipped (invalid name)."
-                ))
-                .title("Upload"),
-                cx,
+            (queued, count) => self.queue_toast(
+                "Upload",
+                format!("{queued} upload(s) queued, {count} skipped (invalid name)."),
+                ToastTone::Warning,
             ),
         }
     }
 
-    pub(crate) fn open_new_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_new_folder_dialog(&mut self, ui: &mut Ui<'_>) {
         if !self.state.is_signed_in() || self.state.browser().upload_parent_id().is_none() {
             return;
         }
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Folder name")
-                .clean_on_escape()
-                .submit_on_enter(true)
-        });
-        let entity = cx.entity();
-        let initial_focus = std::cell::Cell::new(true);
-        window.open_dialog(cx, move |dialog, window, cx| {
-            let app = entity.clone();
-            let input = input.clone();
-            let input_for_ok = input.clone();
-            if initial_focus.replace(false) {
-                let handle = input.read(cx).focus_handle(cx);
-                handle.focus(window, cx);
-            }
-            dialog
-                .title("New folder")
-                .child(Label::new("Create a folder in the current folder."))
-                .child(Input::new(&input))
-                .footer(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .justify_end()
-                        .child(
-                            Button::new("new-folder-cancel")
-                                .ghost()
-                                .label("Cancel")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("new-folder-create")
-                                .primary()
-                                .label("Create")
-                                .on_click(move |_, window, cx| {
-                                    let value = input_for_ok.read(cx).value().to_string();
-                                    window.close_dialog(cx);
-                                    app.update(cx, |app, cx| {
-                                        app.create_folder(value, window, cx);
-                                    });
-                                }),
-                        ),
-                )
-        });
+        self.new_folder_name.clear();
+        ui.open_dialog("new-folder");
     }
 
-    pub(super) fn create_folder(
-        &mut self,
-        raw_name: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(services) = self.services() else {
-            return;
-        };
+    pub(crate) fn create_folder(&mut self, raw_name: String) {
         let Some(parent_id) = self.state.browser().upload_parent_id().cloned() else {
             return;
         };
         let name = match upload_item_name(&raw_name) {
             Ok(name) => name,
             Err(error) => {
-                self.report_failure(format!("Invalid folder name: {error}"), cx);
+                self.report_failure(format!("Invalid folder name: {error}"));
                 return;
             }
         };
-        if let Some(search) = self.search_input.clone() {
-            search.update(cx, |search, cx| search.set_value("", window, cx));
+        if !self.can_use_transfer_backend() {
+            return;
         }
+        self.search_text.clear();
+        self.state
+            .apply(UiAction::Browser(BrowserAction::SearchChanged(
+                String::new(),
+            )));
         let generation = self.state.browser().next_generation();
         self.state
             .apply(UiAction::Browser(BrowserAction::RefreshStarted {
                 generation,
             }));
-        self.sync_table(cx);
-        self.spawn_actions(cx, async move {
-            if let Err(error) = services
-                .create_folder(parent_id.clone(), name.clone())
-                .await
-            {
-                return vec![UiAction::Browser(BrowserAction::LoadFailed {
-                    generation,
-                    message: format!("Could not create {}: {error}", name.as_str()),
-                })];
-            }
-            match services.refresh_folder(Some(parent_id)).await {
-                Ok(page) => {
-                    let next_page = page.next_page_token().cloned();
-                    vec![UiAction::Browser(BrowserAction::LoadSucceeded {
+        self.wake();
+        if let Some(services) = self.services() {
+            self.spawn_actions(async move {
+                if let Err(error) = services
+                    .create_folder(parent_id.clone(), name.clone())
+                    .await
+                {
+                    return vec![UiAction::Browser(BrowserAction::LoadFailed {
                         generation,
-                        items: page.into_items(),
-                        next_page,
-                    })]
+                        message: format!("Could not create {}: {error}", name.as_str()),
+                    })];
                 }
-                Err(error) => vec![UiAction::Browser(BrowserAction::LoadFailed {
-                    generation,
-                    message: error.to_string(),
-                })],
+                match services.refresh_folder(Some(parent_id)).await {
+                    Ok(page) => {
+                        let next_page = page.next_page_token().cloned();
+                        vec![UiAction::Browser(BrowserAction::LoadSucceeded {
+                            generation,
+                            items: page.into_items(),
+                            next_page,
+                        })]
+                    }
+                    Err(error) => vec![UiAction::Browser(BrowserAction::LoadFailed {
+                        generation,
+                        message: error.to_string(),
+                    })],
+                }
+            });
+        } else {
+            #[cfg(test)]
+            if let Some(seam) = &mut self.test_backend {
+                seam.created_folders.push((parent_id, name));
             }
-        });
+            #[cfg(not(test))]
+            {
+                let _ = (parent_id, name);
+            }
+        }
     }
 }

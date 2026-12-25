@@ -1,7 +1,7 @@
 //! Pure view-model state for the whole window.
 //!
 //! Each screen owns a small reducer in its own module; [`UiState`] is the only
-//! type the GPUI layer holds.
+//! type the UI layer holds.
 
 mod browser;
 mod queue;
@@ -67,8 +67,8 @@ pub enum UiAction {
 
 /// Pure view-model state for the whole window.
 ///
-/// Keeping reduction independent of GPUI makes the state machine unit-testable
-/// without a window, executor, or network.
+/// Keeping reduction independent of the UI framework makes the state machine
+/// unit-testable without a window, executor, or network.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiState {
     session_id: UiSessionId,

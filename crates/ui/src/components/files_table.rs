@@ -1,142 +1,103 @@
-//! `DataTable` delegate for the current folder listing.
+//! CPUI table for the current folder listing.
 //!
-//! The delegate owns only the rows it draws. Navigation, selection, and
-//! pagination live in [`crate::state::BrowserState`]; the table reports row
-//! events back to the view through `TableEvent`.
+//! The table owns no rows of its own: [`crate::state::BrowserState`] holds the
+//! items, selection, and pagination, and the view derives visible rows and
+//! selection each frame.
 
-use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _,
-    empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle},
-    h_flex,
-    label::Label,
-    table::{Column, TableDelegate, TableState},
-};
-use gpui_kit::{AnyElement, App, Context, IntoElement, ParentElement, Styled, Window, div, px};
-use rundrive_domain::DriveItem;
+use cpui::{Align, IconName, TableColumn, TableResponse, Ui};
+use rundrive_domain::{DriveItem, ItemId};
 
 use crate::components::format::{format_modified, size_label};
 
-pub const COLUMN_SIZE: usize = 1;
-pub const COLUMN_MODIFIED: usize = 2;
-pub const COLUMN_COUNT: usize = 3;
-
-#[derive(Default)]
-pub struct FilesTableDelegate {
-    items: Vec<DriveItem>,
-    loading: bool,
+/// Maps the selected item id to its row in the visible (filtered) list.
+pub fn selected_row_index(visible: &[DriveItem], selected_id: Option<&ItemId>) -> Option<usize> {
+    let selected = selected_id?;
+    visible.iter().position(|item| item.id() == selected)
 }
 
-impl FilesTableDelegate {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Replaces the rows the table draws.
-    pub fn set_items(&mut self, items: Vec<DriveItem>) {
-        self.items = items;
-    }
-
-    pub fn set_loading(&mut self, loading: bool) {
-        self.loading = loading;
-    }
-
-    pub fn items(&self) -> &[DriveItem] {
-        &self.items
-    }
+/// Maps a visible row index back to its item id.
+#[cfg(test)]
+fn row_item_id(visible: &[DriveItem], row: usize) -> Option<&ItemId> {
+    visible.get(row).map(|item| item.id())
 }
 
-impl TableDelegate for FilesTableDelegate {
-    fn columns_count(&self, _: &App) -> usize {
-        COLUMN_COUNT
-    }
-
-    fn rows_count(&self, _: &App) -> usize {
-        self.items.len()
-    }
-
-    fn column(&self, col_ix: usize, _: &App) -> Column {
-        match col_ix {
-            COLUMN_SIZE => Column::new("size", "Size").text_right().width(px(110.)),
-            COLUMN_MODIFIED => Column::new("modified", "Modified").width(px(170.)),
-            _ => Column::new("name", "Name").width(px(420.)),
-        }
-    }
-
-    fn render_td(
-        &mut self,
-        row_ix: usize,
-        col_ix: usize,
-        _window: &mut Window,
-        cx: &mut Context<TableState<Self>>,
-    ) -> impl IntoElement {
-        let Some(item) = self.items.get(row_ix) else {
-            return div().into_any_element();
-        };
-        let muted = cx.theme().muted_foreground;
-        match col_ix {
-            COLUMN_SIZE => div()
-                .w_full()
-                .text_right()
-                .text_color(muted)
-                .child(size_label(item))
-                .into_any_element(),
-            COLUMN_MODIFIED => div()
-                .w_full()
-                .text_color(muted)
-                .child(format_modified(item.mtime()))
-                .into_any_element(),
-            _ => h_flex()
-                .gap_2()
-                .items_center()
-                .min_w_0()
-                .child(kind_icon(item.is_folder()))
-                .child(div().min_w_0().truncate().child(item.name().to_string()))
-                .into_any_element(),
-        }
-    }
-
-    fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<gpui_kit::SharedString> {
-        let item = self.items.get(row_ix)?;
-        let text = match col_ix {
-            COLUMN_SIZE => size_label(item),
-            COLUMN_MODIFIED => format_modified(item.mtime()),
-            _ => item.name().to_string(),
-        };
-        Some(text.into())
-    }
-
-    fn loading(&self, _: &App) -> bool {
-        self.loading
-    }
-
-    fn render_empty(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<TableState<Self>>,
-    ) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        Empty::new()
-            .header(
-                EmptyHeader::new()
-                    .media(
-                        EmptyMedia::new()
-                            .with_variant(gpui_kit::component::empty::EmptyMediaVariant::Icon)
-                            .child(Icon::new(IconName::FolderOpen).size_5()),
-                    )
-                    .title(EmptyTitle::new().child(Label::new("Nothing here yet")))
-                    .description(
-                        EmptyDescription::new().child(Label::new("This folder is empty.")),
-                    ),
-            )
-            .text_color(muted)
-            .into_any_element()
-    }
+/// Draws the file table for `items` and binds a single selection.
+///
+/// The caller maps a changed selection or an activation back to the visible
+/// item id; the table itself is pure presentation.
+pub fn files_table(
+    ui: &mut Ui<'_>,
+    items: &[DriveItem],
+    selected_row: &mut Option<usize>,
+) -> TableResponse {
+    let columns = [
+        TableColumn::new("Name").w_fill(),
+        TableColumn::new("Size").w(110.0).align(Align::End),
+        TableColumn::new("Modified").w(170.0),
+    ];
+    ui.table(&columns, items.len())
+        .selected(selected_row)
+        .h_fill()
+        .show(|row, row_ix| {
+            let Some(item) = items.get(row_ix) else {
+                row.text("");
+                row.text("");
+                row.text("");
+                return;
+            };
+            row.cell(|ui| {
+                ui.row().gap(8.0).items_center().w_fill().children(|ui| {
+                    ui.icon(kind_icon(item.is_folder())).size(14.0);
+                    ui.text(item.name().to_string()).truncate();
+                });
+            });
+            row.text(size_label(item)).muted();
+            row.text(format_modified(item.mtime())).muted();
+        })
 }
 
-fn kind_icon(is_folder: bool) -> AnyElement {
+fn kind_icon(is_folder: bool) -> IconName {
     if is_folder {
-        Icon::new(IconName::FolderClosed).small().into_any_element()
+        IconName::Folder
     } else {
-        Icon::new(IconName::FileText).small().into_any_element()
+        IconName::FileText
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn items() -> Vec<DriveItem> {
+        vec![
+            DriveItem::folder(
+                ItemId::new("f1").unwrap(),
+                rundrive_domain::ItemName::new("Documents").unwrap(),
+                Utc::now(),
+            ),
+            DriveItem::file(
+                ItemId::new("i1").unwrap(),
+                rundrive_domain::ItemName::new("report.pdf").unwrap(),
+                10,
+                Utc::now(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn selection_maps_between_visible_rows_and_item_ids() {
+        let items = items();
+        assert_eq!(
+            selected_row_index(&items, Some(&ItemId::new("i1").unwrap())),
+            Some(1)
+        );
+        assert_eq!(
+            selected_row_index(&items, Some(&ItemId::new("missing").unwrap())),
+            None
+        );
+        assert_eq!(selected_row_index(&items, None), None);
+        assert_eq!(row_item_id(&items, 0).map(|id| id.as_str()), Some("f1"));
+        assert_eq!(row_item_id(&items, 2), None);
     }
 }

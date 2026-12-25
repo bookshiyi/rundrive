@@ -2,11 +2,12 @@
 
 RunDrive is a Linux client that works with Microsoft OneDrive.
 
-It is a Wayland-only desktop app for a single personal Microsoft account.
-Phase 1 is a remote file browser with on-demand upload and download. Phase 2
-adds an independent OneDrive sync engine; S0 (a read-only remote→local mirror)
-is implemented and tested, but it is not yet exposed in the UI or started in the
-background. Built with Rust, GPUI Kit, and Microsoft Graph v1.0.
+It is a Linux desktop app (Wayland and X11 through CPUI) for a single personal
+Microsoft account. Phase 1 is a remote file browser with on-demand upload and
+download. Phase 2 adds an independent OneDrive sync engine; S0 (a read-only
+remote→local mirror) is implemented and tested, but it is not yet exposed in the
+UI or started in the background. Built with Rust, CPUI, and Microsoft Graph
+v1.0.
 
 RunDrive is an independent project by bookshiyi. It is not affiliated with or
 endorsed by Microsoft.
@@ -31,7 +32,8 @@ Project docs:
 - `docs/PLAN.md` — architecture and API plan
 - `docs/SYNC_PLAN.md` — sync engine architecture, safety rules, S0–S3
 - `docs/SYNC_ENGINE_RESEARCH.md` — upstream engine survey and Graph facts
-- `docs/gpui-kit-integration.md` — GPUI Kit 1.x / Wayland notes
+- `docs/CPUI_MIGRATION_PLAN.md` — active CPUI migration goal, phases, and acceptance criteria
+- `docs/cpui-integration.md` — CPUI 0.4.x integration notes
 - `docs/VERIFICATION.md` — manual live-account verification checklist
 - `docs/PROGRESS.md` — current status, API, and verification
 - `docs/HISTORY.md` — archived phase/TDD log
@@ -45,15 +47,16 @@ Linux packages (Arch):
 
 ```bash
 sudo pacman -S --needed base-devel pkgconf clang cmake lld fontconfig \
-  wayland libxkbcommon vulkan-icd-loader
+  wayland libxkbcommon libx11 libxcb libxkbcommon-x11 libxcursor libxi
 ```
 
 Ubuntu/Debian (the same set CI installs):
 
 ```bash
 sudo apt install -y build-essential pkg-config clang libclang-dev cmake lld \
-  libwayland-dev libxkbcommon-dev libfontconfig1-dev libfreetype-dev \
-  libvulkan-dev
+  libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev \
+  libx11-xcb-dev libxcb1-dev libxcursor-dev libxi-dev \
+  libfontconfig1-dev libfreetype-dev
 ```
 
 ```bash
@@ -61,7 +64,7 @@ cargo build
 cargo run -p rundrive
 ```
 
-X11 is not supported and is not compiled in.
+Both Wayland and X11 are supported through CPUI.
 
 ## Updates
 
@@ -88,16 +91,16 @@ manifest override.
 
 ## CI, packaging, and releases
 
-GitHub Actions (`.github/workflows/`) supports Linux/Wayland only (x86_64 and
-aarch64):
+GitHub Actions (`.github/workflows/`) supports Linux (x86_64 and aarch64;
+Wayland and X11 are both supported through CPUI):
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| `integrity.yml` | called by CI/release | packaging-script tests, `fmt --check`, Wayland-only feature check, `clippy -D warnings`, `doc` with denied warnings, `test --workspace --all-targets` |
+| `integrity.yml` | called by CI/release/nightly | packaging-script tests, `fmt --check`, CPUI dependency check, `clippy -D warnings`, `doc` with denied warnings, `test --workspace --all-targets` |
 | `build.yml` | called by CI/release | Linux x86_64/aarch64 matrix; release builds package every format |
 | `ci.yml` | every branch/PR | integrity and debug builds run in parallel |
 | `release.yml` | `v*` tags | tag/version check + release builds/packaging + checksums + `latest.json` + GitHub Release + stable `rundrive-bin` AUR publish |
-| `nightly.yml` | daily UTC 00:00 schedule / manual | rebuilds main when it has new commits, injects a nightly version, publishes rolling `nightly` Release + `latest.json`, and publishes `rundrive-nightly-bin` to AUR |
+| `nightly.yml` | daily UTC 00:00 schedule / manual | rebuilds main when it has new commits, gates publishing on integrity, injects a nightly version, publishes rolling `nightly` Release + `latest.json`, and publishes `rundrive-nightly-bin` to AUR |
 
 Release artifacts for both architectures:
 
@@ -127,8 +130,9 @@ Nightly builds are rolling pre-releases at the fixed `nightly` tag. They contain
 only the x86_64/aarch64 tar.gz archives used by the in-app updater, `SHA256SUMS`,
 and `latest.json`.
 
-Cut a release by bumping `[workspace.package] version` in `Cargo.toml` and
-pushing a matching tag:
+Cut a release by bumping `[workspace.package] version` in `Cargo.toml`, running
+`cargo update --workspace` to refresh the pinned workspace versions in
+`Cargo.lock`, committing both files, and pushing a matching tag:
 
 ```bash
 git tag v0.1.0
@@ -149,6 +153,8 @@ The local equivalent of the gating checks:
 ```bash
 python3 -m unittest discover -s .github/packaging/tests -v
 cargo fmt --all --check
+cargo check --workspace --all-targets --locked
+cargo tree -i cpui --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked
 cargo test --workspace --all-targets --locked   # includes the crate-boundary tests
@@ -162,6 +168,8 @@ cargo test --workspace --all-targets --locked   # includes the crate-boundary te
 - Access tokens are kept in memory.
 - Microsoft Graph v1.0 only; no beta endpoints.
 - Logs never include tokens, authorization codes, or pre-authenticated URLs.
+- In-app updates verify the SHA-256 digest from the static GitHub manifest over
+  HTTPS; release signature verification is not integrated yet.
 
 ## License
 

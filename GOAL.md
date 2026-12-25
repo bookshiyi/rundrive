@@ -1,12 +1,25 @@
 # GOAL: RunDrive
 
-Status: MVP shipped; sync engine S0 implemented and tested; S0.5 UI trigger is next
+Status: MVP shipped on CPUI 0.4.x (Wayland and X11 supported); CPUI migration
+implementation and automated verification complete, remaining manual GUI checks
+tracked in `docs/CPUI_MIGRATION_PLAN.md`; sync engine S0 implemented and tested;
+S0.5 UI trigger is next
 Owner: bookshiyi
-Last updated: 2026-12-23
+Last updated: 2026-12-25
+
+## Active engineering goal (2026-12-25, branch `cpui-migration`)
+
+The GPUI Kit / GPUI UI stack has been replaced with **CPUI 0.4.x** while keeping
+product scope, architecture boundaries, behavior, and test coverage. The
+authoritative plan is [`docs/CPUI_MIGRATION_PLAN.md`](docs/CPUI_MIGRATION_PLAN.md);
+Wayland-only is relaxed on this branch to CPUI's supported Linux backends
+(Wayland and X11). Implementation and automated verification are complete; the
+recorded live smoke covers the Wayland window render, tray registration, and
+D-Bus Quit, while the remaining manual GUI checklist items are still pending.
 
 ## One-line goal
 
-Ship a Wayland-only Linux desktop client for a **single personal Microsoft OneDrive
+Ship a Linux desktop client (CPUI; Wayland and X11 supported) for a **single personal Microsoft OneDrive
 account** that browses the remote drive, transfers files on demand, and keeps a
 local folder in sync through a **safe, independently developed Rust sync engine**.
 
@@ -24,7 +37,7 @@ The original MVP is complete and remains the product baseline:
   files, progress, cancel, retry, create folder.
 - Transfer queue: bounded concurrency, rate-limit pause, cancel/retry/clear.
 - Tray icon, settings, theme, in-app updates from the static release manifest.
-- Wayland only. No X11 fallback. No autostart.
+- Linux desktop via CPUI; on the `cpui-migration` branch both Wayland and X11 are allowed. No autostart.
 
 MVP definition of done is recorded in `docs/PROGRESS.md` and `docs/VERIFICATION.md`.
 
@@ -35,7 +48,8 @@ MVP definition of done is recorded in `docs/PROGRESS.md` and `docs/VERIFICATION.
 - 2026-12-14: tray StatusNotifierItem registered; `Activate` kept the process
   alive; DBusMenu `Quit` exited cleanly on Plasma 6 Wayland.
 - 2026-12-14 (historical): automated suite 260 passed, 0 failed, 1 ignored; build succeeds;
-  binary has no X11 library dependency.
+  binary had no X11 library dependency at that time (Wayland-only; superseded
+  by the CPUI migration, which supports Wayland and X11).
 - 2026-12-14: user exercised download, small upload, large upload, create folder,
   restart/session restore, and sign-out; reported no major issues.
 - 2026-12-14: GUI client-id surfaces removed; sidebar menu reduced to My files +
@@ -55,6 +69,12 @@ MVP definition of done is recorded in `docs/PROGRESS.md` and `docs/VERIFICATION.
   Stable/Nightly in-app update channels, rolling Nightly workflow, shared
   packaging metadata, generation-guarded update checks, and expanded script
   tests. Real tagged/Nightly/AUR releases remain to be exercised.
+- 2026-12-25: CPUI 0.4.3 migration: implementation and automated verification
+  complete (workspace tests and packaging tests green; CPUI present, GPUI
+  absent). Live Plasma Wayland smoke recorded the signed-in shell render, tray
+  SNI registration, and clean D-Bus Quit; real portal dialogs, tray Show/reopen,
+  close-with-tray, live theme switching, and X11 live checks remain pending
+  manual verification.
 
 ## Phase 2 — Independent OneDrive sync engine (current)
 
@@ -100,7 +120,7 @@ client and not a wrapper around `rclone` or `abraunegg/onedrive`.
 - Selective sync.
 - Sharing links, versions, recycle bin UI.
 - Autostart.
-- Windows / macOS / X11.
+- Windows / macOS (Linux Wayland and X11 are both supported by CPUI).
 - Beta Microsoft Graph APIs.
 
 ## Product/legal constraints

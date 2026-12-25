@@ -62,7 +62,10 @@ pub struct SqliteSyncStore {
 
 impl SqliteSyncStore {
     pub fn open(path: &Path) -> AppResult<Self> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
             std::fs::create_dir_all(parent).map_err(|error| {
                 AppError::Io(format!(
                     "could not create the sync state directory {}: {error}",
@@ -72,24 +75,24 @@ impl SqliteSyncStore {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(
+                    |error| {
+                        AppError::Io(format!(
+                            "could not restrict the sync state directory {}: {error}",
+                            parent.display()
+                        ))
+                    },
+                )?;
             }
         }
         let lock = acquire_lock(path)?;
         let connection = Connection::open(path).map_err(map_sql)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            for suffix in ["", "-wal", "-shm"] {
-                let candidate = if suffix.is_empty() {
-                    path.to_path_buf()
-                } else {
-                    std::path::PathBuf::from(format!("{}{suffix}", path.display()))
-                };
-                let _ = std::fs::set_permissions(candidate, std::fs::Permissions::from_mode(0o600));
-            }
-        }
-        Self::from_connection(connection, Some(lock))
+        let store = Self::from_connection(connection, Some(lock))?;
+        // Enable WAL and migrate before chmodding: the pragma and schema setup
+        // create the -wal/-shm sidecars, so hardening them afterwards covers
+        // files that did not exist yet.
+        harden_database_files(path)?;
+        Ok(store)
     }
 
     pub fn open_in_memory() -> AppResult<Self> {
@@ -132,6 +135,34 @@ impl SqliteSyncStore {
     }
 }
 
+#[cfg(unix)]
+fn harden_database_files(path: &Path) -> AppResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for suffix in ["", "-wal", "-shm"] {
+        let candidate = if suffix.is_empty() {
+            path.to_path_buf()
+        } else {
+            std::path::PathBuf::from(format!("{}{suffix}", path.display()))
+        };
+        match std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o600)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(AppError::Io(format!(
+                    "could not restrict the sync state file {}: {error}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn harden_database_files(_path: &Path) -> AppResult<()> {
+    Ok(())
+}
+
 fn acquire_lock(path: &Path) -> AppResult<std::fs::File> {
     let lock_path = path.with_extension("lock");
     let lock = std::fs::OpenOptions::new()
@@ -148,37 +179,36 @@ fn acquire_lock(path: &Path) -> AppResult<std::fs::File> {
         })?;
     #[cfg(unix)]
     {
-        use std::os::fd::AsRawFd;
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600));
-        loop {
-            // SAFETY: `as_raw_fd` is a valid descriptor for the duration of the call.
-            let result = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if result == 0 {
-                break;
-            }
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600)).map_err(
+            |error| {
+                AppError::Io(format!(
+                    "could not restrict the sync lock {}: {error}",
+                    lock_path.display()
+                ))
+            },
+        )?;
+    }
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) => {
                 return Err(AppError::Conflict(
                     "another RunDrive process is using the sync state".to_string(),
                 ));
             }
-            return Err(AppError::Io(format!(
-                "could not lock the sync state: {error}"
-            )));
+            Err(std::fs::TryLockError::Error(error))
+                if error.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                continue;
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(AppError::Io(format!(
+                    "could not lock the sync state: {error}"
+                )));
+            }
         }
     }
-    #[cfg(not(unix))]
-    {
-        return Err(AppError::Unsupported(
-            "the sync state lock requires a Unix platform",
-        ));
-    }
-    #[cfg(unix)]
-    Ok(lock)
 }
 
 fn ensure_column(

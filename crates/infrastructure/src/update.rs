@@ -17,6 +17,7 @@ use rundrive_application::{
     AppResult, InstallOutcome, UpdateChannel, UpdateGateway, UpdateInfo, UpdateProgress,
 };
 use rundrive_domain::AppError;
+use url::Url;
 
 /// Stable manifest: GitHub's `latest` release pointer tracks the newest tagged
 /// stable release and ignores pre-releases.
@@ -182,12 +183,45 @@ impl GitHubUpdater {
         UpdateChannel::from_version(&self.current_version)
     }
 
+    fn allow_local_http(&self) -> bool {
+        self.manifest_override.is_some() || cfg!(debug_assertions)
+    }
+
+    fn validate_release(
+        &self,
+        release: &self_update::Release,
+        channel: UpdateChannel,
+        manifest_url: &str,
+    ) -> AppResult<()> {
+        if UpdateChannel::from_version(release.version()) != channel {
+            return Err(AppError::Protocol(format!(
+                "The update manifest returned version {}, which does not belong to the {} channel.",
+                release.version(),
+                channel.key()
+            )));
+        }
+        let target = self_update::get_target();
+        let asset = release.asset_for(target, None).ok_or_else(|| {
+            AppError::Protocol(format!(
+                "The update manifest has no asset for this platform ({target})."
+            ))
+        })?;
+        validate_digest(asset.digest())?;
+        let asset_url = resolve_asset_url(manifest_url, asset.download_url())?;
+        validate_download_url(&asset_url, self.allow_local_http())?;
+        if let Some(notes_url) = release.release_notes_url() {
+            validate_notes_url(notes_url)?;
+        }
+        Ok(())
+    }
+
     fn check_blocking(
         &self,
         channel: UpdateChannel,
         manual: bool,
     ) -> AppResult<Option<UpdateInfo>> {
         let manifest_url = self.manifest_for(channel);
+        validate_manifest_url(&manifest_url, self.allow_local_http())?;
         let updater = self
             .builder(&manifest_url, CHECK_TIMEOUT)
             .build()
@@ -200,14 +234,8 @@ impl GitHubUpdater {
         let release = releases.latest().ok_or_else(|| {
             AppError::Protocol("The update manifest lists no release.".to_string())
         })?;
+        self.validate_release(release, channel, &manifest_url)?;
         let version = release.version();
-
-        if UpdateChannel::from_version(version) != channel {
-            return Err(AppError::Protocol(format!(
-                "The update manifest returned version {version}, which does not belong to the {} channel.",
-                channel.key()
-            )));
-        }
 
         let is_update = releases.is_update_available().map_err(describe_error)?;
         if !should_prompt_update(is_update, channel, self.build_channel(), manual) {
@@ -229,12 +257,24 @@ impl GitHubUpdater {
         progress: UpdateProgress,
     ) -> AppResult<InstallOutcome> {
         let manifest_url = self.manifest_for(channel);
+        validate_manifest_url(&manifest_url, self.allow_local_http())?;
         let mut builder = self.builder(&manifest_url, DOWNLOAD_TIMEOUT);
         // Install exactly the release the user confirmed; channel switches may
         // target a lower version than the installed build.
         builder.release_tag(version);
         builder.progress_callback(move |downloaded, total| progress(downloaded, total));
         let updater = builder.build().map_err(describe_error)?;
+        let releases = updater.get_latest_release().map_err(describe_error)?;
+        let release = releases
+            .all()
+            .iter()
+            .find(|release| release.version() == version)
+            .ok_or_else(|| {
+                AppError::Protocol(format!(
+                    "The update manifest no longer lists version {version}."
+                ))
+            })?;
+        self.validate_release(release, channel, &manifest_url)?;
         let status = updater.update().map_err(describe_error)?;
         Ok(if status.is_updated() {
             InstallOutcome::Installed
@@ -242,6 +282,80 @@ impl GitHubUpdater {
             InstallOutcome::UpToDate
         })
     }
+}
+
+fn is_loopback(host: Option<&str>) -> bool {
+    matches!(host, Some("127.0.0.1" | "localhost" | "::1" | "[::1]"))
+}
+
+fn validate_manifest_url(raw: &str, allow_local_http: bool) -> AppResult<()> {
+    let url = Url::parse(raw)
+        .map_err(|_| AppError::Protocol("the update manifest URL is not valid".to_string()))?;
+    let no_credentials = url.username().is_empty() && url.password().is_none();
+    let scheme_ok = url.scheme() == "https"
+        || (allow_local_http && url.scheme() == "http" && is_loopback(url.host_str()));
+    if no_credentials && url.host_str().is_some() && scheme_ok {
+        Ok(())
+    } else {
+        Err(AppError::Protocol(
+            "the update manifest URL must use HTTPS without credentials".to_string(),
+        ))
+    }
+}
+
+fn resolve_asset_url(manifest_url: &str, asset_url: &str) -> AppResult<String> {
+    let absolute = Url::parse(asset_url)
+        .ok()
+        .or_else(|| Url::parse(manifest_url).ok()?.join(asset_url).ok())
+        .ok_or_else(|| AppError::Protocol("the update asset URL is not a valid URL".to_string()))?;
+    Ok(absolute.to_string())
+}
+
+fn validate_download_url(raw: &str, allow_local_http: bool) -> AppResult<()> {
+    let url = Url::parse(raw)
+        .map_err(|_| AppError::Protocol("the update asset URL is not valid".to_string()))?;
+    let no_credentials = url.username().is_empty() && url.password().is_none();
+    let scheme_ok = url.scheme() == "https"
+        || (allow_local_http && url.scheme() == "http" && is_loopback(url.host_str()));
+    if no_credentials && url.host_str().is_some() && scheme_ok {
+        Ok(())
+    } else {
+        Err(AppError::Protocol(
+            "the update asset URL must use HTTPS without credentials".to_string(),
+        ))
+    }
+}
+
+fn validate_notes_url(raw: &str) -> AppResult<()> {
+    let url = Url::parse(raw)
+        .map_err(|_| AppError::Protocol("the release notes URL is not valid".to_string()))?;
+    let no_credentials = url.username().is_empty() && url.password().is_none();
+    if url.scheme() == "https" && url.host_str().is_some() && no_credentials {
+        Ok(())
+    } else {
+        Err(AppError::Protocol(
+            "the release notes URL must use HTTPS without credentials".to_string(),
+        ))
+    }
+}
+
+fn validate_digest(digest: Option<&str>) -> AppResult<()> {
+    let Some(digest) = digest else {
+        return Err(AppError::Protocol(
+            "the update manifest asset has no SHA-256 digest".to_string(),
+        ));
+    };
+    let Some(hex) = digest.strip_prefix("sha256:") else {
+        return Err(AppError::Protocol(
+            "the update manifest asset digest is not SHA-256".to_string(),
+        ));
+    };
+    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(AppError::Protocol(
+            "the update manifest asset digest is malformed".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -342,8 +456,8 @@ mod tests {
           "date": "2026-12-14T00:00:00Z",
           "notes_url": "https://github.com/bookshiyi/rundrive/releases/tag/v0.2.0",
           "assets": [
-            { "name": "rundrive-x86_64-unknown-linux-gnu.tar.gz", "url": "rundrive-x86_64-unknown-linux-gnu.tar.gz", "digest": "sha256:00" },
-            { "name": "rundrive-aarch64-unknown-linux-gnu.tar.gz", "url": "rundrive-aarch64-unknown-linux-gnu.tar.gz", "digest": "sha256:01" }
+            { "name": "rundrive-x86_64-unknown-linux-gnu.tar.gz", "url": "rundrive-x86_64-unknown-linux-gnu.tar.gz", "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000" },
+            { "name": "rundrive-aarch64-unknown-linux-gnu.tar.gz", "url": "rundrive-aarch64-unknown-linux-gnu.tar.gz", "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111" }
           ]
         }
       ]
@@ -357,12 +471,91 @@ mod tests {
           "date": "2026-12-18T00:00:00Z",
           "notes_url": "https://github.com/bookshiyi/rundrive/releases/tag/nightly",
           "assets": [
-            { "name": "rundrive-x86_64-unknown-linux-gnu.tar.gz", "url": "rundrive-x86_64-unknown-linux-gnu.tar.gz", "digest": "sha256:00" },
-            { "name": "rundrive-aarch64-unknown-linux-gnu.tar.gz", "url": "rundrive-aarch64-unknown-linux-gnu.tar.gz", "digest": "sha256:01" }
+            { "name": "rundrive-x86_64-unknown-linux-gnu.tar.gz", "url": "rundrive-x86_64-unknown-linux-gnu.tar.gz", "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000" },
+            { "name": "rundrive-aarch64-unknown-linux-gnu.tar.gz", "url": "rundrive-aarch64-unknown-linux-gnu.tar.gz", "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111" }
           ]
         }
       ]
     }"#;
+
+    #[test]
+    fn update_urls_and_digests_enforce_https_and_sha256() {
+        assert!(validate_manifest_url("https://github.com/a/b/latest.json", false).is_ok());
+        assert!(validate_manifest_url("http://github.com/a/b/latest.json", false).is_err());
+        assert!(validate_manifest_url("http://127.0.0.1:1/latest.json", true).is_ok());
+        assert!(validate_manifest_url("https://user:pass@github.com/latest.json", false).is_err());
+        assert!(validate_download_url("https://example.com/app.tar.gz", false).is_ok());
+        assert!(validate_download_url("http://example.com/app.tar.gz", false).is_err());
+        assert!(validate_notes_url("https://github.com/a/b/releases/tag/v1").is_ok());
+        assert!(validate_notes_url("file:///tmp/notes").is_err());
+        assert!(validate_digest(Some(&format!("sha256:{}", "a".repeat(64)))).is_ok());
+        assert!(validate_digest(None).is_err());
+        assert!(validate_digest(Some("sha256:00")).is_err());
+        assert!(validate_digest(Some("md5:abcd")).is_err());
+    }
+
+    #[tokio::test]
+    async fn check_rejects_a_manifest_asset_without_a_digest() {
+        let server = MockServer::start().await;
+        let manifest = MANIFEST
+            .replace(
+                "\"digest\": \"sha256:0000000000000000000000000000000000000000000000000000000000000000\"",
+                "\"digest\": null",
+            )
+            .replace(
+                "\"digest\": \"sha256:1111111111111111111111111111111111111111111111111111111111111111\"",
+                "\"digest\": null",
+            );
+        Mock::given(method("GET"))
+            .and(path("/latest.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(manifest))
+            .mount(&server)
+            .await;
+        let updater =
+            GitHubUpdater::with_manifest_url(format!("{}/latest.json", server.uri()), "0.1.0");
+        let error = updater
+            .check(UpdateChannel::Stable, true)
+            .await
+            .expect_err("an asset without a digest must be rejected");
+        assert!(error.to_string().contains("digest"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn install_rejects_a_manifest_asset_without_a_digest_before_replacing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let install_path = dir.path().join("rundrive");
+        std::fs::write(&install_path, b"old binary").expect("seed old binary");
+        let server = MockServer::start().await;
+        let target = target_triple();
+        let manifest = serde_json::json!({
+            "schema": 1,
+            "releases": [{
+                "version": "0.2.0",
+                "date": "2026-12-14T00:00:00Z",
+                "notes_url": "https://github.com/bookshiyi/rundrive/releases/tag/v0.2.0",
+                "assets": [{
+                    "name": format!("rundrive-{target}.tar.gz"),
+                    "url": format!("{}/rundrive-{target}.tar.gz", server.uri()),
+                }],
+            }],
+        })
+        .to_string();
+        Mock::given(method("GET"))
+            .and(path("/latest.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(manifest))
+            .mount(&server)
+            .await;
+        let updater =
+            GitHubUpdater::with_manifest_url(format!("{}/latest.json", server.uri()), "0.1.0")
+                .with_install_path(&install_path);
+        let progress: UpdateProgress = Arc::new(|_, _| {});
+        let error = updater
+            .install(UpdateChannel::Stable, "0.2.0", progress)
+            .await
+            .expect_err("install must refuse an asset without a digest");
+        assert!(error.to_string().contains("digest"), "{error}");
+        assert_eq!(std::fs::read(&install_path).unwrap(), b"old binary");
+    }
 
     #[test]
     fn each_channel_has_its_own_manifest() {

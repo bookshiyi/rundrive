@@ -20,7 +20,7 @@ It is deliberately narrower than the research survey in
 | Remote deletion | S0 keeps the local file and records a tombstone. Later phases quarantine, then optionally delete. |
 | Deletion guard | No mass deletion without an explicit policy and a threshold; S0 deletes nothing locally. |
 | Large files | Reuse the existing upload session and transfer queue; persist session URLs for restart recovery in S1. |
-| UI | S3. The engine is exercised through `AppServices` and tests first. |
+| UI | S0.5 adds a minimal status/trigger surface; the full sync UI is S3. The engine is exercised through `AppServices` and tests first. |
 
 ## 2. Module layout
 
@@ -353,9 +353,10 @@ DTO mapping:
 - `deleted` facet → `RemoteChange::Delete`;
 - `folder` present → `SyncItemKind::Folder`;
 - `file.hashes.quickXorHash` → `ContentHash`;
-- `parentReference.id` → parent; missing parent on the root is `None`; a
-  missing parent on a non-root item is stored as `NULL` and becomes a planner
-  fault, never a guessed placement;
+- `parentReference.id` → parent; missing parent on the root is `None`; a new
+  non-root item with a missing parent is stored as `NULL` and becomes a planner
+  fault, never a guessed placement; an update that omits `parentReference`
+  keeps the previously stored parent (`COALESCE`) instead of orphaning it;
 - missing `name` on a delete is fine; the store keeps the previous name;
 - missing `lastModifiedDateTime` is the epoch, not “now”.
 
@@ -541,8 +542,9 @@ tokens, URLs, or file contents.
   destination is missing; a full startup scan for orphaned backups is still
   future work.
 - Older kernels without `openat2` fall back to cap-std's userspace resolver;
-  it is not atomic against a same-directory racer. Current Wayland targets use
-  `openat2`. Existing symlink components are refused, but a concurrent swap
+  it is not atomic against a same-directory racer. Current Linux targets
+  (including Wayland and X11) use `openat2`. Existing symlink components are
+  refused, but a concurrent swap
   between the component check and the cap-std operation is still a residual
   race inside the root.
 

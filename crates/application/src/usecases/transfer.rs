@@ -178,8 +178,16 @@ impl DownloadSink for ProgressSink<'_> {
         Ok(())
     }
 
+    async fn sync(&mut self) -> AppResult<()> {
+        self.inner.sync().await
+    }
+
     async fn finish(&mut self) -> AppResult<()> {
         self.inner.finish().await
+    }
+
+    async fn finish_new(&mut self) -> AppResult<()> {
+        self.inner.finish_new().await
     }
 
     async fn abort(&mut self) {

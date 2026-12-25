@@ -209,6 +209,42 @@ async fn a_closed_sink_rejects_more_writes() {
 }
 
 #[tokio::test]
+async fn a_stale_regular_partial_is_replaced_on_retry() {
+    let dir = tempdir().unwrap();
+    let destination = dir.path().join("report.pdf");
+    let partial = destination.with_file_name("report.pdf.t1.partial");
+    std::fs::write(&partial, b"stale bytes").unwrap();
+
+    let mut sink = PartialFile::create(&destination, &transfer_id("t1"))
+        .await
+        .unwrap();
+    sink.write_chunk(b"fresh").await.unwrap();
+    sink.finish().await.unwrap();
+    assert_eq!(std::fs::read(&destination).unwrap(), b"fresh");
+    assert!(!partial.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlink_at_the_partial_path_is_not_followed() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempdir().unwrap();
+    let destination = dir.path().join("report.pdf");
+    let victim = dir.path().join("victim.txt");
+    std::fs::write(&victim, b"keep me").unwrap();
+    let partial = destination.with_file_name("report.pdf.t1.partial");
+    symlink(&victim, &partial).unwrap();
+
+    let result = PartialFile::create(&destination, &transfer_id("t1")).await;
+    assert!(
+        matches!(result, Err(AppError::Io(_))),
+        "a planted symlink at the partial path must be refused"
+    );
+    assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+}
+
+#[tokio::test]
 async fn failed_commit_removes_the_partial_file() {
     let dir = tempdir().unwrap();
     let destination = dir.path().join("target");

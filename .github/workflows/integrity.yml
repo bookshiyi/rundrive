@@ -1,6 +1,6 @@
 name: Integrity
 
-# 被 ci.yml 和 release.yml 复用：Linux/Wayland 是唯一支持平台。
+# 被 ci.yml 和 release.yml 复用：Linux（Wayland 与 X11 via CPUI）是唯一支持平台。
 on:
   workflow_call:
 
@@ -47,37 +47,35 @@ jobs:
       - name: Update apt lists
         run: sudo apt-get update
 
-      # Wayland-only：故意不装 libxkbcommon-x11-dev / libx11-dev。
-      # 如果这里开始需要 X11 头文件，说明 feature 配置退化了。
+      # CPUI 支持 Linux 的 Wayland 与 X11 后端；安装两者所需的开发库。
       - name: Install Linux dependencies
         uses: awalsh128/cache-apt-pkgs-action@v2
         with:
           packages: >-
             clang libclang-dev cmake pkg-config lld
-            libwayland-dev libxkbcommon-dev
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev
+            libx11-dev libx11-xcb-dev libxcb1-dev
+            libxcursor-dev libxi-dev
             libfontconfig1-dev libfreetype-dev
-            libvulkan-dev
           # 换了 Ubuntu 大版本或包列表就递增。
-          version: 2.0
+          version: 4.0
 
       - name: Format
         run: cargo fmt --all --check
 
-      # 对应 AGENTS.md 的 Wayland 检查。gpui-kit 1.x 使用官方 GPUI 0.3，
-      # 真正决定 Linux 后端的是 gpui_platform_linux 自己的 wayland/x11 feature。
-      - name: Verify Wayland-only feature set
+      # 对应 AGENTS.md 的 CPUI 检查：CPUI 在依赖图中，旧的 GPUI 已移除。
+      - name: Verify CPUI dependency set
         shell: bash
         run: |
-          tree="$(cargo tree -e features -i gpui_platform_linux --locked)"
-          if grep -q 'gpui_platform_linux feature "x11"' <<<"$tree"; then
-            echo "::error::gpui_platform_linux is built with x11; RunDrive is Wayland-only"
+          if ! cargo tree -i cpui --locked >/dev/null; then
+            echo "::error::cpui is missing from the dependency graph"
             exit 1
           fi
-          if ! grep -q 'gpui_platform_linux feature "wayland"' <<<"$tree"; then
-            echo "::error::gpui_platform_linux is missing the wayland feature"
+          if cargo tree -i gpui --locked >/dev/null 2>&1; then
+            echo "::error::gpui is still in the dependency graph"
             exit 1
           fi
-          echo "Wayland backend present, no gpui_platform_linux x11 feature"
+          echo "CPUI present, GPUI absent"
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

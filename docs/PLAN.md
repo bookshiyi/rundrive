@@ -1,7 +1,7 @@
 # RunDrive — Architecture & MVP Plan
 
-Status: implemented (MVP); architecture converged 2026-12-15
-Last updated: 2026-12-23
+Status: implemented (MVP); CPUI migration implementation and automated verification complete, remaining manual GUI checks tracked in docs/CPUI_MIGRATION_PLAN.md
+Last updated: 2026-12-25
 
 ## 1. Product decisions
 
@@ -10,7 +10,7 @@ Last updated: 2026-12-23
 | App name | RunDrive |
 | Publisher | bookshiyi |
 | License | MIT |
-| Platform | Linux, Wayland only (MVP) |
+| Platform | Linux; Wayland and X11 via CPUI (MVP) |
 | Account type | Personal Microsoft OneDrive only |
 | Account count | One (MVP) |
 | MVP mode | Plan C: remote browser + on-demand upload/download |
@@ -26,65 +26,54 @@ The app is for the user's own files. Do not position it as a backup/system-data 
 
 ## 2. UI stack
 
-- **Longbridge GPUI Kit** (`gpui-kit` 1.1.x), not iamnbutler's `gpuikit`.
-- GPUI Kit 1.x pins the official **`gpui` 0.3.0**, which provides the Wayland-only platform crates (`gpui_platform_linux`).
-- Use GPUI types through `gpui_kit::*`; do not add a separate `gpui` dependency unless a direct API requires it.
-- Use `gpui_kit::*` for GPUI APIs and `gpui_kit::component::*` for styled components.
-- Use GPUI Kit's own default assets and components where possible.
+- **CPUI** (`cpui` 0.4.x) as the only UI framework; GPUI/GPUI Kit is removed.
+- Official optional CPUI crates where needed: `cpui-desktop` for the tray and
+  `cpui-test` for headless UI tests.
+- Use CPUI types inside `crates/ui` only; domain and application stay
+  UI-framework-free.
+- CPUI's Linux support covers both Wayland and X11. Wayland-only is relaxed on
+  the CPUI migration branch; no Windows/macOS target and no autostart.
 
-### Wayland-only Cargo configuration
+### CPUI Cargo configuration
 
 ```toml
 [dependencies]
-gpui-kit = { version = "1.1.0", default-features = false, features = [
-    "gpui-pre",
-    "component",
-    "assets",
-] }
+cpui = "0.4.3"
+cpui-desktop = "0.4.3"
 ```
 
-Why:
-
-- default features include `x11`; `default-features = false` removes it;
-- in 1.x the `gpui-pre` feature name is retained and enables the official GPUI engine and its platform crates;
-- `component` and `assets` provide the styled component library and icons.
-
-Verify with the same assertion CI runs:
-
-```bash
-tree="$(cargo tree -e features -i gpui_platform_linux --locked)"
-grep -q 'gpui_platform_linux feature "wayland"' <<<"$tree"
-! grep -q 'gpui_platform_linux feature "x11"' <<<"$tree"
-```
-
-Expected: the Wayland backend feature is present and `gpui_platform_linux` has no
-`x11` feature.
+`cpui-test = "0.4.3"` is a dev-dependency. Pin the 0.4.x line and commit
+`Cargo.lock`. See `docs/cpui-integration.md` for verified APIs.
 
 ### Keyring async runtime
 
-`gpui_platform_linux` pulls `oo7` with its `async-std` / `async-io` runtime.
-RunDrive's own `oo7` dependency must use the same `async-std` feature (not
-`tokio`), otherwise feature unification enables both `ashpd` runtimes and the
-build fails.
+CPUI's Linux accessibility/notification dependencies use `zbus` with
+`async-io`, while RunDrive uses `oo7` with `async-std`. Keep `oo7` on
+`async-std` (not `tokio`) and verify the feature graph stays compatible when
+upgrading CPUI.
 
 ### Linux build dependencies (Arch / Ubuntu equivalent)
 
-Arch:
+Arch (CPUI uses both Wayland and X11 on Linux):
 
 ```bash
 sudo pacman -S --needed base-devel pkgconf clang cmake lld fontconfig \
-  wayland libxkbcommon vulkan-icd-loader
+  wayland libxkbcommon libx11 libxcb libxkbcommon-x11 libxcursor libxi
 ```
 
 Ubuntu/Debian (the same set CI installs):
 
 ```bash
 sudo apt install -y build-essential pkg-config clang libclang-dev cmake lld \
-  libwayland-dev libxkbcommon-dev libfontconfig1-dev libfreetype-dev \
-  libvulkan-dev
+  libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev \
+  libx11-xcb-dev libxcb1-dev libxcursor-dev libxi-dev \
+  libfontconfig1-dev libfreetype-dev
 ```
 
-Runtime: a working Vulkan or OpenGL driver; `xdg-desktop-portal` plus a desktop portal backend for file dialogs.
+Runtime: no GPU driver is required (CPUI renders on the CPU); Wayland and X11
+libraries (including `libXcursor` and `libXi`, which winit's X11 backend loads
+dynamically); `xdg-desktop-portal` plus a desktop portal backend (or
+zenity/kdialog) for file dialogs.
 
 ## 3. Why this MVP shape
 
@@ -108,10 +97,10 @@ state. See `docs/SYNC_PLAN.md`.
 rundrive/
   Cargo.toml                  # workspace
   crates/
-    domain/                   # pure models, no IO, no serde, no GPUI
+    domain/                   # pure models, no IO, no serde, no CPUI
     application/              # use cases, ports, orchestration
     infrastructure/           # Graph, OAuth, keyring, HTTP, platform
-    ui/                       # GPUI Kit views and view models
+    ui/                       # CPUI views and view models
     app/                      # composition root, main(), config
   docs/
   GOAL.md
@@ -128,7 +117,7 @@ app ─────────────► ui + infrastructure + application
 
 Hard rules:
 
-- `domain` must not depend on `serde`, `reqwest`, `rusqlite`, `gpui`, or `tokio`.
+- `domain` must not depend on `serde`, `reqwest`, `rusqlite`, `cpui`, or `tokio`.
 - `application` defines ports and use cases; it must not import `infrastructure` or `ui`.
 - `infrastructure` implements ports; Graph DTOs stay here.
 - `ui` must not call Graph directly or read tokens directly.
@@ -318,7 +307,7 @@ Use one `reqwest::Client` with:
   request timeout** so a long download can stream for hours;
 - `User-Agent: RunDrive/<build-version>` (Nightly builds use the injected version).
 
-All HTTP work runs on a dedicated Tokio runtime in a background thread. GPUI has its own executors and is not a Tokio reactor. Bridge through channels.
+All HTTP work runs on a dedicated Tokio runtime in a background thread. CPUI runs its UI on the main thread and is not a Tokio reactor. Bridge through channels and wake the CPUI event loop with a `Waker`.
 
 ### 8.4 Credentials
 
@@ -353,9 +342,10 @@ The Microsoft registration is source configuration in `config/app.toml`,
 compiled into the binary with `include_str!`; it is never read from the user's
 config directory or environment.
 
-## 9. UI plan (GPUI Kit)
+## 9. UI plan (CPUI)
 
-Use GPUI Kit components rather than hand-rolling controls.
+Use CPUI widgets and immediate-mode drawing rather than hand-rolling controls.
+The pure `UiState` reducer stays framework-independent.
 
 ### Screens
 
@@ -378,7 +368,7 @@ Use GPUI Kit components rather than hand-rolling controls.
    - completed/cancelled rows can be cleared; failed rows remain retryable.
 
 4. **Settings**
-   - account, theme, about;
+   - account, theme, update channel, updates/update status, release notes, about;
    - sign out;
    - no client-id information is displayed or configurable in the GUI; the
      registration is compiled into the binary.
@@ -386,25 +376,24 @@ Use GPUI Kit components rather than hand-rolling controls.
 5. **Tray**
    - “Show RunDrive”
    - “Quit”
-   - use `ksni` (pure Rust StatusNotifierItem); GNOME needs the AppIndicator extension, KDE works out of the box.
-   - tray callbacks run on their own thread; forward actions to the GPUI foreground via a channel.
+   - use `cpui-desktop::Tray` (StatusNotifierItem on Linux); GNOME needs the AppIndicator extension, KDE works out of the box.
+   - tray events are polled in CPUI's `App::update` and combined with the main window lifecycle.
 
 ### State and async patterns
 
-- `RunDriveApp` is the root `Entity`; pure `UiState` reducers own screen state and
-  are unit-tested without GPUI.
-- `cx.spawn` for foreground tasks that await channel messages and update entities.
+- `RunDriveApp` implements `cpui::App`; pure `UiState` reducers own screen state
+  and are unit-tested without CPUI.
 - Backend work runs on the injected `TaskSpawner` and returns `UiAction`s over a
-  channel; call `cx.notify()` after applying them.
+  channel; call the stored `cpui::Waker` after sending results and drain the
+  channel on `ui`/`update`.
 - Never block the UI thread on HTTP, keyring, or file IO.
 - The UI reads domain/application view models only; Graph DTOs stay in
   infrastructure.
 
 ### File dialogs
 
-Use GPUI's platform file dialog APIs (`prompt_for_paths`, `prompt_for_new_path`)
-directly. On Linux these use the XDG desktop portal; there is no separate
-dialog wrapper.
+Use CPUI's built-in file dialog APIs (`FileDialog`). On Linux these use the
+XDG desktop portal, zenity, or kdialog depending on what is available.
 
 ## 10. Error handling and UX
 
@@ -449,9 +438,11 @@ Development is test-driven: write a failing test first, implement the smallest c
   - untrusted paging links and pre-authenticated URL redaction.
 - Filesystem tests with `tempfile`: `.partial` writes, atomic rename, abort, and
   the closed-sink state machine.
-- UI: pure reducer tests plus headless GPUI smoke renders. Do not pixel-test.
-- Architecture fitness tests assert crate dependency direction and the
-  Wayland-only `gpui-kit` feature set.
+- UI: pure reducer tests plus headless CPUI smoke tests via `cpui-test`. Do not
+  pixel-test by default.
+- Architecture fitness tests assert crate dependency direction, the CPUI-only
+  UI boundary (`cpui`/`cpui-desktop` only in `ui`), and that no GPUI/GPUI Kit or
+  `ksni` dependencies remain in any manifest.
 - Async tests: `#[tokio::test]`.
 - Optional manual integration test against a real personal OneDrive account,
   ignored by default. Never commit tokens.

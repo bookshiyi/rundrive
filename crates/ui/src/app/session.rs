@@ -5,7 +5,7 @@ impl RunDriveApp {
     // Session
     // -----------------------------------------------------------------------
 
-    pub(super) fn pump_events(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn pump_events(&mut self) {
         let Some(mut events) = self
             .backend
             .as_mut()
@@ -13,10 +13,12 @@ impl RunDriveApp {
         else {
             return;
         };
-        let Some(handle) = self.window_handle else {
+        let Some(spawner) = self.spawner() else {
             return;
         };
-        cx.spawn(async move |this, cx| {
+        let sender = self.action_tx.clone();
+        let waker = self.waker.clone();
+        spawner.spawn(Box::pin(async move {
             'events: loop {
                 let actions: Vec<UiAction> = match events.recv().await {
                     Ok(event) => crate::state::action_for_event(&event).into_iter().collect(),
@@ -39,30 +41,31 @@ impl RunDriveApp {
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 };
-                let updated = cx.update_window(handle, |_, _window, cx| {
-                    this.update(cx, |this, cx| {
-                        for action in actions {
-                            this.apply_ui_action(action, cx);
-                        }
-                    })
-                    .is_ok()
-                });
-                if !matches!(updated, Ok(true)) {
-                    break;
+                for action in actions {
+                    if sender.send(action).is_err() {
+                        break 'events;
+                    }
+                    if let Some(waker) = &waker {
+                        waker.wake();
+                    }
                 }
             }
-        })
-        .detach();
+        }));
     }
 
-    pub(super) fn restore(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn restore(&mut self) {
         let Some(services) = self.services() else {
+            #[cfg(test)]
+            if let Some(seam) = &mut self.test_backend {
+                seam.restore_attempts += 1;
+                self.state.apply(UiAction::RestoreStarted);
+            }
             return;
         };
         self.state.apply(UiAction::RestoreStarted);
         let session_id = self.state.session_id();
-        cx.notify();
-        self.spawn_actions(cx, async move {
+        self.wake();
+        self.spawn_actions(async move {
             match services.restore_session().await {
                 Ok(Some(account)) => {
                     let account_id = account.id().clone();
@@ -87,14 +90,14 @@ impl RunDriveApp {
         });
     }
 
-    pub(crate) fn sign_in(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sign_in(&mut self) {
         let Some(services) = self.services() else {
             return;
         };
         self.state.apply(UiAction::SignInStarted);
         let session_id = self.state.session_id();
-        cx.notify();
-        self.spawn_actions(cx, async move {
+        self.wake();
+        self.spawn_actions(async move {
             match services.sign_in().await {
                 Ok(account) => {
                     let account_id = account.id().clone();
@@ -118,13 +121,14 @@ impl RunDriveApp {
         });
     }
 
-    pub(crate) fn sign_out(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sign_out(&mut self) {
+        self.clear_transient_state();
         let Some(services) = self.services() else {
             return;
         };
         self.state.apply(UiAction::SignOutStarted);
-        cx.notify();
-        self.spawn_actions(cx, async move {
+        self.wake();
+        self.spawn_actions(async move {
             match services.sign_out().await {
                 Ok(()) => vec![UiAction::SignedOut],
                 Err(error) => {

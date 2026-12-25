@@ -5,27 +5,21 @@ impl RunDriveApp {
     // Settings
     // -----------------------------------------------------------------------
 
-    pub(crate) fn set_theme(
-        &mut self,
-        theme: ThemeChoice,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn set_theme(&mut self, theme: ThemeChoice) {
         self.state
             .apply(UiAction::Settings(SettingsAction::ThemeChanged(theme)));
-        crate::theme::apply(theme, Some(window), cx);
-        cx.notify();
+        self.wake();
     }
 
-    pub(crate) fn set_update_channel(&mut self, channel: UpdateChannel, cx: &mut Context<Self>) {
+    pub(crate) fn set_update_channel(&mut self, channel: UpdateChannel) {
         self.state
             .apply(UiAction::Settings(SettingsAction::UpdateChannelChanged(
                 channel,
             )));
-        cx.notify();
+        self.wake();
     }
 
-    pub(crate) fn save_settings(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn save_settings(&mut self) {
         let Some(services) = self.services() else {
             return;
         };
@@ -45,15 +39,13 @@ impl RunDriveApp {
                     "An update is in progress; wait for it to finish before changing the update channel."
                         .to_string(),
                 )));
-            cx.notify();
+            self.wake();
             return;
         }
         self.state
             .apply(UiAction::Settings(SettingsAction::SaveRequested));
-        let Some(handle) = self.window_handle else {
-            return;
-        };
-        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel::<UiAction>();
+        let sender = self.action_tx.clone();
+        let waker = self.waker.clone();
         spawner.spawn(Box::pin(async move {
             let settings = AppSettings {
                 theme: Some(theme.as_str().to_string()),
@@ -73,8 +65,11 @@ impl RunDriveApp {
                     "settings save task failed: {error}"
                 ))),
             };
-            let _ = sender.send(action);
+            if sender.send(action).is_ok()
+                && let Some(waker) = &waker
+            {
+                waker.wake();
+            }
         }));
-        self.forward_actions(cx, handle, receiver);
     }
 }

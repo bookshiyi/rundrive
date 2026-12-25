@@ -4,7 +4,7 @@ use rundrive_application::{AppEvent, EventSink};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 /// Event sink that forwards application events to the UI over a Tokio
-/// unbounded channel. Tokio channels do not require a reactor, so the GPUI
+/// unbounded channel. Tokio channels do not require a reactor, so the CPUI
 /// foreground can drain them without owning a runtime.
 #[derive(Debug)]
 pub struct ChannelEventSink {

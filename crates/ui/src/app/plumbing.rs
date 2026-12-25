@@ -5,51 +5,32 @@ impl RunDriveApp {
     // Plumbing
     // -----------------------------------------------------------------------
 
-    pub(super) fn spawn_actions<F>(&mut self, cx: &mut Context<Self>, future: F)
+    /// Spawns async work on the existing runtime and forwards its results to the
+    /// UI thread through the shared action channel, waking CPUI after each batch.
+    pub(super) fn spawn_actions<F>(&mut self, future: F)
     where
         F: Future<Output = Vec<UiAction>> + Send + 'static,
     {
         let Some(spawner) = self.spawner() else {
             return;
         };
-        let Some(handle) = self.window_handle else {
-            return;
-        };
-        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel::<UiAction>();
+        let sender = self.action_tx.clone();
+        let waker = self.waker.clone();
         spawner.spawn(Box::pin(async move {
             for action in future.await {
                 if sender.send(action).is_err() {
                     break;
                 }
-            }
-        }));
-        self.forward_actions(cx, handle, receiver);
-    }
-
-    /// Applies actions produced off the GPUI thread back on the foreground.
-    pub(super) fn forward_actions(
-        &self,
-        cx: &mut Context<Self>,
-        handle: AnyWindowHandle,
-        mut receiver: tokio::sync::mpsc::UnboundedReceiver<UiAction>,
-    ) {
-        cx.spawn(async move |this, cx| {
-            while let Some(action) = receiver.recv().await {
-                let updated = cx.update_window(handle, |_, _window, cx| {
-                    this.update(cx, |this, cx| this.apply_ui_action(action, cx))
-                        .is_ok()
-                });
-                if !matches!(updated, Ok(true)) {
-                    break;
+                if let Some(waker) = &waker {
+                    waker.wake();
                 }
             }
-        })
-        .detach();
+        }));
     }
 
-    pub(super) fn apply_ui_action(&mut self, action: UiAction, cx: &mut Context<Self>) {
+    pub(super) fn apply_ui_action(&mut self, action: UiAction) {
         if matches!(action, UiAction::QueueRefreshRequested) {
-            self.refresh_queue(cx);
+            self.refresh_queue();
             return;
         }
         let current_session = self.state.session_id();
@@ -67,6 +48,10 @@ impl RunDriveApp {
             UiAction::RestoreFinished(Some(_)) | UiAction::SignInFinished(_)
         );
         let update_installed = matches!(&action, UiAction::Update(UpdateAction::Installed));
+        let signed_out = matches!(
+            &action,
+            UiAction::SignedOut | UiAction::SignedOutWithError(_)
+        );
         let saved_channel = match &action {
             UiAction::Settings(SettingsAction::SaveSucceeded { update_channel, .. }) => {
                 Some(*update_channel)
@@ -75,13 +60,6 @@ impl RunDriveApp {
         };
         let previous_saved_channel = self.state.settings().saved_update_channel();
 
-        let browser_changed = matches!(
-            action,
-            UiAction::Browser(_)
-                | UiAction::DriveLoaded { .. }
-                | UiAction::SignedOut
-                | UiAction::SignedOutWithError(_)
-        );
         let finished_upload = match &action {
             UiAction::TransferUpdated(transfer) => {
                 transfer.state() == rundrive_domain::TransferState::Done
@@ -106,54 +84,36 @@ impl RunDriveApp {
         };
 
         self.state.apply(action);
-
-        if browser_changed {
-            self.sync_table(cx);
+        if signed_out {
+            self.clear_transient_state();
         }
+
         if session_ready {
             // A reopened window (or a restored session) must show transfers that
             // were already running in the backend before it appeared.
-            self.refresh_queue(cx);
+            self.refresh_queue();
         }
         if load_first_page && self.state.is_signed_in() {
-            self.load_folder(cx);
+            self.load_folder();
         }
         if finished_upload && self.state.is_signed_in() && self.state.browser().has_drive() {
-            self.refresh(cx);
+            self.refresh();
         }
         if update_installed {
-            self.schedule_restart(cx);
+            self.schedule_restart();
         }
         if let Some(channel) = saved_channel
             && channel != previous_saved_channel
         {
             self.state
                 .apply(UiAction::Update(UpdateAction::ChannelChanged(channel)));
-            self.start_update_check(true, cx);
+            self.start_update_check(true);
         }
 
-        cx.notify();
+        self.wake();
     }
 
-    pub(super) fn sync_table(&mut self, cx: &mut Context<Self>) {
-        let table = self.table.clone();
-        let rows: Vec<DriveItem> = self
-            .state
-            .browser()
-            .visible_items()
-            .into_iter()
-            .cloned()
-            .collect();
-        let loading = self.state.browser().is_loading();
-        table.update(cx, |table, cx| {
-            let delegate = table.delegate_mut();
-            delegate.set_items(rows);
-            delegate.set_loading(loading);
-            table.refresh(cx);
-        });
-    }
-
-    pub(super) fn report_failure(&mut self, message: String, cx: &mut Context<Self>) {
-        self.apply_ui_action(UiAction::Failed(message), cx);
+    pub(crate) fn report_failure(&mut self, message: String) {
+        self.apply_ui_action(UiAction::Failed(message));
     }
 }

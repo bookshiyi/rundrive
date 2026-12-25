@@ -19,10 +19,8 @@ rundrive-domain.workspace = true
 rundrive-infrastructure.workspace = true
 rundrive-ui.workspace = true
 directories.workspace = true
-ksni.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-gpui-kit.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

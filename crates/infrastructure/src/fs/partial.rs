@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use rundrive_application::{AppResult, DownloadSink};
 use rundrive_domain::{AppError, LocalPath, TransferId};
-use tokio::fs::{File, OpenOptions};
+use tokio::fs::File;
 use tokio::io::{AsyncWriteExt, BufWriter};
 
 enum SinkState {
@@ -32,15 +32,40 @@ impl PartialFile {
     pub async fn create(destination: &Path, transfer_id: &TransferId) -> AppResult<Self> {
         let destination = LocalPath::new(destination.to_path_buf())?;
         let partial = destination.partial_path_for(transfer_id)?;
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&partial)
-            .await
-            .map_err(|error| {
-                AppError::Io(format!("could not create {}: {error}", partial.display()))
-            })?;
+        // `create_new` (O_CREAT|O_EXCL) refuses to follow a pre-existing file
+        // or symlink at the predictable partial path. A leftover regular file
+        // from a failed transfer is unlinked and retried once so retrying the
+        // same transfer id can recover; symlinks and directories are refused.
+        let file = match open_new_private(&partial) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let metadata = std::fs::symlink_metadata(&partial).map_err(|error| {
+                    AppError::Io(format!("could not inspect {}: {error}", partial.display()))
+                })?;
+                if !metadata.file_type().is_file() {
+                    return Err(AppError::Io(format!(
+                        "could not create {}: an existing symlink or non-file is in the way",
+                        partial.display()
+                    )));
+                }
+                std::fs::remove_file(&partial).map_err(|error| {
+                    AppError::Io(format!(
+                        "could not remove stale partial {}: {error}",
+                        partial.display()
+                    ))
+                })?;
+                open_new_private(&partial).map_err(|error| {
+                    AppError::Io(format!("could not create {}: {error}", partial.display()))
+                })?
+            }
+            Err(error) => {
+                return Err(AppError::Io(format!(
+                    "could not create {}: {error}",
+                    partial.display()
+                )));
+            }
+        };
+        let file = File::from_std(file);
         Ok(Self {
             destination: destination.into_path_buf(),
             partial,
@@ -49,8 +74,36 @@ impl PartialFile {
     }
 }
 
+fn open_new_private(partial: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(partial)
+}
+
 #[async_trait]
 impl DownloadSink for PartialFile {
+    async fn sync(&mut self) -> AppResult<()> {
+        let SinkState::Open(writer) = &mut self.state else {
+            return Err(AppError::Io(
+                "download target is already closed".to_string(),
+            ));
+        };
+        writer
+            .flush()
+            .await
+            .map_err(|error| AppError::Io(error.to_string()))?;
+        writer
+            .get_ref()
+            .sync_all()
+            .await
+            .map_err(|error| AppError::Io(error.to_string()))
+    }
+
     async fn write_chunk(&mut self, chunk: &[u8]) -> AppResult<()> {
         let SinkState::Open(writer) = &mut self.state else {
             return Err(AppError::Io(

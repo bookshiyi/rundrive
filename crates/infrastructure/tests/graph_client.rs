@@ -471,6 +471,40 @@ async fn create_upload_session_posts_the_item_metadata() {
 }
 
 #[tokio::test]
+async fn create_upload_session_rejects_malformed_or_credentialed_upload_urls() {
+    for bad_url in [
+        "not a url",
+        "file:///tmp/upload-session",
+        "https://user:secret@example.com/upload-session",
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/me/drive/items/folder-1:/big.bin:/createUploadSession",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "uploadUrl": bad_url,
+                "expirationDateTime": "2026-12-13T13:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+        let (client, _, _) = test_client(&server).await;
+        let error = client
+            .create_upload_session(
+                &ItemId::new("folder-1").unwrap(),
+                &ItemName::new("big.bin").unwrap(),
+                &CancelToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, AppError::Protocol(_)),
+            "{bad_url:?} must be rejected as a protocol error, got {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn upload_chunk_sends_content_range_and_parses_progress() {
     let server = MockServer::start().await;
     Mock::given(method("PUT"))

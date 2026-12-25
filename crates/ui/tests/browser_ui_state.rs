@@ -1,6 +1,6 @@
 //! Red tests for the pure browser/queue/settings reducers.
 //!
-//! These exercise the view model without GPUI, a window, or a network. They are
+//! These exercise the view model without CPUI, a window, or a network. They are
 //! written before the reducer exists so the failures are meaningful.
 
 use chrono::{TimeZone, Utc};
@@ -885,6 +885,22 @@ fn loading_the_drive_seeds_the_browser_root() {
     assert!(state.browser().has_drive());
     assert_eq!(state.browser().root_item_id(), Some(&item_id("root-1")));
     assert!(state.browser().items().is_empty());
+}
+
+#[test]
+fn editing_after_a_save_failure_clears_the_stale_error() {
+    let mut settings = SettingsState::new();
+    settings.apply(SettingsAction::Loaded {
+        theme: ThemeChoice::System,
+        update_channel: UpdateChannel::Stable,
+    });
+    settings.apply(SettingsAction::SaveFailed("disk full".to_string()));
+    assert_eq!(settings.save_error(), Some("disk full"));
+    settings.apply(SettingsAction::ThemeChanged(ThemeChoice::Dark));
+    assert!(settings.save_error().is_none());
+    settings.apply(SettingsAction::SaveFailed("disk full".to_string()));
+    settings.apply(SettingsAction::UpdateChannelChanged(UpdateChannel::Nightly));
+    assert!(settings.save_error().is_none());
 }
 
 #[test]

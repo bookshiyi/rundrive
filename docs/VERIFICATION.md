@@ -4,11 +4,13 @@ Use this after the automated suite passes. The automated tests do not need a Mic
 
 ## Prerequisites
 
-- Linux desktop running Wayland (`echo "$XDG_SESSION_TYPE"` → `wayland`).
-- A working Vulkan or OpenGL driver.
-- `xdg-desktop-portal` and a file-chooser portal backend.
+- Linux desktop running Wayland or X11 (CPUI supports both).
+- `xdg-desktop-portal` and a file-chooser portal backend (or zenity/kdialog where
+  CPUI falls back to them).
 - A Secret Service provider (GNOME Keyring, KWallet, etc.); RunDrive talks to it
   through `oo7`.
+- On X11, `libXcursor` and `libXi` are required in addition to the X11/xcb
+  libraries because winit's X11 backend loads them dynamically.
 - A personal Microsoft account for the live flow. No Microsoft developer setup
   is required; the public client registration is compiled into the binary.
 
@@ -25,26 +27,23 @@ python3 -m unittest discover -s .github/packaging/tests -v
 
 Expected: all pass. The Secret Service live test remains ignored unless explicitly run.
 
-Wayland-only checks:
+CPUI dependency checks:
 
 ```bash
-cargo tree -e features -p gpui_platform_linux -f "{p} {f}"
-cargo tree -e features -p gpui_platform -f "{p} {f}"
-cargo tree -i x11rb        # must be "package not found"
-cargo tree -i x11-dl       # must be "package not found"
-ldd target/debug/rundrive | grep -i x11   # must be empty
+cargo tree -i cpui --locked          # CPUI must be present
+! cargo tree -i gpui --locked        # GPUI must be gone
 ```
 
 ## Tray smoke test (no Microsoft account needed)
 
-The tray can be verified over D-Bus while the app shows onboarding:
+The tray can be verified over D-Bus while the app is running:
 
 ```bash
 ./target/debug/rundrive >/tmp/rundrive.log 2>&1 &
 pid=$!
-sleep 6
+sleep 4
 
-name=$(busctl --user list | awk '/StatusNotifierItem-.*rundrive/ {print $1; exit}')
+name=$(busctl --user list --no-pager | awk -v pid="$pid" '$0 ~ "StatusNotifierItem-" pid "-" {print $1; exit}')
 echo "$name"
 gdbus introspect --session --dest "$name" --object-path /StatusNotifierItem | head
 gdbus call --session --dest "$name" --object-path /StatusNotifierItem \
@@ -61,9 +60,15 @@ sleep 2
 ps -p "$pid" >/dev/null && echo STILL_RUNNING || echo EXITED
 ```
 
-Observed on 2026-12-14 (Plasma 6 Wayland): the SNI name was
+Observed on 2026-12-14 (GPUI/ksni, Plasma 6 Wayland): the SNI name was
 `org.kde.StatusNotifierItem-<pid>-1`, `Activate` returned `()`, process stayed
 alive, and clicking the `Quit` menu item exited the process cleanly.
+
+Observed on 2026-12-25 (CPUI/cpui-desktop, Plasma Wayland): the SNI registered
+as `org.kde.StatusNotifierItem-<pid>-1` with title/id
+`io.github.bookshiyi.rundrive`, tooltip `RunDrive`, and menu ids
+1 = `Show RunDrive`, 2 = separator, 3 = `Quit`. Clicking Quit over D-Bus made
+the process exit with status 0.
 
 ## Live flow
 
@@ -141,8 +146,8 @@ alive, and clicking the `Quit` menu item exited the process cleanly.
     - install the `.deb` on Debian/Ubuntu, `.rpm` on Fedora/RHEL, Arch
       `.pkg.tar.zst` or `rundrive-nightly-bin` from AUR, and run the AppImage
       with and without `APPIMAGE_EXTRACT_AND_RUN=1`;
-    - verify the binary starts on Wayland, desktop entry/icon are installed, and
-      `xdg-desktop-portal` plus a portal backend are present;
+    - verify the binary starts on Wayland and X11, desktop entry/icon are installed,
+      and `xdg-desktop-portal` plus a portal backend are present;
     - confirm `latest.json` lists the two tar.gz assets with matching SHA-256 and
       both stable and Nightly channels reject a manifest from the wrong channel;
     - after a Nightly release, verify the rolling `nightly` manifest URL works,
@@ -151,11 +156,11 @@ alive, and clicking the `Quit` menu item exited the process cleanly.
 ## Expected limitations
 
 - The OAuth loopback listener binds IPv4 (`127.0.0.1`) only. If the browser resolves `localhost` to `::1` and does not fall back to IPv4, the callback never arrives; dual-stack binding is intentionally out of scope for the MVP.
-- Wayland compositors may only mark the window as demanding attention on tray “Show”; forced focus is not guaranteed.
+- Wayland compositors may only mark the window as demanding attention on tray “Show”; forced focus is not guaranteed (X11 focus behavior follows CPUI).
 - Phase 1 is a remote browser with on-demand transfers. Phase 2 adds an
   independent sync engine; S0 (read-only mirror) is implemented but not started
   by the UI yet.
-- Business/SharePoint, shared folders, multi-account, FUSE, autostart, and X11 are out of scope.
+- Business/SharePoint, shared folders, multi-account, FUSE, and autostart are out of scope.
 - If the app is sandboxed (Flatpak), Secret Service may need the portal backend; native builds are the primary target.
 
 ## Record results

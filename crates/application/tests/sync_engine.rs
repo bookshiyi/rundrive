@@ -430,6 +430,9 @@ struct FakeLocal {
     hash_calls: Arc<std::sync::atomic::AtomicUsize>,
     fail_hash_on_call: Arc<Mutex<Option<usize>>>,
     fail_metadata_for: Arc<Mutex<Option<String>>>,
+    hash_gate_armed: Arc<AtomicBool>,
+    hash_gate_started: Arc<Notify>,
+    hash_gate_release: Arc<Notify>,
 }
 
 struct FileSink {
@@ -503,6 +506,10 @@ impl SyncLocalStore for FakeLocal {
             || *self.fail_hash_on_call.lock().unwrap() == Some(call)
         {
             return Err(AppError::Io("injected hash failure".to_string()));
+        }
+        if self.hash_gate_armed.swap(false, Ordering::SeqCst) {
+            self.hash_gate_started.notify_one();
+            self.hash_gate_release.notified().await;
         }
         let path = path.to_path_buf();
         tokio::task::spawn_blocking(move || {
@@ -2267,6 +2274,113 @@ async fn a_sign_out_barrier_rejects_new_runs_until_it_drops() {
     drop(barrier);
     let result = run.await.unwrap();
     assert!(matches!(result, Err(AppError::Cancelled)), "{result:?}");
+}
+
+#[tokio::test]
+async fn overlapping_sign_out_barriers_stay_closed_until_every_guard_drops() {
+    let gateway = Arc::new(SlowGateway {
+        delay: Duration::from_millis(20),
+    });
+    let store = Arc::new(MemoryStore::default());
+    let local = Arc::new(FakeLocal::default());
+    let clock = Arc::new(FixedClock(SystemTime::UNIX_EPOCH.into()));
+    let engine = Arc::new(
+        SyncEngine::new(gateway, store, local, clock).with_gate(Arc::new(TestGate::new())),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+
+    let first = engine.begin_sign_out().await;
+    let (holding_tx, holding_rx) = tokio::sync::oneshot::channel();
+    let second = {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            let _guard = engine.begin_sign_out().await;
+            let _ = holding_tx.send(());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        })
+    };
+    drop(first);
+    holding_rx.await.unwrap();
+
+    let run = {
+        let engine = engine.clone();
+        let root = item_id("root");
+        tokio::spawn(async move { engine.run_once(&account(), &root, &path).await })
+    };
+    let result = run.await.unwrap();
+    assert!(
+        matches!(result, Err(AppError::Cancelled)),
+        "a run started while a second sign-out barrier is active must be rejected: {result:?}"
+    );
+    second.await.unwrap();
+}
+
+#[tokio::test]
+async fn dropping_a_waiting_sign_out_future_releases_its_barrier_count() {
+    let gateway = Arc::new(SlowGateway {
+        delay: Duration::from_millis(5),
+    });
+    let store = Arc::new(MemoryStore::default());
+    let local = Arc::new(FakeLocal::default());
+    let clock = Arc::new(FixedClock(SystemTime::UNIX_EPOCH.into()));
+    let gate = Arc::new(TestGate::new());
+    let engine = Arc::new(SyncEngine::new(gateway, store, local, clock).with_gate(gate.clone()));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+
+    let held = gate.acquire().await;
+    let timed_out = tokio::time::timeout(Duration::from_millis(10), engine.begin_sign_out()).await;
+    assert!(timed_out.is_err(), "the barrier waits for the held gate");
+    drop(held);
+
+    let result = engine.run_once(&account(), &item_id("root"), &path).await;
+    assert!(
+        result.is_ok(),
+        "a cancelled begin_sign_out must not leave the engine permanently closed: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_during_the_post_commit_hash_rolls_back_the_download() {
+    let gateway = Arc::new(FakeGateway::default());
+    let store = Arc::new(MemoryStore::default());
+    let local = Arc::new(FakeLocal::default());
+    let clock = Arc::new(FixedClock(SystemTime::UNIX_EPOCH.into()));
+    let engine = Arc::new(SyncEngine::new(
+        gateway.clone(),
+        store.clone(),
+        local.clone(),
+        clock,
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    gateway.push_page(tree_page());
+    gateway.set_content(item_id("a"), b"hi");
+    local.hash_gate_armed.store(true, Ordering::SeqCst);
+
+    let run = {
+        let engine = engine.clone();
+        let root = item_id("root");
+        let path = path.clone();
+        tokio::spawn(async move { engine.run_once(&account(), &root, &path).await })
+    };
+    local.hash_gate_started.notified().await;
+    engine.cancel();
+    local.hash_gate_release.notify_one();
+    let result = run.await.unwrap();
+    assert!(matches!(result, Err(AppError::Cancelled)), "{result:?}");
+
+    let items = store.load_items().await.unwrap();
+    let downloaded = items.iter().find(|item| item.id == item_id("a")).unwrap();
+    assert!(
+        downloaded.downloaded_revision.is_none(),
+        "the cancelled run must not mark the download as committed"
+    );
+    assert!(
+        !path.join("docs/a.txt").exists(),
+        "the uncommitted destination must be rolled back"
+    );
 }
 
 #[tokio::test]

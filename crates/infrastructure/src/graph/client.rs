@@ -127,6 +127,24 @@ impl GraphClient {
     }
 }
 
+/// A pre-authenticated upload URL uses a different host than Graph, so it
+/// cannot be pinned to `GRAPH_BASE_URL`; it must still be a well-formed HTTP(S)
+/// URL without embedded credentials. The shared production client enforces
+/// HTTPS before any request is sent.
+fn validate_upload_url(raw: &str) -> AppResult<()> {
+    let url = Url::parse(raw)
+        .map_err(|_| AppError::Protocol("the upload session URL is not a valid URL".to_string()))?;
+    let scheme_ok = matches!(url.scheme(), "https" | "http");
+    let no_credentials = url.username().is_empty() && url.password().is_none();
+    if scheme_ok && url.host_str().is_some() && no_credentials {
+        Ok(())
+    } else {
+        Err(AppError::Protocol(
+            "the upload session URL has an unsupported scheme or credentials".to_string(),
+        ))
+    }
+}
+
 #[async_trait]
 impl GraphGateway for GraphClient {
     async fn get_me(&self) -> AppResult<Account> {
@@ -264,6 +282,7 @@ impl GraphGateway for GraphClient {
             .send_authorized(cancel, || self.http.post(&url).json(&body))
             .await?;
         let dto: UploadSessionDto = decode_json(response, cancel).await?;
+        validate_upload_url(&dto.upload_url)?;
         Ok(UploadSession::new(dto.upload_url))
     }
 
@@ -275,6 +294,7 @@ impl GraphGateway for GraphClient {
         data: bytes::Bytes,
         cancel: &CancelToken,
     ) -> AppResult<ChunkOutcome> {
+        validate_upload_url(session.expose_url())?;
         if data.is_empty() {
             return Err(AppError::Protocol(
                 "upload chunk must not be empty".to_string(),
@@ -329,6 +349,7 @@ impl GraphGateway for GraphClient {
         session: &UploadSession,
         cancel: &CancelToken,
     ) -> AppResult<()> {
+        validate_upload_url(session.expose_url())?;
         let response = cancel_guard(cancel, async {
             self.http
                 .delete(session.expose_url())

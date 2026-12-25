@@ -2,13 +2,118 @@
 
 Status: MVP shipped; sync engine S0 (read-only mirror) implemented and tested;
 Linux-only packaging, AUR pipeline, nightly builds, and update channels added
-2026-12-19; dependencies refreshed to GPUI Kit 1.1.0 / official GPUI 0.3.0,
-governance pass on 2026-12-23, review fixes on 2026-12-24, and Nightly AUR
-publishing on 2026-12-24. No tagged release has been published yet.
-Last updated: 2026-12-24
+2026-12-19; governance passes through 2026-12-24, Nightly AUR publishing on
+2026-12-24, and a CPUI migration governance review on 2026-12-25.
+**CPUI migration on branch `cpui-migration`**: the UI stack is now
+CPUI 0.4.3 (Wayland and X11 on Linux; GPUI/GPUI Kit and ksni removed).
+Implementation and automated verification are complete; the live smoke so far
+covers the Wayland window render, tray registration, and D-Bus Quit, while the
+remaining manual GUI checks are still pending (see
+`docs/CPUI_MIGRATION_PLAN.md` Phase 4). No tagged release has been published
+yet.
+Last updated: 2026-12-25
 
 This is the current status. The phase-by-phase TDD/change log is archived in
 `docs/HISTORY.md`.
+
+## Active CPUI migration goal
+
+- [x] CPUI migration plan written: `docs/CPUI_MIGRATION_PLAN.md`; AGENTS.md and GOAL.md updated to the CPUI stack
+- [x] Phase 0A: verified CPUI 0.4.3 integration notes (`docs/cpui-integration.md`) — probe compiled and 10 cpui-test tests passed; no URL API, file dialog/tray gaps documented
+- [x] Phase 0B: UI behavior / 16-test parity checklist (`docs/CPUI_UI_PARITY_CHECKLIST.md`) — 69 behavior items, 16 GPUI tests mapped, 84 pure UI tests retained
+- [x] Phase 1: dependencies + CPUI app shell + async bridge + tray + dialogs + theme
+- [x] Phase 2: views and components rewritten for CPUI
+- [x] Phase 3: CPUI tests, architecture/CI/packaging/docs
+- [x] Phase 4 automated verification (fmt/check/clippy/doc/tests/packaging pass; live smoke recorded for Wayland signed-in shell render, tray SNI registration, and D-Bus Quit exit)
+- [ ] Phase 4 remaining manual GUI checks (real portal save/open/new-folder dialogs, tray Show/reopen, close-with-tray lifecycle, live theme switch, and X11 live checks; dialogs/theme/transfer controls are covered by headless CPUI tests)
+
+## CPUI Phase 3 support (2026-12-25)
+
+- `crates/app/tests/architecture.rs` guards the CPUI boundary: the workspace
+  pins `cpui`, `cpui-desktop`, and `cpui-test` to 0.4.3 and `Cargo.lock` locks
+  the CPUI crate family to 0.4.3; only `crates/ui` declares CPUI crates (via
+  `{ workspace = true }`), `app` keeps CPUI types behind the `rundrive_ui`
+  launch entry, and every boundary allowlist checks shipped and dev/build/target
+  dependency tables separately. The manifest scan catches renamed `package =`
+  aliases and `[patch]`/`[replace]` entries, and forbids residual
+  `gpui`/`gpui-kit`/`ksni` anywhere. The retired Wayland-only feature assertion
+  is removed (CPUI supports Wayland and X11).
+- Packaging tests pass (`python3 -m unittest discover -s
+  .github/packaging/tests -v`). Architecture tests pass (`cargo test -p
+  rundrive --test architecture --locked`).
+- Per follow-up request on 2026-12-25, the separate third-party notice file
+  and its packaging references were removed; packages ship `LICENSE` only.
+
+## CPUI migration governance pass (2026-12-25)
+
+Evidence-driven review across UI architecture, core layers, dependencies,
+security/reliability, tests/CI/packaging, and docs. Landed fixes:
+
+- **CPUI lifecycle:** startup uses `cpui::run` so window creation failures
+  propagate instead of leaving a headless process; tray reopen refreshes the
+  queue, reloads the current folder, re-runs the automatic update check, and
+  retries only a failed restore; sign-out/close share transient dialog/draft
+  cleanup and late dialog outcomes cannot move onboarding into `Error`; toolbar
+  actions are disabled until a drive exists; toasts use unique keys; file dialog
+  wildcard outcomes report failure instead of silent cancel; settings edits
+  clear stale save errors; the app icon is decoded once; release notes open
+  detached from the UI thread.
+- **Sync/transfer safety:** sync downloads fsync staging before preserving the
+  local file, re-check cancellation before durable commits, roll back a
+  cancelled post-commit download, and use no-replace hard-link commit when no
+  backup exists; overlapping sign-out barriers are reference-counted; user
+  download partials use `create_new` + `0600` so planted symlinks are refused;
+  the transfer queue pumps queued new-session jobs when a reset task releases
+  its slot; SQLite sidecars/lock file are hardened after WAL setup, and the
+  state lock now uses `std::fs::File::try_lock` (removed `libc` and the only
+  unsafe block).
+- **Trust boundary/ops:** upload-session URLs reject malformed/credentialed
+  values; update manifests require HTTPS, a valid SHA-256 digest, validated
+  asset/notes URLs, and re-validate the exact version on install (signature
+  verification remains a documented gap); config/data/log directories are
+  private (`0700`) with 7-day log retention; XDG failure exits nonzero.
+- **Packaging/release:** packages add the X11 runtime libraries `libXcursor`
+  and `libXi`; the desktop entry is `io.github.bookshiyi.rundrive.desktop` with
+  matching `StartupWMClass`; `check-version.sh` verifies workspace versions in
+  `Cargo.lock`; Nightly publishing is gated on the integrity workflow.
+- **Fitness/tests/docs:** architecture tests added infrastructure dependency
+  allowlists, CPUI-free state/pure-format source checks, CPUI-family pinning,
+  and source scans for retired GPUI/ksni references; added regression tests for
+  overlapping sign-out barriers, cancel-during-hash rollback, reset-slot
+  pumping, partial symlink refusal, contained no-replace commit, private DB
+  sidecars, upload URL validation, update digest/URL validation, sign-out
+  cleanup, reopen refresh/update-check, no-drive toolbar disabling, and
+  settings error clearing; packaging tests cover X11 runtime deps, desktop
+  identity, and lockfile version checks. Docs updated for CPUI/X11 deps,
+  desktop/app identity, sync parent contract, and historical snapshots.
+
+## CPUI review-fix pass (2026-12-25)
+
+- Fixed architecture fitness false negatives: `assert_only` checks shipped
+  dependencies and dev/build/target tables against separate allowlists;
+  `infrastructure_never_depends_on_the_ui` scans all dependency tables;
+  `cpui-desktop`/`cpui-test` are forbidden outside `ui`; and the manifest scan
+  resolves renamed `package =` aliases plus `[patch]`/`[replace]` entries.
+- Synced build docs/CI/packaging with CPUI's Wayland+X11 Linux support:
+  added `libx11-xcb-dev` to README/PLAN Ubuntu packages, removed
+  Wayland-only wording from workflow comments and release notes, and clarified
+  the Linux package layout paths in `INSTALL.txt`.
+- Updated active status/docs to reflect CPUI implementation complete with
+  automated verification passing while the remaining manual GUI checks (real
+  portal dialogs, tray Show/reopen, close-with-tray, live theme switch, X11)
+  stay pending; refreshed `docs/cpui-integration.md` with verified workspace
+  zbus/ashpd runtime facts.
+- Fixed UI review findings: Escape now clears the focused search field/filter
+  (`search_escape_clears_the_query_and_filter_while_focused`); the file
+  double-click test now injects a dialog `Chosen` result through a test-only
+  backend seam and asserts the queued download; added upload multi-select,
+  duplicate-download, valid new-folder create, blocked-install, and exact tray
+  menu tests; transfer rows expose unique action/progress accessible names;
+  hidden selected items under search are not downloadable; blank table clicks
+  clear selection; close clears pending toasts; tray reopen refreshes the queue
+  and retries only a failed session restore; stale GPUI comments removed.
+- Final local verification: fmt/check/clippy/doc/tests/packaging all pass;
+  477 tests passed, 1 ignored; packaging 31 passed; architecture 11 passed.
 
 ## Checklist
 
@@ -54,7 +159,7 @@ This is the current status. The phase-by-phase TDD/change log is archived in
   chunk is retried in place, so the session and its committed bytes survive.
 - Settings: theme and update channel. The Microsoft registration is compiled into the binary
   from `config/app.toml`; users do not configure a client id.
-- Tray (`ksni`): show/focus and quit. Missing StatusNotifier host falls back to
+- Tray (`cpui-desktop`): show/focus and quit. Missing StatusNotifier host falls back to
   closing the window and quitting.
 - In-app updates: static `latest.json` (stable + rolling `nightly` channel),
   SHA-256 verification, exact-version install, binary replacement, restart. No
@@ -77,10 +182,10 @@ This is the current status. The phase-by-phase TDD/change log is archived in
 ## Workspace
 
 ```text
-crates/domain          pure models and state machines; no serde/reqwest/tokio/gpui
+crates/domain          pure models and state machines; no serde/reqwest/tokio/cpui
 crates/application     ports, use cases, transfer queue, AppServices facade
 crates/infrastructure  Graph, OAuth, keyring, HTTP, filesystem, updates
-crates/ui              GPUI Kit views and pure reducers
+crates/ui              CPUI views and pure reducers
 crates/app             composition root and main()
 ```
 
@@ -104,26 +209,38 @@ cargo fmt --all -- --check                              # exit 0
 cargo check --workspace --all-targets --locked          # Finished
 cargo clippy --workspace --all-targets --locked -D warnings  # Finished
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked  # Finished
-cargo test --workspace --all-targets --locked           # 443 passed, 0 failed, 1 ignored
-python3 -m unittest discover -s .github/packaging/tests -v  # 30 passed
+cargo test --workspace --all-targets --locked           # 497 passed, 0 failed, 1 ignored
+python3 -m unittest discover -s .github/packaging/tests -v  # 38 passed
 cargo build -p rundrive --locked                        # Finished
-ldd target/debug/rundrive | grep -i x11                  # no output
+cargo tree -i cpui --locked                             # cpui 0.4.3 present
+! cargo tree -i gpui --locked                           # gpui gone
 ```
 
-Test breakdown: app 13 (4 unit + 9 architecture), application 114 (9 unit +
-48 sync + 21 queue + 36 use-case), domain 49 (35 unit + 14 integration),
-infrastructure 167 passed + 1 ignored, ui 100 (48 unit + 52 reducer); packaging
-scripts 30.
+Test breakdown: app 17 (3 unit + 14 architecture), application 118 (9 unit +
+51 sync + 22 queue + 36 use-case), domain 49 (35 unit + 14 integration),
+infrastructure 176 passed + 1 ignored (29 unit + 3 config + 14 filesystem + 53
+graph + 5 loopback + 14 oauth + 10 settings + 5 stores + 6 sync_integration + 13
+sync_local + 24 sync_store), ui 137 (84 unit + 53 reducer); packaging scripts
+38. Total: 497 passed, 0 failed, 1 ignored.
 
-Wayland:
+Linux desktop (Wayland and X11 via CPUI):
 
 ```text
 XDG_SESSION_TYPE=wayland
-cargo tree -i x11rb    # not in the graph
-cargo tree -i x11-dl   # not in the graph
+cargo tree -i cpui     # cpui 0.4.3 present (cpui-desktop/cpui-test)
+cargo tree -i gpui     # package not found
 timeout 8 ./target/debug/rundrive
-# tray started, Intel Vulkan adapter selected, Wayland window created
+# CPUI window created; see Phase 4 smoke note
 ```
+
+CPUI live smoke (2026-12-25, Plasma Wayland): the window rendered the real
+signed-in shell (sidebar, toolbar, file table with 21 items, status bar) at
+1120x760. The tray registered as
+`org.kde.StatusNotifierItem-<pid>-1` with tooltip `RunDrive` and menu
+`Show RunDrive` / separator / `Quit`; invoking the D-Bus `Quit` menu event
+exited with status 0. A second concurrent RunDrive instance logs the expected
+sync-state flock warning and disables the sync engine; normal single-instance
+runs are unaffected.
 
 The only ignored test is the live Secret Service round-trip; run it with a
 keyring daemon via
@@ -139,19 +256,19 @@ keyring daemon via
   exponential backoff or jitter.
 - Download follows reqwest redirects and accepts direct `200` and `302`
   pre-authenticated responses; no separate 2027 migration path is exercised.
-- `gpui-kit` emits a harmless placeholder-font warning; the theme resolves to an
-  installed system font.
-- `cargo tree` under the test profile shows `test-support` due to
-  dev-dependency feature unification; release builds do not enable it.
+- CPUI renders on the CPU and needs no GPU driver; Linux builds use both the
+  Wayland and X11 backends supported by CPUI.
+- `cpui-test` is a dev-dependency; release builds do not include it.
 - The public client registration is compiled from `config/app.toml`; there is no
   runtime client-id override or user-facing registration step.
-- The tray uses the freedesktop `folder` icon name, not a bundled asset.
-- Pagination is button-driven: the virtualised table can call its delegate
-  during the app entity's render, where a re-entrant `Entity::update` would
-  borrow-conflict.
+- The tray and window icon use the embedded RunDrive PNG bitmap.
+- Pagination is button-driven; CPUI's virtualised table has no built-in
+  paging, so the explicit "Load more" action remains.
 - Search filters loaded pages client-side; it does not query Graph.
-- The `cx.on_window_closed` subscription is deliberately leaked so it outlives
-  the startup closure; it is one small subscription.
+- The CPUI file dialog reports `Unavailable` without an error detail string;
+  RunDrive shows a generic "system file dialog is unavailable" banner.
+- CPUI has no URL-opening API, so release notes use the existing `open` crate
+  (`open::that`).
 - The update install path replaces the running binary, so a real packaged-archive
   install remains a manual check. No tag has been pushed, so the release
   workflow (checkout, packaging, manifest, digest verification) has not run
@@ -163,8 +280,8 @@ keyring daemon via
   `ssh-keyscan` fallback. Nightly publishes `rundrive-nightly-bin`; stable
   `rundrive-bin` publishes only from pushed `v*` tags.
 - AppImage bundles the binary, desktop file, and icon, but relies on the host
-  Wayland/Vulkan/fontconfig stack (the same runtime dependencies as the
-  packages); no bundled libraries are added.
+  Wayland/X11/fontconfig stack (the same runtime dependencies as the packages);
+  no bundled libraries are added.
 - The `nightly.yml` schedule/manual workflow and channel-switch install path
   are covered by script/reducer tests (marker/gate, versioned manifest assets,
   archives-only packaging, manifest verification, state reducers) and local
@@ -175,6 +292,14 @@ keyring daemon via
 - `cargo-deny` (advisories, licenses, duplicate versions) and `cargo-machete`
   (unused dependencies) are not wired into CI. Dependency hygiene is currently
   enforced by review plus the architecture test's explicit allowlists.
+- Governance follow-ups deliberately not taken in the 2026-12-25 pass:
+  release signature verification (only HTTPS + SHA-256 manifest validation is
+  enforced); GitHub Actions are tagged rather than SHA-pinned and runners use
+  `ubuntu-latest`; `self_update` keeps a second `reqwest` major in the graph;
+  the OAuth refresh mutex is still held across network/keyring calls; UI file
+  filtering still runs per frame; a panicking background task can leave a UI
+  status pending; the sync planner/store remain full-snapshot S0 implementations
+  pending a 100k-item benchmark.
 
 ## AppServices API
 
@@ -609,8 +734,10 @@ S0 limitations to address next:
 - No uploads and no local deletion propagation yet.
 - A live-account rehearsal has not been run; all automated tests use fake Graph
   and temporary directories.
-- Sign-out is now guarded by a held `SyncSignOutGuard`; a run started before it
-  is cancelled and cannot apply/commit after the barrier.
+- Sign-out is guarded by a held `SyncSignOutGuard` (reference-counted for
+  overlapping barriers); a run started before it is cancelled and re-checks
+  cancellation before each durable commit, and the gate still waits for the run
+  to leave before credentials are cleared.
 
 ## Sync review passes (2026-12-17)
 
@@ -702,5 +829,4 @@ account only after the user explicitly approves it. Then S1 local uploads.
 Push a real `v*` tag and exercise the release/update workflow end-to-end, then
 add `cargo-deny`/`cargo-machete` once the license/duplicate policy is agreed.
 Optional post-MVP polish: per-row ETA/speed, drag-and-drop upload, a custom tray
-icon, desktop packaging polish, and a look at the deliberately leaked
-`on_window_closed` subscription.
+icon, and desktop packaging polish.

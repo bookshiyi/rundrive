@@ -14,7 +14,9 @@ rundrive-domain.workspace = true
 chrono.workspace = true
 tracing.workspace = true
 tokio.workspace = true
-gpui-kit.workspace = true
+cpui.workspace = true
+cpui-desktop.workspace = true
+open.workspace = true
 
 [dev-dependencies]
-gpui-kit = { workspace = true, features = ["test-support"] }
+cpui-test.workspace = true
