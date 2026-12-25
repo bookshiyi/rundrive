@@ -1,5 +1,15 @@
 use super::*;
 
+/// Copy shown when an update install is blocked by active transfers.
+pub(crate) fn install_blocked_by_active_transfers_message() -> &'static str {
+    "Wait for active transfers to finish, or cancel them, before updating."
+}
+
+/// Returns the blocked-install copy only while active transfers are present.
+pub(crate) fn install_block_message(has_active_transfers: bool) -> Option<&'static str> {
+    has_active_transfers.then(install_blocked_by_active_transfers_message)
+}
+
 impl RunDriveApp {
     // -----------------------------------------------------------------------
     // Updates
@@ -83,15 +93,14 @@ impl RunDriveApp {
         // Replacing the binary restarts the process, so let queued/running
         // transfers finish instead of silently losing them. Query the queue
         // directly so a stale UI snapshot can never restart mid-transfer.
-        if services
+        let has_active_transfers = services
             .transfers()
             .iter()
-            .any(|transfer| transfer.state().is_active())
-        {
+            .any(|transfer| transfer.state().is_active());
+        if let Some(message) = install_block_message(has_active_transfers) {
             self.state
                 .apply(UiAction::Update(UpdateAction::InstallFailed(
-                    "Wait for active transfers to finish, or cancel them, before updating."
-                        .to_string(),
+                    message.to_string(),
                 )));
             self.wake();
             return;

@@ -23,7 +23,9 @@
 - Wayland feature checks (see `docs/VERIFICATION.md`) show the Wayland backend
   and no `x11rb` / `x11-dl` / `libxkbcommon-x11`.
 - The `x11` feature name on `gpui-pre` is present but only gates screen-capture
-  configuration, as documented in `docs/gpui-kit-integration.md`.
+  configuration, as documented in `docs/gpui-kit-integration.md` (that file was
+  removed in the CPUI migration; see `docs/cpui-integration.md` and
+  `docs/CPUI_MIGRATION_PLAN.md`).
 
 ## TDD log (red → green → refactor)
 

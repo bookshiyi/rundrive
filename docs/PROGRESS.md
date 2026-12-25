@@ -2,11 +2,14 @@
 
 Status: MVP shipped; sync engine S0 (read-only mirror) implemented and tested;
 Linux-only packaging, AUR pipeline, nightly builds, and update channels added
-2026-12-19; dependencies refreshed to GPUI Kit 1.1.0 / official GPUI 0.3.0,
-governance pass on 2026-12-23, review fixes on 2026-12-24, and Nightly AUR
-publishing on 2026-12-24. **Active: CPUI migration on branch `cpui-migration`**
-(see `docs/CPUI_MIGRATION_PLAN.md`; Wayland-only relaxed to CPUI's Wayland+X11
-Linux support). No tagged release has been published yet.
+2026-12-19; governance passes through 2026-12-24 and Nightly AUR publishing on
+2026-12-24. **CPUI migration on branch `cpui-migration`**: the UI stack is now
+CPUI 0.4.3 (Wayland and X11 on Linux; GPUI/GPUI Kit and ksni removed).
+Implementation and automated verification are complete; the live smoke so far
+covers the Wayland window render, tray registration, and D-Bus Quit, while the
+remaining manual GUI checks are still pending (see
+`docs/CPUI_MIGRATION_PLAN.md` Phase 4). No tagged release has been published
+yet.
 Last updated: 2026-12-25
 
 This is the current status. The phase-by-phase TDD/change log is archived in
@@ -20,22 +23,56 @@ This is the current status. The phase-by-phase TDD/change log is archived in
 - [x] Phase 1: dependencies + CPUI app shell + async bridge + tray + dialogs + theme
 - [x] Phase 2: views and components rewritten for CPUI
 - [x] Phase 3: CPUI tests, architecture/CI/packaging/docs
-- [x] Phase 4: full verification and live GUI smoke check (CPUI window rendered real signed-in shell; tray SNI registered; Quit menu exited cleanly; dialogs/theme/transfer controls covered by headless CPUI tests)
+- [x] Phase 4 automated verification (fmt/check/clippy/doc/tests/packaging pass; live smoke recorded for Wayland signed-in shell render, tray SNI registration, and D-Bus Quit exit)
+- [ ] Phase 4 remaining manual GUI checks (real portal save/open/new-folder dialogs, tray Show/reopen, close-with-tray lifecycle, live theme switch, and X11 live checks; dialogs/theme/transfer controls are covered by headless CPUI tests)
 
 ## CPUI Phase 3 support (2026-12-25)
 
-- `crates/app/tests/architecture.rs` now guards the CPUI boundary: the workspace
-  pins `cpui`, `cpui-desktop`, and `cpui-test` to 0.4.3; `crates/ui` inherits
-  them via `{ workspace = true }`; `app` keeps CPUI types behind the
-  `rundrive_ui` launch entry; and every workspace manifest is scanned for
-  residual `gpui`/`gpui-kit`/`ksni` dependencies. The retired Wayland-only
-  feature assertion is removed (CPUI supports Wayland and X11).
+- `crates/app/tests/architecture.rs` guards the CPUI boundary: the workspace
+  pins `cpui`, `cpui-desktop`, and `cpui-test` to 0.4.3 and `Cargo.lock` locks
+  the CPUI crate family to 0.4.3; only `crates/ui` declares CPUI crates (via
+  `{ workspace = true }`), `app` keeps CPUI types behind the `rundrive_ui`
+  launch entry, and every boundary allowlist checks shipped and dev/build/target
+  dependency tables separately. The manifest scan catches renamed `package =`
+  aliases and `[patch]`/`[replace]` entries, and forbids residual
+  `gpui`/`gpui-kit`/`ksni` anywhere. The retired Wayland-only feature assertion
+  is removed (CPUI supports Wayland and X11).
 - Added `THIRD_PARTY_NOTICES.md` with CPUI's Apache-2.0 NOTICE and LICENSE, and
   shipped it in the Linux tar.gz, deb/rpm/Arch/AppImage layouts, and AUR
-  PKGBUILD.
-- Packaging tests: 31 passed
-  (`python3 -m unittest discover -s .github/packaging/tests -v`). Cargo
-  architecture tests are rerun once the Phase 1 manifest/source rewrites land.
+  PKGBUILD. Packaging tests assert the AppImage layout includes
+  `usr/share/doc/rundrive/THIRD_PARTY_NOTICES.md`.
+- Packaging tests pass (`python3 -m unittest discover -s
+  .github/packaging/tests -v`). Architecture tests pass (`cargo test -p
+  rundrive --test architecture --locked`).
+
+## CPUI review-fix pass (2026-12-25)
+
+- Fixed architecture fitness false negatives: `assert_only` checks shipped
+  dependencies and dev/build/target tables against separate allowlists;
+  `infrastructure_never_depends_on_the_ui` scans all dependency tables;
+  `cpui-desktop`/`cpui-test` are forbidden outside `ui`; and the manifest scan
+  resolves renamed `package =` aliases plus `[patch]`/`[replace]` entries.
+- Synced build docs/CI/packaging with CPUI's Wayland+X11 Linux support:
+  added `libx11-xcb-dev` to README/PLAN Ubuntu packages, removed
+  Wayland-only wording from workflow comments and release notes, and clarified
+  the `THIRD_PARTY_NOTICES.md` paths in `INSTALL.txt` (deb/rpm/Arch under
+  `/usr/share/doc/rundrive/`, AUR under `/usr/share/licenses/$pkgname/`).
+- Updated active status/docs to reflect CPUI implementation complete with
+  automated verification passing while the remaining manual GUI checks (real
+  portal dialogs, tray Show/reopen, close-with-tray, live theme switch, X11)
+  stay pending; refreshed `docs/cpui-integration.md` with verified workspace
+  zbus/ashpd runtime facts.
+- Fixed UI review findings: Escape now clears the focused search field/filter
+  (`search_escape_clears_the_query_and_filter_while_focused`); the file
+  double-click test now injects a dialog `Chosen` result through a test-only
+  backend seam and asserts the queued download; added upload multi-select,
+  duplicate-download, valid new-folder create, blocked-install, and exact tray
+  menu tests; transfer rows expose unique action/progress accessible names;
+  hidden selected items under search are not downloadable; blank table clicks
+  clear selection; close clears pending toasts; tray reopen refreshes the queue
+  and retries only a failed session restore; stale GPUI comments removed.
+- Final local verification: fmt/check/clippy/doc/tests/packaging all pass;
+  477 tests passed, 1 ignored; packaging 31 passed; architecture 11 passed.
 
 ## Checklist
 
@@ -131,17 +168,19 @@ cargo fmt --all -- --check                              # exit 0
 cargo check --workspace --all-targets --locked          # Finished
 cargo clippy --workspace --all-targets --locked -D warnings  # Finished
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked  # Finished
-cargo test --workspace --all-targets --locked           # 466 passed, 0 failed, 1 ignored
+cargo test --workspace --all-targets --locked           # 477 passed, 0 failed, 1 ignored
 python3 -m unittest discover -s .github/packaging/tests -v  # 31 passed
 cargo build -p rundrive --locked                        # Finished
 cargo tree -i cpui --locked                             # cpui 0.4.3 present
 ! cargo tree -i gpui --locked                           # gpui gone
 ```
 
-Test breakdown: app 14 (4 unit + 10 architecture), application 114 (9 unit +
+Test breakdown: app 14 (3 unit + 11 architecture), application 114 (9 unit +
 48 sync + 21 queue + 36 use-case), domain 49 (35 unit + 14 integration),
-infrastructure 167 passed + 1 ignored, ui 122 (70 unit + 52 reducer); packaging
-scripts 31. Total: 466 passed, 0 failed, 1 ignored.
+infrastructure 167 passed + 1 ignored (26 unit + 2 config + 12 filesystem + 52
+graph + 5 loopback + 14 oauth + 10 settings + 5 stores + 6 sync_integration + 11
+sync_local + 24 sync_store), ui 133 (81 unit + 52 reducer); packaging scripts
+31. Total: 477 passed, 0 failed, 1 ignored.
 
 Linux desktop (Wayland and X11 via CPUI):
 
@@ -739,5 +778,4 @@ account only after the user explicitly approves it. Then S1 local uploads.
 Push a real `v*` tag and exercise the release/update workflow end-to-end, then
 add `cargo-deny`/`cargo-machete` once the license/duplicate policy is agreed.
 Optional post-MVP polish: per-row ETA/speed, drag-and-drop upload, a custom tray
-icon, desktop packaging polish, and a look at the deliberately leaked
-`on_window_closed` subscription.
+icon, and desktop packaging polish.

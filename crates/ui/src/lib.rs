@@ -13,7 +13,7 @@ pub mod state;
 pub mod theme;
 pub mod views;
 
-pub use app::{RunDriveApp, TrayAction, UiEnvironment};
+pub use app::{RunDriveApp, UiEnvironment};
 pub use rundrive_application::TaskSpawner;
 pub use state::{
     BrowserAction, BrowserState, FolderStatus, QueueAction, QueueState, Screen, SessionStatus,

@@ -7,6 +7,10 @@ impl RunDriveApp {
 
     pub(crate) fn refresh_queue(&mut self) {
         let Some(services) = self.services() else {
+            #[cfg(test)]
+            if let Some(seam) = &mut self.test_backend {
+                seam.queue_refreshes += 1;
+            }
             return;
         };
         let session_id = self.state.session_id();

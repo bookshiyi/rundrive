@@ -243,7 +243,7 @@ fn render_toolbar(app: &mut RunDriveApp, ui: &mut Ui<'_>) {
     let selected_file = app
         .state()
         .browser()
-        .selected_item()
+        .selected_visible_item()
         .map(|item| !item.is_folder())
         .unwrap_or(false);
     let signed_in = app.state().is_signed_in();
@@ -330,6 +330,17 @@ fn render_toolbar(app: &mut RunDriveApp, ui: &mut Ui<'_>) {
             app.navigate_to(index);
         }
 
+        // CPUI's TextInput consumes Escape by clearing focus before its response
+        // is checked. Handle Escape first, while the previous frame's focused
+        // search response still matches the current focus, and take the key so
+        // the input keeps focus for further typing.
+        if let Some(previous) = app.search_response
+            && ui.key_pressed_on(&previous, Key::Escape)
+            && ui.take_key(Key::Escape)
+        {
+            app.search_text.clear();
+            app.search_changed(String::new());
+        }
         let search = ui
             .text_input(&mut app.search_text)
             .placeholder("Search this folder")
@@ -338,13 +349,10 @@ fn render_toolbar(app: &mut RunDriveApp, ui: &mut Ui<'_>) {
             .icon(IconName::Search)
             .aria_label("Search this folder")
             .response();
+        app.search_response = Some(search);
         if search.changed() {
             let value = app.search_text.clone();
             app.search_changed(value);
-        }
-        if search.focused() && ui.key_pressed_on(&search, Key::Escape) {
-            app.search_text.clear();
-            app.search_changed(String::new());
         }
     });
 }

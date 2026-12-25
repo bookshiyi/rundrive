@@ -1,16 +1,21 @@
 # GOAL: RunDrive
 
-Status: MVP shipped; sync engine S0 implemented and tested; S0.5 UI trigger is next
+Status: MVP shipped on CPUI 0.4.x (Wayland and X11 supported); CPUI migration
+implementation and automated verification complete, remaining manual GUI checks
+tracked in `docs/CPUI_MIGRATION_PLAN.md`; sync engine S0 implemented and tested;
+S0.5 UI trigger is next
 Owner: bookshiyi
 Last updated: 2026-12-25
 
 ## Active engineering goal (2026-12-25, branch `cpui-migration`)
 
-Replace the GPUI Kit / GPUI UI stack with **CPUI 0.4.x** while keeping product
-scope, architecture boundaries, behavior, and test coverage. The authoritative
-long-running plan is [`docs/CPUI_MIGRATION_PLAN.md`](docs/CPUI_MIGRATION_PLAN.md);
+The GPUI Kit / GPUI UI stack has been replaced with **CPUI 0.4.x** while keeping
+product scope, architecture boundaries, behavior, and test coverage. The
+authoritative plan is [`docs/CPUI_MIGRATION_PLAN.md`](docs/CPUI_MIGRATION_PLAN.md);
 Wayland-only is relaxed on this branch to CPUI's supported Linux backends
-(Wayland and X11).
+(Wayland and X11). Implementation and automated verification are complete; the
+recorded live smoke covers the Wayland window render, tray registration, and
+D-Bus Quit, while the remaining manual GUI checklist items are still pending.
 
 ## One-line goal
 
@@ -63,6 +68,12 @@ MVP definition of done is recorded in `docs/PROGRESS.md` and `docs/VERIFICATION.
   Stable/Nightly in-app update channels, rolling Nightly workflow, shared
   packaging metadata, generation-guarded update checks, and expanded script
   tests. Real tagged/Nightly/AUR releases remain to be exercised.
+- 2026-12-25: CPUI 0.4.3 migration: implementation and automated verification
+  complete (workspace tests and packaging tests green; CPUI present, GPUI
+  absent). Live Plasma Wayland smoke recorded the signed-in shell render, tray
+  SNI registration, and clean D-Bus Quit; real portal dialogs, tray Show/reopen,
+  close-with-tray, live theme switching, and X11 live checks remain pending
+  manual verification.
 
 ## Phase 2 — Independent OneDrive sync engine (current)
 

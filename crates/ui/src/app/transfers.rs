@@ -54,7 +54,7 @@ impl RunDriveApp {
     }
 
     pub(crate) fn download_selected(&mut self) {
-        let Some(item) = self.state.browser().selected_item().cloned() else {
+        let Some(item) = self.state.browser().selected_visible_item().cloned() else {
             return;
         };
         if item.is_folder() {
@@ -64,7 +64,9 @@ impl RunDriveApp {
     }
 
     pub(crate) fn prompt_download(&mut self, item: DriveItem) {
-        if !self.is_connected() || self.file_dialog_busy() {
+        // The save picker is UI-only; headless tests (and a window without a
+        // backend) can request it, while queueing still requires a backend.
+        if self.file_dialog_busy() {
             return;
         }
         let suggested = item.name().to_string();
@@ -89,9 +91,9 @@ impl RunDriveApp {
     }
 
     pub(crate) fn enqueue_download(&mut self, item: DriveItem, path: PathBuf) {
-        let Some(services) = self.services() else {
+        if !self.can_use_transfer_backend() {
             return;
-        };
+        }
         if !self.state.browser().has_drive() {
             return;
         }
@@ -112,7 +114,7 @@ impl RunDriveApp {
         // Two transfers must not race the same final destination. The queue is
         // authoritative, so the check also covers transfers from a window that
         // was closed and reopened.
-        if services.has_active_download(&destination) {
+        if self.has_active_download_in_queue(&destination) {
             self.queue_toast(
                 "Already downloading",
                 "A download to this file is already queued or running. Wait for it to finish or choose another destination.",
@@ -120,7 +122,9 @@ impl RunDriveApp {
             );
             return;
         }
-        let transfer_id = services.next_transfer_id("download");
+        let Some(transfer_id) = self.next_transfer_id_for("download") else {
+            return;
+        };
         let request = DownloadRequest {
             item_id: item.id().clone(),
             name,
@@ -129,7 +133,7 @@ impl RunDriveApp {
             transfer_id,
             cancel: CancelToken::new(),
         };
-        services.enqueue_download(request);
+        self.enqueue_download_request(request);
         self.queue_toast(
             "Download queued",
             format!("Downloading {}.", item.name()),
@@ -138,7 +142,7 @@ impl RunDriveApp {
     }
 
     pub(crate) fn prompt_upload(&mut self) {
-        if !self.is_connected() || self.file_dialog_busy() {
+        if self.file_dialog_busy() {
             return;
         }
         let Some(parent_id) = self.state.browser().upload_parent_id().cloned() else {
@@ -164,22 +168,26 @@ impl RunDriveApp {
     }
 
     pub(crate) fn enqueue_uploads(&mut self, paths: Vec<PathBuf>, parent_id: ItemId) {
-        let Some(services) = self.services() else {
+        if !self.can_use_transfer_backend() {
             return;
-        };
+        }
         if !self.state.browser().has_drive() {
             return;
         }
         let plan = plan_uploads(paths);
         let queued = plan.uploads.len();
         for upload in plan.uploads {
-            services.enqueue_upload(UploadRequest {
+            let Some(transfer_id) = self.next_transfer_id_for("upload") else {
+                return;
+            };
+            let request = UploadRequest {
                 parent_id: parent_id.clone(),
                 name: upload.name,
                 source: upload.source,
-                transfer_id: services.next_transfer_id("upload"),
+                transfer_id,
                 cancel: CancelToken::new(),
-            });
+            };
+            self.enqueue_upload_request(request);
         }
         for name in &plan.invalid {
             tracing::warn!(name = %name, "skipped an upload with an invalid name");
@@ -223,9 +231,9 @@ impl RunDriveApp {
                 return;
             }
         };
-        let Some(services) = self.services() else {
+        if !self.can_use_transfer_backend() {
             return;
-        };
+        }
         self.search_text.clear();
         self.state
             .apply(UiAction::Browser(BrowserAction::SearchChanged(
@@ -237,30 +245,41 @@ impl RunDriveApp {
                 generation,
             }));
         self.wake();
-        self.spawn_actions(async move {
-            if let Err(error) = services
-                .create_folder(parent_id.clone(), name.clone())
-                .await
-            {
-                return vec![UiAction::Browser(BrowserAction::LoadFailed {
-                    generation,
-                    message: format!("Could not create {}: {error}", name.as_str()),
-                })];
-            }
-            match services.refresh_folder(Some(parent_id)).await {
-                Ok(page) => {
-                    let next_page = page.next_page_token().cloned();
-                    vec![UiAction::Browser(BrowserAction::LoadSucceeded {
+        if let Some(services) = self.services() {
+            self.spawn_actions(async move {
+                if let Err(error) = services
+                    .create_folder(parent_id.clone(), name.clone())
+                    .await
+                {
+                    return vec![UiAction::Browser(BrowserAction::LoadFailed {
                         generation,
-                        items: page.into_items(),
-                        next_page,
-                    })]
+                        message: format!("Could not create {}: {error}", name.as_str()),
+                    })];
                 }
-                Err(error) => vec![UiAction::Browser(BrowserAction::LoadFailed {
-                    generation,
-                    message: error.to_string(),
-                })],
+                match services.refresh_folder(Some(parent_id)).await {
+                    Ok(page) => {
+                        let next_page = page.next_page_token().cloned();
+                        vec![UiAction::Browser(BrowserAction::LoadSucceeded {
+                            generation,
+                            items: page.into_items(),
+                            next_page,
+                        })]
+                    }
+                    Err(error) => vec![UiAction::Browser(BrowserAction::LoadFailed {
+                        generation,
+                        message: error.to_string(),
+                    })],
+                }
+            });
+        } else {
+            #[cfg(test)]
+            if let Some(seam) = &mut self.test_backend {
+                seam.created_folders.push((parent_id, name));
             }
-        });
+            #[cfg(not(test))]
+            {
+                let _ = (parent_id, name);
+            }
+        }
     }
 }

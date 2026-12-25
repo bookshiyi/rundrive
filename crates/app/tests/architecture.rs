@@ -4,8 +4,11 @@
 //! CI even when the code that uses it would still compile. They complement the
 //! compiler: Rust enforces what a crate *can* name, not what it *should* own.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+const CPUI_CRATES: &[&str] = &["cpui", "cpui-desktop", "cpui-test"];
+const FORBIDDEN_UI_FRAMEWORKS: &[&str] = &["gpui", "gpui-kit", "ksni"];
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -30,48 +33,83 @@ fn manifest(crate_dir: &str) -> toml::Value {
     )
 }
 
-fn table_names(table: Option<&toml::Value>) -> BTreeSet<String> {
-    table
-        .and_then(toml::Value::as_table)
-        .map(|table| table.keys().cloned().collect())
-        .unwrap_or_default()
+/// Adds each declared dependency key and, when a dependency is renamed with
+/// `package = "..."`, the real package name as well.
+fn add_dependency_names(table: Option<&toml::Value>, names: &mut BTreeSet<String>) {
+    let Some(table) = table.and_then(toml::Value::as_table) else {
+        return;
+    };
+    for (declared, spec) in table {
+        names.insert(declared.clone());
+        if let Some(package) = spec
+            .as_table()
+            .and_then(|spec| spec.get("package"))
+            .and_then(toml::Value::as_str)
+        {
+            names.insert(package.to_string());
+        }
+    }
 }
 
-fn target_tables(manifest: &toml::Value, kind: &str) -> BTreeSet<String> {
+/// Shipped dependencies: `[dependencies]` plus `[target.*.dependencies]`.
+fn dependency_names(manifest: &toml::Value) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
+    add_dependency_names(manifest.get("dependencies"), &mut names);
     if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
         for target in targets.values() {
-            names.extend(table_names(target.get(kind)));
+            add_dependency_names(target.get("dependencies"), &mut names);
         }
     }
     names
 }
 
-/// Shipped dependencies: `[dependencies]` plus `[target.*.dependencies]`.
-fn dependency_names(manifest: &toml::Value) -> BTreeSet<String> {
-    let mut names = table_names(manifest.get("dependencies"));
-    names.extend(target_tables(manifest, "dependencies"));
+fn target_dependency_names(manifest: &toml::Value, kind: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+        for target in targets.values() {
+            add_dependency_names(target.get(kind), &mut names);
+        }
+    }
     names
 }
 
-/// Every dependency table, including dev and build dependencies.
+/// Dev/build dependencies, including target-scoped dev/build tables.
+fn dev_build_dependency_names(manifest: &toml::Value) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    add_dependency_names(manifest.get("dev-dependencies"), &mut names);
+    add_dependency_names(manifest.get("build-dependencies"), &mut names);
+    names.extend(target_dependency_names(manifest, "dev-dependencies"));
+    names.extend(target_dependency_names(manifest, "build-dependencies"));
+    names
+}
+
+/// Every dependency table, including dev, build, and target-scoped tables.
 fn all_dependency_names(manifest: &toml::Value) -> BTreeSet<String> {
     let mut names = dependency_names(manifest);
-    names.extend(table_names(manifest.get("dev-dependencies")));
-    names.extend(table_names(manifest.get("build-dependencies")));
-    names.extend(target_tables(manifest, "dev-dependencies"));
-    names.extend(target_tables(manifest, "build-dependencies"));
+    names.extend(dev_build_dependency_names(manifest));
     names
 }
 
-fn assert_only(crate_dir: &str, allowed: &[&str]) {
-    let unexpected: Vec<String> = dependency_names(&manifest(crate_dir))
+/// Checks shipped and dev/build dependency tables against separate allowlists,
+/// so a test-only crate cannot be mistaken for a shipped dependency and no
+/// target-specific or build-script dependency slips past the guard.
+fn assert_only(crate_dir: &str, shipped_allowed: &[&str], dev_build_allowed: &[&str]) {
+    let manifest = manifest(crate_dir);
+    let unexpected_shipped: Vec<String> = dependency_names(&manifest)
         .into_iter()
-        .filter(|dependency| !allowed.contains(&dependency.as_str()))
+        .filter(|dependency| !shipped_allowed.contains(&dependency.as_str()))
         .collect();
     assert!(
-        unexpected.is_empty(),
-        "{crate_dir} gained dependencies outside its architectural boundary: {unexpected:?}"
+        unexpected_shipped.is_empty(),
+        "{crate_dir} gained dependencies outside its architectural boundary: {unexpected_shipped:?}"
+    );
+    let unexpected_dev_build: Vec<String> = dev_build_dependency_names(&manifest)
+        .into_iter()
+        .filter(|dependency| !dev_build_allowed.contains(&dependency.as_str()))
+        .collect();
+    assert!(
+        unexpected_dev_build.is_empty(),
+        "{crate_dir} gained dev/build dependencies outside its architectural boundary: {unexpected_dev_build:?}"
     );
 }
 
@@ -84,14 +122,44 @@ fn assert_absent(crate_dir: &str, forbidden: &[&str]) {
         .collect();
     assert!(
         found.is_empty(),
-        "{crate_dir} must not depend on {found:?}, even in tests"
+        "{crate_dir} must not depend on {found:?}, even in dev/build/target tables"
     );
+}
+
+/// Collects forbidden package names from every dependency table, workspace
+/// dependencies, `[patch.*]`, and `[replace]`, including renamed aliases and
+/// versioned keys such as `"gpui-kit:0.3.0"`.
+fn forbidden_references(manifest: &toml::Value, forbidden: &[&str]) -> BTreeSet<String> {
+    let mut names = all_dependency_names(manifest);
+    if let Some(workspace_dependencies) = manifest
+        .get("workspace")
+        .and_then(|workspace| workspace.get("dependencies"))
+    {
+        add_dependency_names(Some(workspace_dependencies), &mut names);
+    }
+    if let Some(patches) = manifest.get("patch").and_then(toml::Value::as_table) {
+        for registry in patches.values() {
+            add_dependency_names(Some(registry), &mut names);
+        }
+    }
+    if let Some(replace) = manifest.get("replace") {
+        add_dependency_names(Some(replace), &mut names);
+    }
+    let mut found = BTreeSet::new();
+    for name in names {
+        for forbidden_name in forbidden {
+            if name == *forbidden_name || name.split(':').next() == Some(*forbidden_name) {
+                found.insert((*forbidden_name).to_string());
+            }
+        }
+    }
+    found
 }
 
 #[test]
 fn domain_stays_pure() {
     // No serde, HTTP, runtime, UI, or database crates may enter the domain.
-    assert_only("domain", &["chrono", "thiserror"]);
+    assert_only("domain", &["chrono", "thiserror"], &[]);
     assert_absent(
         "domain",
         &[
@@ -100,6 +168,11 @@ fn domain_stays_pure() {
             "reqwest",
             "tokio",
             "cpui",
+            "cpui-desktop",
+            "cpui-test",
+            "gpui",
+            "gpui-kit",
+            "ksni",
             "rusqlite",
         ],
     );
@@ -116,10 +189,21 @@ fn application_depends_on_ports_not_implementations() {
             "chrono",
             "tracing",
         ],
+        &["tokio", "tempfile", "blake3"],
     );
     assert_absent(
         "application",
-        &["rundrive-infrastructure", "rundrive-ui", "cpui", "rusqlite"],
+        &[
+            "rundrive-infrastructure",
+            "rundrive-ui",
+            "cpui",
+            "cpui-desktop",
+            "cpui-test",
+            "gpui",
+            "gpui-kit",
+            "ksni",
+            "rusqlite",
+        ],
     );
 }
 
@@ -127,7 +211,18 @@ fn application_depends_on_ports_not_implementations() {
 fn infrastructure_never_depends_on_the_ui() {
     let dependencies = dependency_names(&manifest("infrastructure"));
     assert!(dependencies.contains("rundrive-application"));
-    assert_absent("infrastructure", &["rundrive-ui", "cpui", "gpui"]);
+    assert_absent(
+        "infrastructure",
+        &[
+            "rundrive-ui",
+            "cpui",
+            "cpui-desktop",
+            "cpui-test",
+            "gpui",
+            "gpui-kit",
+            "ksni",
+        ],
+    );
 }
 
 #[test]
@@ -144,6 +239,7 @@ fn ui_never_reaches_past_the_application_facade() {
             "cpui-desktop",
             "open",
         ],
+        &["cpui-test"],
     );
     assert_absent(
         "ui",
@@ -174,8 +270,19 @@ fn only_the_composition_root_wires_every_layer() {
             "tokio",
             "tracing",
         ],
+        &["tempfile", "toml"],
     );
-    assert_absent("app", &["gpui", "gpui-kit", "ksni", "cpui"]);
+    assert_absent(
+        "app",
+        &[
+            "gpui",
+            "gpui-kit",
+            "ksni",
+            "cpui",
+            "cpui-desktop",
+            "cpui-test",
+        ],
+    );
 }
 
 /// Every declaration of a CPUI crate outside the workspace table must inherit
@@ -295,22 +402,23 @@ fn filesystem_scan_ignores_comments_and_catches_grouped_imports() {
 }
 
 #[test]
-fn cpui_is_pinned_in_the_workspace_and_only_ui_depends_on_it() {
-    let root = read_toml(&workspace_root().join("Cargo.toml"));
+fn cpui_is_pinned_in_the_workspace_and_only_ui_declares_cpui_crates() {
+    let root_path = workspace_root().join("Cargo.toml");
+    let root = read_toml(&root_path);
     let dependencies = root
         .get("workspace")
         .and_then(|workspace| workspace.get("dependencies"))
         .and_then(toml::Value::as_table)
         .expect("workspace dependencies are declared");
-    for forbidden in ["gpui", "gpui-kit", "ksni"] {
+    for forbidden in FORBIDDEN_UI_FRAMEWORKS {
         assert!(
-            !dependencies.contains_key(forbidden),
+            !dependencies.contains_key(*forbidden),
             "workspace must not declare {forbidden}"
         );
     }
-    for name in ["cpui", "cpui-desktop", "cpui-test"] {
+    for name in CPUI_CRATES {
         let value = dependencies
-            .get(name)
+            .get(*name)
             .unwrap_or_else(|| panic!("{name} is declared in the workspace manifest"));
         let version = value
             .as_str()
@@ -319,6 +427,7 @@ fn cpui_is_pinned_in_the_workspace_and_only_ui_depends_on_it() {
         assert_eq!(version, "0.4.3", "{name} must be pinned to CPUI 0.4.3");
     }
 
+    let ui_path = workspace_root().join("crates/ui/Cargo.toml");
     let ui = manifest("ui");
     for (table_name, name) in [
         ("dependencies", "cpui"),
@@ -333,35 +442,72 @@ fn cpui_is_pinned_in_the_workspace_and_only_ui_depends_on_it() {
         );
     }
     assert_cpui_workspace_override("ui");
+
+    // Only crates/ui may declare CPUI crates (the workspace root may only list
+    // them in [workspace.dependencies], checked above).
+    for path in all_manifests() {
+        if path == root_path || path == ui_path {
+            continue;
+        }
+        let parsed = read_toml(&path);
+        let names = all_dependency_names(&parsed);
+        let found: Vec<&str> = CPUI_CRATES
+            .iter()
+            .copied()
+            .filter(|name| names.contains(*name))
+            .collect();
+        assert!(
+            found.is_empty(),
+            "{} must not declare CPUI crates outside crates/ui: {found:?}",
+            path.display()
+        );
+    }
+
+    let lock = read_toml(&workspace_root().join("Cargo.lock"));
+    let locked: BTreeMap<String, String> = lock
+        .get("package")
+        .and_then(toml::Value::as_array)
+        .expect("Cargo.lock contains [[package]] entries")
+        .iter()
+        .filter_map(|package| {
+            let name = package.get("name")?.as_str()?;
+            let version = package.get("version")?.as_str()?;
+            Some((name.to_string(), version.to_string()))
+        })
+        .collect();
+    for name in [
+        "cpui",
+        "cpui-desktop",
+        "cpui-test",
+        "cpui-icons",
+        "cpui-render",
+    ] {
+        assert_eq!(
+            locked.get(name).map(String::as_str),
+            Some("0.4.3"),
+            "{name} must be locked to CPUI 0.4.3"
+        );
+    }
+    for forbidden in FORBIDDEN_UI_FRAMEWORKS {
+        assert!(
+            !locked.contains_key(*forbidden),
+            "Cargo.lock must not contain {forbidden}"
+        );
+    }
 }
 
 #[test]
-fn no_gpui_or_gpui_kit_remains_in_any_manifest() {
+fn no_gpui_gpui_kit_or_ksni_remains_in_any_manifest() {
     let manifests = all_manifests();
     assert!(!manifests.is_empty());
     for path in manifests {
         let parsed = read_toml(&path);
-        let dependencies = all_dependency_names(&parsed);
-        for forbidden in ["gpui", "gpui-kit", "ksni"] {
-            assert!(
-                !dependencies.contains(forbidden),
-                "{} must not depend on {forbidden}, even in tests or target tables",
-                path.display()
-            );
-        }
-        if let Some(workspace_dependencies) = parsed
-            .get("workspace")
-            .and_then(|workspace| workspace.get("dependencies"))
-        {
-            let names = table_names(Some(workspace_dependencies));
-            for forbidden in ["gpui", "gpui-kit", "ksni"] {
-                assert!(
-                    !names.contains(forbidden),
-                    "{} workspace dependencies must not declare {forbidden}",
-                    path.display()
-                );
-            }
-        }
+        let found = forbidden_references(&parsed, FORBIDDEN_UI_FRAMEWORKS);
+        assert!(
+            found.is_empty(),
+            "{} must not reference {found:?} in dependencies, workspace dependencies, patches, or replace",
+            path.display()
+        );
     }
 }
 
@@ -396,5 +542,38 @@ fn dependency_scan_reads_table_and_target_forms() {
     assert_eq!(
         all.into_iter().collect::<Vec<_>>(),
         vec!["alpha", "beta", "delta", "epsilon", "gamma"]
+    );
+}
+
+#[test]
+fn dependency_scan_catches_renamed_aliases_and_patch_or_replace_entries() {
+    let manifest: toml::Value = toml::from_str(
+        r#"
+        [dependencies]
+        ui = { package = "gpui", version = "0.3" }
+
+        [dev-dependencies.tray]
+        package = "ksni"
+        version = "0.2"
+
+        [patch.crates-io]
+        kit = { package = "gpui-kit", path = "../gpui-kit" }
+
+        [replace]
+        "gpui-kit:0.3.0" = { path = "../gpui-kit-old" }
+        "#,
+    )
+    .unwrap();
+
+    let all = all_dependency_names(&manifest);
+    assert!(all.contains("ui"));
+    assert!(all.contains("gpui"));
+    assert!(all.contains("tray"));
+    assert!(all.contains("ksni"));
+
+    let found = forbidden_references(&manifest, FORBIDDEN_UI_FRAMEWORKS);
+    assert_eq!(
+        found.into_iter().collect::<Vec<_>>(),
+        vec!["gpui", "gpui-kit", "ksni"]
     );
 }

@@ -541,8 +541,9 @@ tokens, URLs, or file contents.
   destination is missing; a full startup scan for orphaned backups is still
   future work.
 - Older kernels without `openat2` fall back to cap-std's userspace resolver;
-  it is not atomic against a same-directory racer. Current Wayland targets use
-  `openat2`. Existing symlink components are refused, but a concurrent swap
+  it is not atomic against a same-directory racer. Current Linux targets
+  (including Wayland and X11) use `openat2`. Existing symlink components are
+  refused, but a concurrent swap
   between the component check and the cap-std operation is still a residual
   race inside the root.
 

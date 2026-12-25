@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@v7
       - run: bash .github/packaging/release/check-version.sh
 
-  # 只发布 Linux（Wayland）：x86_64 + aarch64。
+  # 只发布 Linux（Wayland 与 X11 via CPUI）：x86_64 + aarch64。
   build:
     name: build
     uses: ./.github/workflows/build.yml
@@ -83,7 +83,7 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}
           body: |
-            Linux (Wayland) builds for x86_64 and aarch64:
+            Linux (Wayland and X11) builds for x86_64 and aarch64:
 
             - portable `.tar.gz` (also used by in-app updates)
             - Debian/Ubuntu `.deb`

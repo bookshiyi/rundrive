@@ -92,6 +92,9 @@ pub fn render(app: &mut RunDriveApp, ui: &mut Ui<'_>) {
 fn transfer_row(app: &mut RunDriveApp, ui: &mut Ui<'_>, transfer: &Transfer) {
     let theme = ui.theme();
     let id = transfer.id().clone();
+    let name = transfer.name().as_str().to_string();
+    let cancel_label = format!("Cancel {name}");
+    let retry_label = format!("Retry {name}");
     let state_label = transfer.state().to_string();
     let state_color = match transfer.state() {
         TransferState::Done => theme.success,
@@ -119,11 +122,13 @@ fn transfer_row(app: &mut RunDriveApp, ui: &mut Ui<'_>, transfer: &Transfer) {
                 rundrive_domain::TransferDirection::Download => IconName::ArrowDown,
             })
             .size(14.0);
-            ui.text(transfer.name().as_str().to_string());
+            ui.text(name.clone());
             ui.spacer();
             ui.text(state_label).text_sm().text_color(state_color);
         });
         ui.progress(transfer.progress_percent() as f64 / 100.0)
+            .aria_label(format!("{name} progress"))
+            .aria_value(format!("{}%", transfer.progress_percent()))
             .w_fill();
         ui.row().w_fill().gap(8.0).items_center().children(|ui| {
             ui.text(format!(
@@ -137,6 +142,7 @@ fn transfer_row(app: &mut RunDriveApp, ui: &mut Ui<'_>, transfer: &Transfer) {
             if can_cancel
                 && ui
                     .button("Cancel")
+                    .aria_label(cancel_label)
                     .ghost()
                     .icon(IconName::Close)
                     .icon_only()
@@ -145,7 +151,13 @@ fn transfer_row(app: &mut RunDriveApp, ui: &mut Ui<'_>, transfer: &Transfer) {
             {
                 app.cancel_transfer(id.clone());
             }
-            if can_retry && ui.button("Retry").icon(IconName::RotateCcw).clicked() {
+            if can_retry
+                && ui
+                    .button("Retry")
+                    .aria_label(retry_label)
+                    .icon(IconName::RotateCcw)
+                    .clicked()
+            {
                 app.retry_transfer(id.clone());
             }
         });

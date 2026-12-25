@@ -1,6 +1,6 @@
 //! Red tests for the pure browser/queue/settings reducers.
 //!
-//! These exercise the view model without GPUI, a window, or a network. They are
+//! These exercise the view model without CPUI, a window, or a network. They are
 //! written before the reducer exists so the failures are meaningful.
 
 use chrono::{TimeZone, Utc};

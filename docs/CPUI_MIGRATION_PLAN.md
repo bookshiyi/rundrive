@@ -1,6 +1,7 @@
 # RunDrive CPUI migration plan
 
-Status: complete — all phases implemented and verified (2026-12-25)
+Status: implementation complete and automated verification complete (2026-12-25);
+manual GUI checklist partially recorded — see Phase 4 status below
 Branch: `cpui-migration`
 Owner: bookshiyi
 Started: 2026-12-25
@@ -45,6 +46,12 @@ a checkpoint; update this file and `docs/PROGRESS.md` when a phase lands.
 7. A manual GUI smoke check is recorded in `docs/VERIFICATION.md` and
    `docs/PROGRESS.md` (window renders, sign-in flow visible, tray, dialogs,
    navigation, transfer controls, theme switch).
+   **Status (2026-12-25): partially recorded.** Recorded so far: Wayland window
+   render of the signed-in shell, tray StatusNotifierItem registration, and
+   clean D-Bus `Quit`. Still pending manual verification: real portal dialogs
+   (save/open/new-folder), tray Show/reopen, close-window-with-tray behavior,
+   live theme switching, and X11 live checks. Do not mark the full manual GUI
+   checklist complete until those are exercised.
 
 ### Explicit non-goals
 
@@ -235,6 +242,15 @@ Do not modify the main checkout. Read this plan before starting and update
 - Run the full verification matrix and document results.
 
 ### Phase 4 — Final audit and live smoke check
+
+**Status (2026-12-25):** implementation and automated verification are complete:
+the workspace builds and the automated suite (including architecture and
+packaging tests) passes, and `cargo tree` shows CPUI 0.4.3 with no GPUI. The
+live smoke recorded so far covers the Plasma Wayland window render of the real
+signed-in shell, tray SNI registration, and D-Bus `Quit` exiting cleanly. Still
+pending manual verification: real portal file dialogs (save/open/new-folder),
+tray `Show RunDrive` reopening/focusing a closed window, close-window-with-tray
+lifecycle, live theme switching (System/Light/Dark), and live X11 checks.
 
 - `grep` audit for any remaining `gpui`/`gpui-kit` references in active source,
   manifests, CI, packaging, or docs (historical archive excepted).

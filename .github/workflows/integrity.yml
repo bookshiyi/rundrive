@@ -1,6 +1,6 @@
 name: Integrity
 
-# 被 ci.yml 和 release.yml 复用：Linux/Wayland 是唯一支持平台。
+# 被 ci.yml 和 release.yml 复用：Linux（Wayland 与 X11 via CPUI）是唯一支持平台。
 on:
   workflow_call:
 

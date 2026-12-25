@@ -9,11 +9,6 @@ use rundrive_domain::{DriveItem, ItemId};
 
 use crate::components::format::{format_modified, size_label};
 
-pub const COLUMN_NAME: usize = 0;
-pub const COLUMN_SIZE: usize = 1;
-pub const COLUMN_MODIFIED: usize = 2;
-pub const COLUMN_COUNT: usize = 3;
-
 /// Maps the selected item id to its row in the visible (filtered) list.
 pub fn selected_row_index(visible: &[DriveItem], selected_id: Option<&ItemId>) -> Option<usize> {
     let selected = selected_id?;
@@ -21,7 +16,8 @@ pub fn selected_row_index(visible: &[DriveItem], selected_id: Option<&ItemId>) -
 }
 
 /// Maps a visible row index back to its item id.
-pub fn row_item_id(visible: &[DriveItem], row: usize) -> Option<&ItemId> {
+#[cfg(test)]
+fn row_item_id(visible: &[DriveItem], row: usize) -> Option<&ItemId> {
     visible.get(row).map(|item| item.id())
 }
 

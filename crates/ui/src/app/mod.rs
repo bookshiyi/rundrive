@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cpui::{App, AppControl, FileDialog, Ui, Window};
+use cpui::{App, AppControl, FileDialog, Response, Ui, Window};
 use cpui_desktop::{Tray, TrayEvent, TrayItem, TrayMenu};
 use rundrive_application::{
     AppEvent, AppServices, AppSettings, CancelToken, DownloadRequest, InstallOutcome,
@@ -20,8 +20,8 @@ use rundrive_application::{
 use rundrive_domain::{DriveItem, ItemId, ItemName, LocalPath, TransferId};
 
 use crate::state::{
-    BrowserAction, QueueAction, Screen, SettingsAction, ThemeChoice, UiAction, UiState,
-    UpdateAction,
+    BrowserAction, QueueAction, Screen, SessionStatus, SettingsAction, ThemeChoice, UiAction,
+    UiState, UpdateAction,
 };
 
 /// One local file that passed the OneDrive name rules and may be enqueued.
@@ -125,12 +125,17 @@ pub enum TrayAction {
     Quit,
 }
 
+/// Menu id for the tray entry that shows or reopens the main window.
+pub(crate) const TRAY_SHOW_ID: &str = "show";
+/// Menu id for the tray entry that exits RunDrive.
+pub(crate) const TRAY_QUIT_ID: &str = "quit";
+
 /// Maps a CPUI desktop tray event to the pure RunDrive tray action.
 pub(crate) fn tray_action_for_event(event: &TrayEvent) -> Option<TrayAction> {
     match event {
         TrayEvent::Clicked => Some(TrayAction::Show),
-        TrayEvent::Menu(id) if id == "show" => Some(TrayAction::Show),
-        TrayEvent::Menu(id) if id == "quit" => Some(TrayAction::Quit),
+        TrayEvent::Menu(id) if id == TRAY_SHOW_ID => Some(TrayAction::Show),
+        TrayEvent::Menu(id) if id == TRAY_QUIT_ID => Some(TrayAction::Quit),
         _ => None,
     }
 }
@@ -138,9 +143,17 @@ pub(crate) fn tray_action_for_event(event: &TrayEvent) -> Option<TrayAction> {
 /// Builds the RunDrive tray menu: Show RunDrive, separator, Quit.
 pub(crate) fn tray_menu() -> TrayMenu {
     TrayMenu::new()
-        .item(TrayItem::new("show", "Show RunDrive"))
+        .item(TrayItem::new(TRAY_SHOW_ID, "Show RunDrive"))
         .separator()
-        .item(TrayItem::new("quit", "Quit"))
+        .item(TrayItem::new(TRAY_QUIT_ID, "Quit"))
+}
+
+/// Whether reopening a closed window should retry a failed session restore.
+///
+/// Only a failed restore (`SessionStatus::Error`) is retried. A healthy signed-in
+/// session, an in-flight check, and deliberate sign-out states are left alone.
+pub(crate) fn should_retry_restore_on_reopen(status: &SessionStatus) -> bool {
+    matches!(status, SessionStatus::Error(_))
 }
 
 /// Whether the app should exit now that a window may have closed.
@@ -179,6 +192,23 @@ pub(crate) struct FileDialogRequest {
     pub dialog: FileDialog,
 }
 
+/// Test-only stand-in for the transfer/folder side of `AppServices`.
+///
+/// Headless UI tests have no composition root; this seam records the queue and
+/// folder requests the app would have sent so dialog, toast, and reopen paths
+/// can be exercised without any network or OS services.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestBackend {
+    pub(crate) active_downloads: Vec<LocalPath>,
+    pub(crate) downloads: Vec<DownloadRequest>,
+    pub(crate) uploads: Vec<UploadRequest>,
+    pub(crate) created_folders: Vec<(ItemId, ItemName)>,
+    pub(crate) queue_refreshes: usize,
+    pub(crate) restore_attempts: usize,
+    next_id: u64,
+}
+
 pub struct RunDriveApp {
     state: UiState,
     backend: Option<Backend>,
@@ -190,11 +220,14 @@ pub struct RunDriveApp {
     tray: Option<Tray>,
     tray_tried: bool,
     pub(crate) search_text: String,
+    pub(crate) search_response: Option<Response>,
     new_folder_name: String,
     pending_download: Option<DriveItem>,
     pending_upload_parent: Option<ItemId>,
     pending_file_request: Option<FileDialogRequest>,
     pending_toasts: Vec<ToastSpec>,
+    #[cfg(test)]
+    test_backend: Option<TestBackend>,
 }
 
 impl RunDriveApp {
@@ -232,11 +265,14 @@ impl RunDriveApp {
             tray: None,
             tray_tried: false,
             search_text: String::new(),
+            search_response: None,
             new_folder_name: String::new(),
             pending_download: None,
             pending_upload_parent: None,
             pending_file_request: None,
             pending_toasts: Vec::new(),
+            #[cfg(test)]
+            test_backend: None,
         }
     }
 
@@ -256,12 +292,22 @@ impl RunDriveApp {
             tray: None,
             tray_tried: false,
             search_text,
+            search_response: None,
             new_folder_name: String::new(),
             pending_download: None,
             pending_upload_parent: None,
             pending_file_request: None,
             pending_toasts: Vec::new(),
+            #[cfg(test)]
+            test_backend: None,
         }
+    }
+
+    /// Enables the test-only transfer/folder seam on a headless app.
+    #[cfg(test)]
+    pub(crate) fn with_test_backend(mut self) -> Self {
+        self.test_backend = Some(TestBackend::default());
+        self
     }
 
     pub fn state(&self) -> &UiState {
@@ -295,6 +341,64 @@ impl RunDriveApp {
 
     pub(crate) fn spawner(&self) -> Option<Arc<dyn TaskSpawner>> {
         self.backend.as_ref().map(|backend| backend.spawner.clone())
+    }
+
+    /// True when a real backend or the headless test seam can accept queue work.
+    fn can_use_transfer_backend(&self) -> bool {
+        #[cfg(test)]
+        let test_seam = self.test_backend.is_some();
+        #[cfg(not(test))]
+        let test_seam = false;
+        self.backend.is_some() || test_seam
+    }
+
+    fn has_active_download_in_queue(&self, destination: &LocalPath) -> bool {
+        if let Some(services) = self.services() {
+            return services.has_active_download(destination);
+        }
+        #[cfg(test)]
+        if let Some(seam) = &self.test_backend {
+            return seam.active_downloads.iter().any(|path| path == destination);
+        }
+        false
+    }
+
+    fn next_transfer_id_for(&mut self, prefix: &str) -> Option<TransferId> {
+        if let Some(services) = self.services() {
+            return Some(services.next_transfer_id(prefix));
+        }
+        #[cfg(test)]
+        if let Some(seam) = &mut self.test_backend {
+            seam.next_id += 1;
+            return TransferId::new(format!("{prefix}-{}", seam.next_id)).ok();
+        }
+        None
+    }
+
+    fn enqueue_download_request(&mut self, request: DownloadRequest) {
+        if let Some(services) = self.services() {
+            services.enqueue_download(request);
+            return;
+        }
+        #[cfg(test)]
+        if let Some(seam) = &mut self.test_backend {
+            seam.downloads.push(request);
+            return;
+        }
+        drop(request);
+    }
+
+    fn enqueue_upload_request(&mut self, request: UploadRequest) {
+        if let Some(services) = self.services() {
+            services.enqueue_upload(request);
+            return;
+        }
+        #[cfg(test)]
+        if let Some(seam) = &mut self.test_backend {
+            seam.uploads.push(request);
+            return;
+        }
+        drop(request);
     }
 
     /// Queues a transient in-window notification for the next CPUI overlay pass.
@@ -363,7 +467,7 @@ impl RunDriveApp {
         }
     }
 
-    fn show_or_open_main(&self, app: &mut AppControl<'_>) {
+    fn show_or_open_main(&mut self, app: &mut AppControl<'_>) {
         if app.windows().contains(&Window::MAIN) {
             app.focus_window(Window::MAIN);
         } else {
@@ -371,6 +475,21 @@ impl RunDriveApp {
                 Window::MAIN,
                 crate::main_window_options(self.state.settings().theme()),
             );
+            self.on_main_window_reopened();
+        }
+    }
+
+    /// Refreshes window-local data after a closed main window is reopened from the tray.
+    ///
+    /// A healthy signed-in session is preserved; only the authoritative queue is
+    /// re-read. A failed initial session restore is retried instead of leaving
+    /// onboarding stuck on the old error.
+    pub(crate) fn on_main_window_reopened(&mut self) {
+        if self.state.is_signed_in() {
+            self.refresh_queue();
+        }
+        if should_retry_restore_on_reopen(self.state.status()) {
+            self.restore();
         }
     }
 
@@ -504,6 +623,8 @@ impl App for RunDriveApp {
         self.pending_download = None;
         self.pending_upload_parent = None;
         self.pending_file_request = None;
+        self.pending_toasts.clear();
+        self.search_response = None;
         self.new_folder_name.clear();
         true
     }
@@ -1075,8 +1196,69 @@ mod tests {
     }
 
     #[test]
-    fn the_tray_actions_are_the_two_menu_entries() {
-        assert_ne!(TrayAction::Show, TrayAction::Quit);
+    fn the_tray_menu_shows_and_quits() {
+        let expected = TrayMenu::new()
+            .item(TrayItem::new("show", "Show RunDrive"))
+            .separator()
+            .item(TrayItem::new("quit", "Quit"));
+        assert_eq!(tray_menu(), expected);
+    }
+
+    #[test]
+    fn reopening_a_closed_window_refreshes_the_queue_without_resetting_signed_in() {
+        let mut app = RunDriveApp::with_state(signed_in_state()).with_test_backend();
+        let session_id = app.state().session_id();
+        let account = app.state().account().cloned();
+        app.on_main_window_reopened();
+        assert!(app.state().is_signed_in());
+        assert_eq!(app.state().session_id(), session_id);
+        assert_eq!(app.state().account().cloned(), account);
+        let seam = app.test_backend.as_ref().unwrap();
+        assert_eq!(seam.queue_refreshes, 1);
+        assert_eq!(seam.restore_attempts, 0);
+    }
+
+    #[test]
+    fn reopening_after_a_failed_restore_retries_the_session_restore() {
+        let mut state = UiState::signed_out();
+        state.apply(UiAction::Failed("restore failed".to_string()));
+        assert!(should_retry_restore_on_reopen(state.status()));
+        let mut app = RunDriveApp::with_state(state).with_test_backend();
+        let session_id = app.state().session_id();
+        app.on_main_window_reopened();
+        let seam = app.test_backend.as_ref().unwrap();
+        assert_eq!(seam.restore_attempts, 1);
+        assert_eq!(seam.queue_refreshes, 0);
+        assert_eq!(app.state().status(), &SessionStatus::Checking);
+        assert_ne!(app.state().session_id(), session_id);
+    }
+
+    #[test]
+    fn reopening_does_not_retry_signed_out_or_in_flight_sessions() {
+        for state in [UiState::signed_out(), UiState::new()] {
+            assert!(!should_retry_restore_on_reopen(state.status()));
+            let mut app = RunDriveApp::with_state(state).with_test_backend();
+            app.on_main_window_reopened();
+            let seam = app.test_backend.as_ref().unwrap();
+            assert_eq!(seam.restore_attempts, 0);
+            assert_eq!(seam.queue_refreshes, 0);
+        }
+
+        let mut signed_out_with_error = UiState::new();
+        signed_out_with_error.apply(UiAction::SignedOutWithError("keyring".to_string()));
+        assert!(!should_retry_restore_on_reopen(
+            signed_out_with_error.status()
+        ));
+
+        let mut signing_in = UiState::signed_out();
+        signing_in.apply(UiAction::SignInStarted);
+        assert!(!should_retry_restore_on_reopen(signing_in.status()));
+
+        let mut checking = UiState::new();
+        checking.apply(UiAction::RestoreStarted);
+        assert!(!should_retry_restore_on_reopen(checking.status()));
+
+        assert!(!should_retry_restore_on_reopen(signed_in_state().status()));
     }
 
     #[test]
@@ -1102,12 +1284,14 @@ mod tests {
             key: UPLOAD_DIALOG_KEY,
             dialog: FileDialog::open_files(),
         });
+        app.queue_toast("Queued", "Body", ToastTone::Success);
         app.new_folder_name = "draft".to_string();
 
         assert!(app.close_requested(cpui::Window::MAIN));
         assert!(app.pending_download.is_none());
         assert!(app.pending_upload_parent.is_none());
         assert!(app.pending_file_request.is_none());
+        assert!(app.pending_toasts.is_empty());
         assert!(app.new_folder_name.is_empty());
     }
 
@@ -1160,15 +1344,17 @@ mod tests {
     }
 
     #[test]
-    fn file_dialogs_are_not_requested_without_a_backend() {
-        let mut app = RunDriveApp::with_state(signed_in_state());
-        let item = app.state().browser().visible_items()[1].clone();
-        app.prompt_download(item);
-        assert!(app.pending_file_request.is_none());
-        assert!(app.pending_download.is_none());
-        app.prompt_upload();
-        assert!(app.pending_file_request.is_none());
-        assert!(app.pending_upload_parent.is_none());
+    fn file_dialogs_are_requested_without_a_transfer_backend() {
+        let mut download_app = RunDriveApp::with_state(signed_in_state());
+        let item = download_app.state().browser().visible_items()[1].clone();
+        download_app.prompt_download(item);
+        assert!(download_app.pending_file_request.is_some());
+        assert!(download_app.pending_download.is_some());
+
+        let mut upload_app = RunDriveApp::with_state(signed_in_state());
+        upload_app.prompt_upload();
+        assert!(upload_app.pending_file_request.is_some());
+        assert!(upload_app.pending_upload_parent.is_some());
     }
 
     #[test]
@@ -1241,6 +1427,76 @@ mod tests {
     }
 
     #[test]
+    fn hidden_selected_item_is_not_downloadable_under_search() {
+        let mut harness = harness(signed_in_state());
+        harness.frame();
+        harness.click(Role::Label, "report.pdf");
+        harness.frame();
+        assert_eq!(
+            harness
+                .app
+                .state()
+                .browser()
+                .selected_id()
+                .map(|id| id.as_str()),
+            Some("i1")
+        );
+        assert!(!harness.get(Role::Button, "Download").node.is_disabled());
+
+        harness.click(Role::TextInput, "Search this folder");
+        harness.type_text("Documents");
+        harness.frame();
+        assert!(harness.find(Role::Label, "report.pdf").is_none());
+        assert_eq!(harness.all(Role::Row).len(), 1);
+        assert!(
+            harness.get(Role::Button, "Download").node.is_disabled(),
+            "Download must be disabled when search hides the selected file"
+        );
+        harness.app.download_selected();
+        harness.frame();
+        assert!(harness.app.pending_download.is_none());
+        assert!(harness.output().file_dialog.is_none());
+
+        // Clearing the filter makes the preserved selection actionable again.
+        harness.click(Role::TextInput, "Search this folder");
+        harness.key(Key::Escape);
+        harness.frame();
+        assert_eq!(harness.app.state().browser().search(), "");
+        assert!(!harness.get(Role::Button, "Download").node.is_disabled());
+    }
+
+    #[test]
+    fn clicking_the_table_blank_area_clears_selection() {
+        let mut harness = harness(signed_in_state());
+        harness.frame();
+        harness.click(Role::Label, "report.pdf");
+        harness.frame();
+        assert_eq!(
+            harness
+                .app
+                .state()
+                .browser()
+                .selected_id()
+                .map(|id| id.as_str()),
+            Some("i1")
+        );
+        let table = harness.only(Role::Table).rect();
+        assert!(table.h > 80.0, "the table needs blank space below the rows");
+        harness.click_at((table.x + table.w / 2.0, table.y + table.h - 8.0));
+        harness.frame();
+        assert!(
+            harness.app.state().browser().selected_id().is_none(),
+            "clicking the empty area inside the table clears the selection"
+        );
+        assert!(
+            harness
+                .all(Role::Row)
+                .iter()
+                .all(|row| row.node.is_selected() == Some(false))
+        );
+    }
+
+    #[test]
     fn files_table_double_click_opens_folders_and_requests_downloads() {
         let mut state = signed_in_state();
         state.apply(UiAction::Browser(BrowserAction::SearchChanged(
@@ -1262,10 +1518,188 @@ mod tests {
         file_state.apply(UiAction::Browser(BrowserAction::SearchChanged(
             "report".to_string(),
         )));
-        let mut file_harness = harness(file_state);
+        let mut file_harness = new_harness(RunDriveApp::with_state(file_state).with_test_backend());
         file_harness.frame();
-        file_harness.double_click(Role::Label, "report.pdf");
+        let output = file_harness.double_click(Role::Label, "report.pdf");
+        let (dialog_id, dialog) = output
+            .file_dialog
+            .clone()
+            .expect("activating a file must request a save dialog");
+        assert_eq!(dialog.kind, cpui::FileDialogKind::SaveFile);
+        assert_eq!(dialog.file_name.as_deref(), Some("report.pdf"));
+        assert_eq!(
+            dialog.directory.as_ref(),
+            Some(&app_download_dir(&file_harness))
+        );
+        assert_eq!(
+            file_harness
+                .app
+                .pending_download
+                .as_ref()
+                .map(|item| item.name().to_string()),
+            Some("report.pdf".to_string())
+        );
+
+        let destination = PathBuf::from("/tmp/opencode/report.pdf");
+        file_harness.ctx.input.file_dialog = Some((dialog_id, vec![destination.clone()]));
+        file_harness.frame();
+
         assert!(file_harness.app.pending_download.is_none());
+        let seam = file_harness.app.test_backend.as_ref().unwrap();
+        assert_eq!(seam.downloads.len(), 1);
+        assert_eq!(seam.downloads[0].name.as_str(), "report.pdf");
+        assert_eq!(seam.downloads[0].item_id.as_str(), "i1");
+        assert_eq!(
+            seam.downloads[0].destination.as_path(),
+            destination.as_path()
+        );
+        let toast = file_harness.get(Role::Status, "Download queued");
+        assert_eq!(toast.node.description(), Some("Downloading report.pdf."));
+    }
+
+    #[test]
+    fn upload_picker_queues_multiple_files_and_reports_skipped_counts() {
+        let mut harness =
+            new_harness(RunDriveApp::with_state(signed_in_state()).with_test_backend());
+        harness.frame();
+
+        let output = harness.click(Role::Button, "Upload");
+        let (dialog_id, dialog) = output
+            .file_dialog
+            .clone()
+            .expect("Upload must request the multi-file picker");
+        assert_eq!(dialog.kind, cpui::FileDialogKind::OpenFiles);
+        assert_eq!(dialog.title.as_deref(), Some("Upload to OneDrive"));
+        harness.frame();
+        assert!(
+            harness.output().file_dialog.is_none(),
+            "the picker request is issued once"
+        );
+
+        let chosen = vec![
+            PathBuf::from("/tmp/opencode/report.pdf"),
+            PathBuf::from("/tmp/opencode/notes.txt"),
+            PathBuf::from("/tmp/opencode/a:b.txt"),
+        ];
+        harness.ctx.input.file_dialog = Some((dialog_id, chosen));
+        harness.frame();
+        let seam = harness.app.test_backend.as_ref().unwrap();
+        let names: Vec<_> = seam.uploads.iter().map(|u| u.name.as_str()).collect();
+        assert_eq!(names, vec!["report.pdf", "notes.txt"]);
+        assert!(harness.app.pending_upload_parent.is_none());
+        let toast = harness.get(Role::Status, "Upload");
+        assert_eq!(
+            toast.node.description(),
+            Some("2 upload(s) queued, 1 skipped (invalid name).")
+        );
+
+        // All-invalid batch reports "Nothing uploaded" and queues nothing.
+        let output = harness.click(Role::Button, "Upload");
+        let dialog_id = output.file_dialog.as_ref().expect("second upload picker").0;
+        harness.ctx.input.file_dialog =
+            Some((dialog_id, vec![PathBuf::from("/tmp/opencode/a:b.txt")]));
+        harness.frame();
+        assert_eq!(harness.app.test_backend.as_ref().unwrap().uploads.len(), 2);
+        let toast = harness.get(Role::Status, "Nothing uploaded");
+        assert_eq!(
+            toast.node.description(),
+            Some("1 file(s) were skipped: the name is not valid in OneDrive.")
+        );
+
+        // All-valid batch reports the queued count.
+        let output = harness.click(Role::Button, "Upload");
+        let dialog_id = output.file_dialog.as_ref().expect("third upload picker").0;
+        harness.ctx.input.file_dialog = Some((
+            dialog_id,
+            vec![
+                PathBuf::from("/tmp/opencode/one.txt"),
+                PathBuf::from("/tmp/opencode/two.txt"),
+            ],
+        ));
+        harness.frame();
+        assert_eq!(harness.app.test_backend.as_ref().unwrap().uploads.len(), 4);
+        let toast = harness.get(Role::Status, "Upload");
+        assert_eq!(toast.node.description(), Some("2 upload(s) queued."));
+
+        // Cancelling and unavailable pickers do not enqueue anything.
+        let output = harness.click(Role::Button, "Upload");
+        let dialog_id = output.file_dialog.as_ref().expect("fourth upload picker").0;
+        harness.ctx.input.file_dialog = Some((dialog_id, vec![]));
+        harness.frame();
+        assert_eq!(harness.app.test_backend.as_ref().unwrap().uploads.len(), 4);
+        assert!(harness.app.state().message().is_none());
+
+        let output = harness.click(Role::Button, "Upload");
+        let dialog_id = output.file_dialog.as_ref().expect("fifth upload picker").0;
+        harness.ctx.input.file_dialog_unavailable = Some(dialog_id);
+        harness.frame();
+        assert_eq!(harness.app.test_backend.as_ref().unwrap().uploads.len(), 4);
+        assert!(
+            harness
+                .app
+                .state()
+                .message()
+                .unwrap_or_default()
+                .starts_with("The file picker failed:")
+        );
+    }
+
+    #[test]
+    fn duplicate_download_destination_warns_instead_of_enqueueing() {
+        let mut app = RunDriveApp::with_state(signed_in_state()).with_test_backend();
+        let destination = PathBuf::from("/tmp/opencode/report.pdf");
+        app.test_backend
+            .as_mut()
+            .unwrap()
+            .active_downloads
+            .push(rundrive_domain::LocalPath::new(destination.clone()).unwrap());
+        let mut harness = new_harness(app);
+        harness.frame();
+        harness.click(Role::Label, "report.pdf");
+        harness.frame();
+
+        let output = harness.click(Role::Button, "Download");
+        let dialog_id = output
+            .file_dialog
+            .as_ref()
+            .expect("Download must request the save dialog")
+            .0;
+        harness.ctx.input.file_dialog = Some((dialog_id, vec![destination.clone()]));
+        harness.frame();
+        assert!(
+            harness
+                .app
+                .test_backend
+                .as_ref()
+                .unwrap()
+                .downloads
+                .is_empty()
+        );
+        let toast = harness.get(Role::Status, "Already downloading");
+        assert_eq!(
+            toast.node.description(),
+            Some(
+                "A download to this file is already queued or running. Wait for it to finish or choose another destination."
+            )
+        );
+
+        // Once the destination is free again the same choice queues normally.
+        harness
+            .app
+            .test_backend
+            .as_mut()
+            .unwrap()
+            .active_downloads
+            .clear();
+        let output = harness.click(Role::Button, "Download");
+        let dialog_id = output.file_dialog.as_ref().expect("second save dialog").0;
+        harness.ctx.input.file_dialog = Some((dialog_id, vec![destination]));
+        harness.frame();
+        assert_eq!(
+            harness.app.test_backend.as_ref().unwrap().downloads.len(),
+            1
+        );
+        assert!(harness.find(Role::Status, "Download queued").is_some());
     }
 
     #[test]
@@ -1323,6 +1757,35 @@ mod tests {
     }
 
     #[test]
+    fn new_folder_dialog_valid_create_clears_search_and_starts_folder_creation() {
+        let mut state = signed_in_state();
+        state.apply(UiAction::Browser(BrowserAction::SearchChanged(
+            "report".to_string(),
+        )));
+        let mut harness = new_harness(RunDriveApp::with_state(state).with_test_backend());
+        harness.frame();
+        harness.click(Role::Button, "New folder");
+        harness.frame();
+        harness.type_text("Docs");
+        let output = harness.click(Role::Button, "Create");
+        assert!(!output.quit);
+        harness.frame();
+        assert!(harness.find(Role::Dialog, "New folder").is_none());
+        assert!(harness.app.state().message().is_none());
+        assert_eq!(harness.app.search_text, "");
+        assert_eq!(harness.app.state().browser().search(), "");
+        assert_eq!(
+            harness.app.state().browser().status(),
+            &crate::state::FolderStatus::Loading
+        );
+        assert_eq!(harness.all(Role::Row).len(), 2);
+        let seam = harness.app.test_backend.as_ref().unwrap();
+        assert_eq!(seam.created_folders.len(), 1);
+        assert_eq!(seam.created_folders[0].0.as_str(), "root-1");
+        assert_eq!(seam.created_folders[0].1.as_str(), "Docs");
+    }
+
+    #[test]
     fn settings_theme_buttons_update_state_and_appearance() {
         let mut state = signed_in_state();
         state.apply(UiAction::ShowScreen(Screen::Settings));
@@ -1345,15 +1808,77 @@ mod tests {
 
     #[test]
     fn settings_shows_update_failure_and_blocked_install_copy() {
+        use crate::app::updates::{
+            install_block_message, install_blocked_by_active_transfers_message,
+        };
+        assert_eq!(
+            install_block_message(false),
+            None,
+            "an idle queue must not block installation"
+        );
+        assert_eq!(
+            install_block_message(true),
+            Some("Wait for active transfers to finish, or cancel them, before updating.")
+        );
+
         let mut state = signed_in_state();
         state.apply(UiAction::ShowScreen(Screen::Settings));
         state.apply(UiAction::Update(UpdateAction::InstallFailed(
             "not writable".to_string(),
         )));
+        let mut failed_harness = harness(state);
+        failed_harness.frame();
+        let text = rendered_text(&failed_harness);
+        assert!(text.contains("Could not install the update: not writable"));
+
+        let mut blocked = signed_in_state();
+        blocked.apply(UiAction::ShowScreen(Screen::Settings));
+        blocked.apply(UiAction::Update(UpdateAction::InstallFailed(
+            install_blocked_by_active_transfers_message().to_string(),
+        )));
+        let mut blocked_harness = harness(blocked);
+        blocked_harness.frame();
+        let text = rendered_text(&blocked_harness);
+        assert!(
+            text.contains("Wait for active transfers to finish, or cancel them, before updating.")
+        );
+    }
+
+    #[test]
+    fn settings_marks_the_active_theme_and_channel_for_assistive_tech() {
+        let mut state = signed_in_state();
+        state.apply(UiAction::ShowScreen(Screen::Settings));
         let mut harness = harness(state);
         harness.frame();
-        let text = rendered_text(&harness);
-        assert!(text.contains("Could not install the update: not writable"));
+        assert_eq!(
+            harness.get(Role::Button, "System").node.description(),
+            Some("Selected theme")
+        );
+        assert_eq!(harness.get(Role::Button, "Dark").node.description(), None);
+        assert_eq!(
+            harness.get(Role::Button, "Stable").node.description(),
+            Some("Selected update channel")
+        );
+        assert_eq!(
+            harness.get(Role::Button, "Nightly").node.description(),
+            None
+        );
+
+        harness.click(Role::Button, "Dark");
+        harness.frame();
+        assert_eq!(
+            harness.get(Role::Button, "Dark").node.description(),
+            Some("Selected theme")
+        );
+        assert_eq!(harness.get(Role::Button, "System").node.description(), None);
+
+        harness.click(Role::Button, "Nightly");
+        harness.frame();
+        assert_eq!(
+            harness.get(Role::Button, "Nightly").node.description(),
+            Some("Selected update channel")
+        );
+        assert_eq!(harness.get(Role::Button, "Stable").node.description(), None);
     }
 
     #[test]
@@ -1434,6 +1959,44 @@ mod tests {
     }
 
     #[test]
+    fn search_escape_clears_the_query_and_filter_while_focused() {
+        let mut harness = harness(signed_in_state());
+        harness.frame();
+        harness.click(Role::TextInput, "Search this folder");
+        harness.type_text("report");
+        harness.frame();
+        assert_eq!(harness.app.state().browser().search(), "report");
+        assert_eq!(harness.all(Role::Row).len(), 1);
+
+        harness.key(Key::Escape);
+        harness.frame();
+        assert_eq!(harness.app.search_text, "");
+        assert_eq!(harness.app.state().browser().search(), "");
+        assert_eq!(
+            harness
+                .get(Role::TextInput, "Search this folder")
+                .node
+                .value(),
+            Some("")
+        );
+        assert_eq!(harness.all(Role::Row).len(), 2);
+
+        // Escape keeps the input usable: typing continues to filter normally.
+        harness.type_text("Documents");
+        harness.frame();
+        assert_eq!(harness.app.state().browser().search(), "Documents");
+        assert_eq!(harness.all(Role::Row).len(), 1);
+
+        // Escape while the table has focus must not clear the search.
+        harness.click(Role::Label, "Documents");
+        harness.frame();
+        harness.key(Key::Escape);
+        harness.frame();
+        assert_eq!(harness.app.state().browser().search(), "Documents");
+        assert_eq!(harness.all(Role::Row).len(), 1);
+    }
+
+    #[test]
     fn save_dialog_outcome_unavailable_is_reported_and_cancel_is_ignored() {
         let mut app = RunDriveApp::with_state(signed_in_state());
         let item = app.state().browser().visible_items()[1].clone();
@@ -1502,8 +2065,49 @@ mod tests {
         let text = rendered_text(&harness);
         assert!(text.contains("notes.txt"));
         assert!(text.contains("failed"));
-        assert!(harness.find(Role::Button, "Retry").is_some());
+        assert!(harness.find(Role::Button, "Retry notes.txt").is_some());
         assert!(harness.find(Role::Button, "Clear finished").is_some());
         assert!(harness.find(Role::Button, "Pause").is_some());
+    }
+
+    #[test]
+    fn transfer_rows_have_unique_action_and_progress_accessible_names() {
+        let mut state = signed_in_state();
+        state.apply(UiAction::ShowScreen(Screen::Transfers));
+        let mut active = rundrive_domain::Transfer::new(
+            rundrive_domain::TransferId::new("t1").unwrap(),
+            rundrive_domain::TransferDirection::Download,
+            None,
+            rundrive_domain::ItemName::new("report.pdf").unwrap(),
+            100,
+        );
+        active.start().unwrap();
+        active.advance(25).unwrap();
+        let mut failed = rundrive_domain::Transfer::new(
+            rundrive_domain::TransferId::new("t2").unwrap(),
+            rundrive_domain::TransferDirection::Upload,
+            None,
+            rundrive_domain::ItemName::new("notes.txt").unwrap(),
+            100,
+        );
+        failed.start().unwrap();
+        failed.fail("offline").unwrap();
+        state.apply(UiAction::TransferUpdated(active));
+        state.apply(UiAction::TransferUpdated(failed));
+
+        let mut harness = harness(state);
+        harness.frame();
+        assert!(harness.find(Role::Button, "Cancel report.pdf").is_some());
+        assert!(harness.find(Role::Button, "Cancel notes.txt").is_none());
+        assert!(harness.find(Role::Button, "Retry notes.txt").is_some());
+        assert!(harness.find(Role::Button, "Retry report.pdf").is_none());
+        assert!(harness.find(Role::Button, "Cancel").is_none());
+        assert!(harness.find(Role::Button, "Retry").is_none());
+
+        let progress = harness.get(Role::ProgressIndicator, "report.pdf progress");
+        assert_eq!(progress.node.value(), Some("25%"));
+        assert_eq!(progress.node.numeric_value(), Some(0.25));
+        let progress = harness.get(Role::ProgressIndicator, "notes.txt progress");
+        assert_eq!(progress.node.value(), Some("0%"));
     }
 }

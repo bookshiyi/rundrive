@@ -433,6 +433,7 @@ class PackageScriptTests(unittest.TestCase):
             fake_bin.mkdir()
             tool_log = tmp_path / "tools.log"
             config_copy = tmp_path / "nfpm.yaml"
+            appdir_copy = tmp_path / "AppDir"
             nfpm = fake_bin / "nfpm"
             nfpm.write_text(
                 "#!/usr/bin/env bash\n"
@@ -456,7 +457,10 @@ class PackageScriptTests(unittest.TestCase):
                 "#!/usr/bin/env bash\n"
                 "set -euo pipefail\n"
                 "echo \"appimagetool $*\" >> \"$FAKE_TOOL_LOG\"\n"
+                "appdir=\"${@: -2:1}\"\n"
                 "target=\"${@: -1}\"\n"
+                "rm -rf \"$FAKE_APPDIR_COPY\"\n"
+                "cp -a \"$appdir\" \"$FAKE_APPDIR_COPY\"\n"
                 "mkdir -p \"$(dirname \"$target\")\"\n"
                 "touch \"$target\"\n"
             )
@@ -469,6 +473,7 @@ class PackageScriptTests(unittest.TestCase):
                     "RUNDRIVE_BUILD_VERSION": "1.2.3",
                     "FAKE_TOOL_LOG": str(tool_log),
                     "FAKE_CONFIG_COPY": str(config_copy),
+                    "FAKE_APPDIR_COPY": str(appdir_copy),
                 }
             )
             result = subprocess.run(
@@ -512,6 +517,12 @@ class PackageScriptTests(unittest.TestCase):
                 self.assertIn(f"nfpm package --config", log)
                 self.assertIn(f"--packager {packager}", log)
             self.assertIn("appimagetool --no-appstream", log)
+            self.assertTrue(
+                (
+                    appdir_copy
+                    / "usr/share/doc/rundrive/THIRD_PARTY_NOTICES.md"
+                ).is_file()
+            )
 
 
 class NightlyScriptTests(unittest.TestCase):

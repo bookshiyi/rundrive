@@ -1,6 +1,6 @@
 # RunDrive — Architecture & MVP Plan
 
-Status: implemented (MVP); CPUI migration active (see docs/CPUI_MIGRATION_PLAN.md)
+Status: implemented (MVP); CPUI migration implementation and automated verification complete, remaining manual GUI checks tracked in docs/CPUI_MIGRATION_PLAN.md
 Last updated: 2026-12-25
 
 ## 1. Product decisions
@@ -65,8 +65,8 @@ Ubuntu/Debian (the same set CI installs):
 
 ```bash
 sudo apt install -y build-essential pkg-config clang libclang-dev cmake lld \
-  libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxcb1-dev \
-  libfontconfig1-dev libfreetype-dev
+  libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev \
+  libx11-xcb-dev libxcb1-dev libfontconfig1-dev libfreetype-dev
 ```
 
 Runtime: no GPU driver is required (CPUI renders on the CPU); `xdg-desktop-portal`

@@ -2,7 +2,7 @@ name: Build
 
 on:
   # 被 ci.yml（debug）和 release.yml（release + 打包）复用。
-  # 只支持 Linux (Wayland)：x86_64 与 aarch64。
+  # 只支持 Linux（Wayland 与 X11 via CPUI）：x86_64 与 aarch64。
   workflow_call:
     inputs:
       profile:

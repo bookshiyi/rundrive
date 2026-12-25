@@ -54,8 +54,8 @@ Ubuntu/Debian (the same set CI installs):
 
 ```bash
 sudo apt install -y build-essential pkg-config clang libclang-dev cmake lld \
-  libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxcb1-dev \
-  libfontconfig1-dev libfreetype-dev
+  libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev \
+  libx11-xcb-dev libxcb1-dev libfontconfig1-dev libfreetype-dev
 ```
 
 ```bash

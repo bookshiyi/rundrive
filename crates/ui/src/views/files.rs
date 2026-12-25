@@ -75,13 +75,9 @@ pub fn render(app: &mut RunDriveApp, ui: &mut Ui<'_>) {
                 }
 
                 if !no_matches {
-                    ui.container(
-                        Style::column()
-                            .fill()
-                            .border(1.0, theme.border)
-                            .rounded(theme.radius),
-                    )
-                    .children(|ui| {
+                    // CPUI's Table draws its own rounded border; wrapping it in
+                    // another bordered box would double the frame.
+                    ui.container(Style::column().fill()).children(|ui| {
                         let mut selected_row =
                             selected_row_index(&visible_items, selected_id.as_ref());
                         let response = files_table(ui, &visible_items, &mut selected_row);
@@ -95,6 +91,13 @@ pub fn render(app: &mut RunDriveApp, ui: &mut Ui<'_>) {
                             && let Some(item) = visible_items.get(row).cloned()
                         {
                             app.activate_item(item);
+                        } else if response.response().clicked()
+                            && response.hovered().is_none()
+                            && selected_id.is_some()
+                        {
+                            // A click on the empty area inside the table clears
+                            // the selection (TableResponse covers the whole frame).
+                            app.select_visible_row(None);
                         }
                     });
                     ui.row().w_fill().gap(12.0).items_center().children(|ui| {

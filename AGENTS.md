@@ -4,7 +4,7 @@
 
 RunDrive is a Linux desktop client for a **single personal Microsoft OneDrive account**. Phase 1 (Plan C: remote browser + on-demand upload/download) is shipped. Phase 2 adds an **independent, safe OneDrive sync engine** in this workspace; S0 (read-only mirror) is implemented and tested; the next slice is a minimal UI/trigger (S0.5). The engine must not wrap `rclone` or `abraunegg/onedrive`.
 
-**Active migration (branch `cpui-migration`)**: the UI stack is being replaced from GPUI Kit/GPUI to **CPUI 0.4.x**. On this branch, `docs/CPUI_MIGRATION_PLAN.md` is the authoritative working goal and supersedes the old GPUI/Wayland-only stack notes below; CPUI's supported Linux targets (Wayland and X11) are allowed. See `docs/cpui-integration.md` for verified CPUI APIs and gaps.
+**CPUI migration (branch `cpui-migration`)**: the UI stack has been replaced from GPUI Kit/GPUI with **CPUI 0.4.x**; implementation and automated verification are complete, with remaining manual GUI checks tracked in `docs/CPUI_MIGRATION_PLAN.md`. CPUI's supported Linux targets (Wayland and X11) are used. See `docs/cpui-integration.md` for verified CPUI APIs and gaps.
 
 Read these first:
 
@@ -14,13 +14,13 @@ Read these first:
 - `docs/SYNC_ENGINE_RESEARCH.md` — upstream projects, licenses, Graph delta/Socket.IO facts
 - `docs/CPUI_MIGRATION_PLAN.md` — active CPUI migration goal, phases, and acceptance criteria
 - `docs/cpui-integration.md` — verified CPUI 0.4.x bootstrap/components/tray notes (replaces the old GPUI notes)
-- `docs/VERIFICATION.md` — manual Wayland/live-account verification checklist
+- `docs/VERIFICATION.md` — manual Wayland/X11/live-account verification checklist
 - `docs/PROGRESS.md` — current status and next step
 - `docs/HISTORY.md` — archived phase/TDD log (read only when you need history)
 
 ## Non-negotiable stack choices
 
-- UI: **CPUI**, crate `cpui` 0.4.x, plus official optional crates where needed (`cpui-desktop` for tray/window integration, `cpui-test` for tests). GPUI/GPUI Kit is being removed on this branch; do not add or keep it.
+- UI: **CPUI**, crate `cpui` 0.4.x, plus official optional crates where needed (`cpui-desktop` for tray/window integration, `cpui-test` for tests). GPUI/GPUI Kit and `ksni` are removed on this branch; do not add them back.
 - Keep CPUI types inside `crates/ui`; `domain` and `application` stay UI-framework-free, and `infrastructure` never depends on the UI.
 - Linux desktop support follows CPUI's supported backends: both Wayland and X11 are allowed on this migration branch. No Windows/macOS target, no autostart.
 - In-app updates use `self_update` plus the static GitHub `latest.json` manifest
@@ -72,7 +72,7 @@ python3 -m unittest discover -s .github/packaging/tests -v
 cargo run -p rundrive
 ```
 
-CPUI migration check (replaces the retired GPUI Wayland-only assertion):
+CPUI dependency check (replaces the retired GPUI Wayland-only assertion):
 
 ```bash
 cargo tree -i cpui --locked          # CPUI is in the dependency graph

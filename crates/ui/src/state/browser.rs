@@ -214,6 +214,16 @@ impl BrowserState {
         self.items.iter().find(|item| item.id() == selected)
     }
 
+    /// The selected item only while it is visible under the active search filter.
+    ///
+    /// Actions such as Download must not operate on a selection hidden by search.
+    pub fn selected_visible_item(&self) -> Option<&DriveItem> {
+        let selected = self.selected.as_ref()?;
+        self.visible_items()
+            .into_iter()
+            .find(|item| item.id() == selected)
+    }
+
     pub fn search(&self) -> &str {
         &self.search
     }

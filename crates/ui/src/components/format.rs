@@ -1,5 +1,5 @@
 //! Pure presentation helpers: human-readable sizes, dates, and file-kind
-//! mapping. Keeping these free of GPUI makes them unit-testable.
+//! mapping. Keeping these free of CPUI types makes them unit-testable.
 
 use chrono::{DateTime, Local, Utc};
 use rundrive_domain::DriveItem;

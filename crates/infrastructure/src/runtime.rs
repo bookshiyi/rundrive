@@ -7,7 +7,7 @@ use tokio::runtime::Handle;
 
 /// Dedicated multi-thread Tokio runtime on a background thread.
 ///
-/// GPUI has its own executors and is not a Tokio reactor, so all HTTP,
+/// CPUI has its own event loop and is not a Tokio reactor, so all HTTP,
 /// keyring, and async filesystem work runs here and results cross back over
 /// channels.
 pub struct BackendRuntime {

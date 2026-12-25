@@ -55,6 +55,11 @@ impl RunDriveApp {
 
     pub(super) fn restore(&mut self) {
         let Some(services) = self.services() else {
+            #[cfg(test)]
+            if let Some(seam) = &mut self.test_backend {
+                seam.restore_attempts += 1;
+                self.state.apply(UiAction::RestoreStarted);
+            }
             return;
         };
         self.state.apply(UiAction::RestoreStarted);

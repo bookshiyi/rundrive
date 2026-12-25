@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 jobs:
-  # 完整检查（fmt + Wayland feature 断言 + clippy + doc + test）。
+  # 完整检查（fmt + CPUI 依赖检查 + clippy + doc + test）。
   integrity:
     name: integrity (linux-x86_64)
     uses: ./.github/workflows/integrity.yml

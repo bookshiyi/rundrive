@@ -240,9 +240,4 @@ mod tests {
                 .ends_with("account.json")
         );
     }
-
-    #[test]
-    fn the_tray_actions_are_the_two_menu_entries() {
-        assert_ne!(rundrive_ui::TrayAction::Show, rundrive_ui::TrayAction::Quit);
-    }
 }

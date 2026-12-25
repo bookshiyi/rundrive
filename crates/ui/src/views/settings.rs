@@ -134,7 +134,7 @@ pub fn render(app: &mut RunDriveApp, ui: &mut Ui<'_>) {
                         for choice in ThemeChoice::all() {
                             let button = ui.button(choice.label()).small();
                             let button = if choice == selected_theme {
-                                button.primary()
+                                button.primary().aria_description("Selected theme")
                             } else {
                                 button
                             };
@@ -171,7 +171,7 @@ pub fn render(app: &mut RunDriveApp, ui: &mut Ui<'_>) {
                                 .small()
                                 .disabled(!can_check);
                             let button = if choice == update_channel {
-                                button.primary()
+                                button.primary().aria_description("Selected update channel")
                             } else {
                                 button
                             };
