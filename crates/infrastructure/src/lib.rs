@@ -13,5 +13,6 @@ pub mod runtime;
 pub mod settings;
 pub mod stores;
 pub mod sync;
+mod text;
 pub mod token;
 pub mod update;

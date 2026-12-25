@@ -74,13 +74,8 @@ impl AppPaths {
 
     pub fn ensure_directories(&self) -> Result<(), AppPathsError> {
         for dir in [&self.config_dir, &self.data_dir, &self.logs_dir] {
-            std::fs::create_dir_all(dir).map_err(|error| AppPathsError::Io(error.to_string()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-                    .map_err(|error| AppPathsError::Io(error.to_string()))?;
-            }
+            crate::fs::create_private_dir(dir)
+                .map_err(|error| AppPathsError::Io(error.to_string()))?;
         }
         Ok(())
     }

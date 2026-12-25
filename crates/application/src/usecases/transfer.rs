@@ -18,6 +18,26 @@ use crate::ports::{
 /// does not throw away every byte already committed to the session.
 const MAX_CHUNK_BUSY_RETRIES: u8 = 3;
 
+fn emit_transfer(events: &dyn EventSink, transfer: &Transfer) {
+    events.emit(AppEvent::TransferUpdated {
+        transfer: transfer.clone(),
+    });
+}
+
+fn fail_transfer(events: &dyn EventSink, transfer: &mut Transfer, error: &AppError) {
+    if transfer.state() == TransferState::Running {
+        let _ = transfer.fail(error.to_string());
+    }
+    emit_transfer(events, transfer);
+}
+
+fn fail_transfer_with_message(events: &dyn EventSink, transfer: &mut Transfer, message: &str) {
+    if transfer.state() == TransferState::Running {
+        let _ = transfer.fail(message);
+    }
+    emit_transfer(events, transfer);
+}
+
 /// Downloads one remote file into a local target.
 pub struct DownloadFile {
     graph: Arc<dyn GraphGateway>,
@@ -49,12 +69,12 @@ impl DownloadFile {
 
         if request.cancel.is_cancelled() {
             transfer.cancel()?;
-            self.emit(&transfer);
+            emit_transfer(self.events.as_ref(), &transfer);
             return Err(AppError::Cancelled);
         }
 
         transfer.start()?;
-        self.emit(&transfer);
+        emit_transfer(self.events.as_ref(), &transfer);
 
         let mut sink = match self
             .local_files
@@ -63,7 +83,7 @@ impl DownloadFile {
         {
             Ok(sink) => sink,
             Err(error) => {
-                self.mark_failed(&mut transfer, &error);
+                fail_transfer(self.events.as_ref(), &mut transfer, &error);
                 return Err(error);
             }
         };
@@ -88,20 +108,20 @@ impl DownloadFile {
                     sink.abort().await;
                     if transfer.state() == TransferState::Running {
                         transfer.cancel()?;
-                        self.emit(&transfer);
+                        emit_transfer(self.events.as_ref(), &transfer);
                     }
                     return Err(AppError::Cancelled);
                 }
                 if let Err(error) = sink.finish().await {
                     sink.abort().await;
-                    self.mark_failed(&mut transfer, &error);
+                    fail_transfer(self.events.as_ref(), &mut transfer, &error);
                     return Err(error);
                 }
                 // The wrapper counted the bytes actually written to the sink;
                 // that is authoritative even if the listing size was stale.
                 let actual = transfer.bytes_done();
                 transfer.complete_with_bytes(actual)?;
-                self.emit(&transfer);
+                emit_transfer(self.events.as_ref(), &transfer);
                 Ok(transfer)
             }
             Err(error) => {
@@ -109,27 +129,14 @@ impl DownloadFile {
                 if error.is_cancelled() || request.cancel.is_cancelled() {
                     if transfer.state() == TransferState::Running {
                         transfer.cancel()?;
-                        self.emit(&transfer);
+                        emit_transfer(self.events.as_ref(), &transfer);
                     }
                     return Err(AppError::Cancelled);
                 }
-                self.mark_failed(&mut transfer, &error);
+                fail_transfer(self.events.as_ref(), &mut transfer, &error);
                 Err(error)
             }
         }
-    }
-
-    fn mark_failed(&self, transfer: &mut Transfer, error: &AppError) {
-        if transfer.state() == TransferState::Running {
-            let _ = transfer.fail(error.to_string());
-        }
-        self.emit(transfer);
-    }
-
-    fn emit(&self, transfer: &Transfer) {
-        self.events.emit(AppEvent::TransferUpdated {
-            transfer: transfer.clone(),
-        });
     }
 }
 
@@ -229,7 +236,7 @@ impl UploadFile {
                 0,
             );
             transfer.cancel()?;
-            self.emit(&transfer);
+            emit_transfer(self.events.as_ref(), &transfer);
             return Err(AppError::Cancelled);
         }
 
@@ -248,7 +255,7 @@ impl UploadFile {
             total,
         );
         transfer.start()?;
-        self.emit(&transfer);
+        emit_transfer(self.events.as_ref(), &transfer);
 
         if total <= SIMPLE_UPLOAD_LIMIT {
             self.simple_upload(&request, source.as_mut(), &mut transfer)
@@ -269,7 +276,7 @@ impl UploadFile {
         while data.len() < total as usize {
             if request.cancel.is_cancelled() {
                 transfer.cancel()?;
-                self.emit(transfer);
+                emit_transfer(self.events.as_ref(), transfer);
                 return Err(AppError::Cancelled);
             }
             let max = (total as usize - data.len()).min(UPLOAD_CHUNK_SIZE);
@@ -285,14 +292,14 @@ impl UploadFile {
             }
             data.extend_from_slice(&chunk);
             transfer.advance(chunk.len() as u64)?;
-            self.emit(transfer);
+            emit_transfer(self.events.as_ref(), transfer);
         }
         if data.len() as u64 != total {
             return self.protocol_failure(transfer, "upload source ended before the reported size");
         }
         if request.cancel.is_cancelled() {
             transfer.cancel()?;
-            self.emit(transfer);
+            emit_transfer(self.events.as_ref(), transfer);
             return Err(AppError::Cancelled);
         }
 
@@ -308,7 +315,7 @@ impl UploadFile {
         {
             Ok(item) => {
                 transfer.complete()?;
-                self.emit(transfer);
+                emit_transfer(self.events.as_ref(), transfer);
                 Ok(UploadResult {
                     item,
                     transfer: transfer.clone(),
@@ -318,10 +325,10 @@ impl UploadFile {
                 if error.is_cancelled() {
                     if transfer.state() == TransferState::Running {
                         transfer.cancel()?;
-                        self.emit(transfer);
+                        emit_transfer(self.events.as_ref(), transfer);
                     }
                 } else {
-                    self.mark_failed(transfer, &error);
+                    fail_transfer(self.events.as_ref(), transfer, &error);
                 }
                 Err(error)
             }
@@ -345,10 +352,10 @@ impl UploadFile {
                 if error.is_cancelled() {
                     if transfer.state() == TransferState::Running {
                         transfer.cancel()?;
-                        self.emit(transfer);
+                        emit_transfer(self.events.as_ref(), transfer);
                     }
                 } else {
-                    self.mark_failed(transfer, &error);
+                    fail_transfer(self.events.as_ref(), transfer, &error);
                 }
                 return Err(error);
             }
@@ -373,7 +380,7 @@ impl UploadFile {
             if request.cancel.is_cancelled() {
                 self.cancel_session(&session).await;
                 transfer.cancel()?;
-                self.emit(transfer);
+                emit_transfer(self.events.as_ref(), transfer);
                 return Err(AppError::Cancelled);
             }
             if offset >= total {
@@ -386,7 +393,7 @@ impl UploadFile {
             // in Content-Range always match the source position.
             if let Err(error) = source.seek_to(offset).await {
                 self.cancel_session(&session).await;
-                self.mark_failed(transfer, &error);
+                fail_transfer(self.events.as_ref(), transfer, &error);
                 return Err(error);
             }
 
@@ -396,7 +403,7 @@ impl UploadFile {
                 Ok(chunk) => chunk,
                 Err(error) => {
                     self.cancel_session(&session).await;
-                    self.mark_failed(transfer, &error);
+                    fail_transfer(self.events.as_ref(), transfer, &error);
                     return Err(error);
                 }
             };
@@ -432,10 +439,10 @@ impl UploadFile {
                             if error.is_cancelled() {
                                 if transfer.state() == TransferState::Running {
                                     transfer.cancel()?;
-                                    self.emit(transfer);
+                                    emit_transfer(self.events.as_ref(), transfer);
                                 }
                             } else {
-                                self.mark_failed(transfer, &error);
+                                fail_transfer(self.events.as_ref(), transfer, &error);
                             }
                             return Err(error);
                         }
@@ -444,7 +451,7 @@ impl UploadFile {
                         Ok(source) => source,
                         Err(error) => {
                             self.cancel_session(&session).await;
-                            self.mark_failed(transfer, &error);
+                            fail_transfer(self.events.as_ref(), transfer, &error);
                             return Err(error);
                         }
                     };
@@ -452,7 +459,7 @@ impl UploadFile {
                     if let Err(error) = transfer.rewind() {
                         let error: AppError = error.into();
                         self.cancel_session(&session).await;
-                        self.mark_failed(transfer, &error);
+                        fail_transfer(self.events.as_ref(), transfer, &error);
                         return Err(error);
                     }
                     continue;
@@ -462,10 +469,10 @@ impl UploadFile {
                     if error.is_cancelled() {
                         if transfer.state() == TransferState::Running {
                             transfer.cancel()?;
-                            self.emit(transfer);
+                            emit_transfer(self.events.as_ref(), transfer);
                         }
                     } else {
-                        self.mark_failed(transfer, &error);
+                        fail_transfer(self.events.as_ref(), transfer, &error);
                     }
                     return Err(error);
                 }
@@ -474,7 +481,7 @@ impl UploadFile {
             match outcome {
                 ChunkOutcome::Complete(item) => {
                     transfer.complete()?;
-                    self.emit(transfer);
+                    emit_transfer(self.events.as_ref(), transfer);
                     return Ok(UploadResult {
                         item,
                         transfer: transfer.clone(),
@@ -508,10 +515,10 @@ impl UploadFile {
                     if let Err(error) = transfer.set_progress(next) {
                         let error: AppError = error.into();
                         self.cancel_session(&session).await;
-                        self.mark_failed(transfer, &error);
+                        fail_transfer(self.events.as_ref(), transfer, &error);
                         return Err(error);
                     }
-                    self.emit(transfer);
+                    emit_transfer(self.events.as_ref(), transfer);
                 }
             }
         }
@@ -577,24 +584,8 @@ impl UploadFile {
 
     fn protocol_failure(&self, transfer: &mut Transfer, message: &str) -> AppResult<UploadResult> {
         let error = AppError::Protocol(message.to_string());
-        if transfer.state() == TransferState::Running {
-            let _ = transfer.fail(message);
-        }
-        self.emit(transfer);
+        fail_transfer_with_message(self.events.as_ref(), transfer, message);
         Err(error)
-    }
-
-    fn mark_failed(&self, transfer: &mut Transfer, error: &AppError) {
-        if transfer.state() == TransferState::Running {
-            let _ = transfer.fail(error.to_string());
-        }
-        self.emit(transfer);
-    }
-
-    fn emit(&self, transfer: &Transfer) {
-        self.events.emit(AppEvent::TransferUpdated {
-            transfer: transfer.clone(),
-        });
     }
 
     async fn cancel_session(&self, session: &UploadSession) {

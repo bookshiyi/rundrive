@@ -61,6 +61,11 @@ class MetadataCliTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("usage:", result.stderr)
 
+    def test_update_targets_lists_every_archive_target(self) -> None:
+        result = run_script(METADATA_PY, "update-targets")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), list(metadata.UPDATE_TARGETS))
+
     def test_x11_runtime_dependencies_include_xcursor_and_xi(self) -> None:
         # winit's X11 backend dlopens libXcursor and libXi in addition to the
         # X11/xcb libraries; these names are an independent curated list so a
@@ -554,18 +559,27 @@ class CheckVersionTests(unittest.TestCase):
         shutil.copy2(
             ROOT / ".github/packaging/release/check-version.sh", script
         )
+        members = [
+            ("crates/app", "rundrive"),
+            ("crates/application", "rundrive-application"),
+            ("crates/domain", "rundrive-domain"),
+            ("crates/infrastructure", "rundrive-infrastructure"),
+            ("crates/ui", "rundrive-ui"),
+        ]
+        member_list = ", ".join(f'"{path}"' for path, _ in members)
         (tmp / "Cargo.toml").write_text(
-            f'[workspace]\nmembers = []\n\n[workspace.package]\nversion = "{version}"\n'
+            f"[workspace]\nmembers = [{member_list}]\n\n"
+            f'[workspace.package]\nversion = "{version}"\n'
         )
+        for path, name in members:
+            crate_dir = tmp / path
+            crate_dir.mkdir(parents=True, exist_ok=True)
+            (crate_dir / "Cargo.toml").write_text(
+                f'[package]\nname = "{name}"\nversion.workspace = true\n'
+            )
         lock_version = lock_version or version
         packages = []
-        for name in (
-            "rundrive",
-            "rundrive-application",
-            "rundrive-domain",
-            "rundrive-infrastructure",
-            "rundrive-ui",
-        ):
+        for _, name in members:
             packages.append(
                 f'[[package]]\nname = "{name}"\nversion = "{lock_version}"\n'
             )
@@ -702,18 +716,27 @@ class NightlyScriptTests(unittest.TestCase):
             dst.chmod(0o755)
         shutil.copy2(ROOT / ".github/packaging/release/check-version.sh", release / "check-version.sh")
         (release / "check-version.sh").chmod(0o755)
-        (repo / "Cargo.toml").write_text(
-            '[workspace.package]\nversion = "0.1.0"\n'
+        members = (
+            ("crates/app", "rundrive"),
+            ("crates/application", "rundrive-application"),
+            ("crates/domain", "rundrive-domain"),
+            ("crates/infrastructure", "rundrive-infrastructure"),
+            ("crates/ui", "rundrive-ui"),
         )
+        (repo / "Cargo.toml").write_text(
+            "[workspace]\nmembers = ["
+            + ", ".join(f'"{path}"' for path, _ in members)
+            + ']\n\n[workspace.package]\nversion = "0.1.0"\n'
+        )
+        for path, name in members:
+            crate_dir = repo / path
+            crate_dir.mkdir(parents=True, exist_ok=True)
+            (crate_dir / "Cargo.toml").write_text(
+                f'[package]\nname = "{name}"\nversion.workspace = true\n'
+            )
         lock = "".join(
             f'[[package]]\nname = "{name}"\nversion = "0.1.0"\n'
-            for name in (
-                "rundrive",
-                "rundrive-application",
-                "rundrive-domain",
-                "rundrive-infrastructure",
-                "rundrive-ui",
-            )
+            for _, name in members
         )
         (repo / "Cargo.lock").write_text(lock)
         subprocess.run(["git", "init", "-q"], cwd=repo, check=True)

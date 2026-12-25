@@ -151,10 +151,17 @@ fn build_services_with_events(
     let local_files = Arc::new(LocalFiles::new());
     let sync_local: Arc<dyn SyncLocalStore> = local_files.clone();
     let sync = match SqliteSyncStore::open(&paths.sync_state_file()) {
-        Ok(store) => Some(Arc::new(
-            SyncEngine::new(sync_gateway, Arc::new(store), sync_local, clock.clone())
-                .with_gate(Arc::new(TokioRunGate::new())),
-        )),
+        Ok(store) => {
+            let mut engine =
+                SyncEngine::new(sync_gateway, Arc::new(store), sync_local, clock.clone())
+                    .with_gate(Arc::new(TokioRunGate::new()));
+            if let Some(home) =
+                directories::UserDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
+            {
+                engine = engine.with_home_dir(home);
+            }
+            Some(Arc::new(engine))
+        }
         Err(error) => {
             // A corrupt or future-version sync database must not prevent the
             // file browser from starting. The engine stays disabled and can be

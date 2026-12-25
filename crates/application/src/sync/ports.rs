@@ -126,6 +126,15 @@ pub trait SyncStateStore: Send + Sync {
 
     /// Records a per-item failure without failing the whole run.
     async fn mark_failed(&self, id: &ItemId, error: &str) -> AppResult<()>;
+
+    /// Records a failure only if the row still has `expected` revision.
+    /// Returns `false` when the row changed or was deleted meanwhile.
+    async fn mark_failed_if_revision(
+        &self,
+        id: &ItemId,
+        expected: &str,
+        error: &str,
+    ) -> AppResult<bool>;
 }
 
 /// The local filesystem operations the mirror needs.

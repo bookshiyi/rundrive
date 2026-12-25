@@ -3481,6 +3481,7 @@ dependencies = [
  "directories",
  "flate2",
  "futures-util",
+ "httpdate",
  "oauth2",
  "oo7",
  "open",

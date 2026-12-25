@@ -4,7 +4,7 @@
 > named below were removed by the CPUI migration. See `docs/PROGRESS.md` and
 > `docs/cpui-integration.md` for the current implementation.
 
-Status: reference for Phases 1–4. Sources inspected: `crates/ui/src/{lib.rs,theme.rs}`,
+Status: historical Phase 0B reference (migration merged in PR #10). Sources inspected: `crates/ui/src/{lib.rs,theme.rs}`,
 `crates/ui/src/app/*.rs`, `crates/ui/src/views/*.rs`, `crates/ui/src/components/*.rs`,
 `crates/ui/src/state/*.rs`, `crates/ui/tests/browser_ui_state.rs`,
 `crates/app/src/{main.rs,tray.rs}`. No application source was changed.
@@ -193,7 +193,7 @@ tests: 84.
 Keep `upload_item_name` and `plan_uploads` behavior and these tests; move only if
 module layout requires, with identical names/assertions.
 
-### 10.4 `crates/ui/tests/browser_ui_state.rs` (52, `#[test]`)
+### 10.4 `crates/ui/tests/browser_ui_state.rs` (53, `#[test]`)
 `breadcrumbs_start_at_the_root`,
 `navigating_into_a_folder_pushes_a_breadcrumb`,
 `navigate_up_pops_one_level`,

@@ -125,6 +125,9 @@ Hard rules:
 
 ## 5. Domain model (MVP)
 
+Conceptual sketch (current field names and signatures live in
+`crates/domain/src/` and `crates/application/src/ports.rs`):
+
 ```text
 AccountId, ItemId                 # newtypes
 Account { id, display_name }
@@ -132,7 +135,7 @@ Drive { root_item_id, quota }
 DriveQuota { total, remaining }
 DriveItem { id, name, kind, size, mtime }
 ItemName, LocalPath
-Transfer { id, item_id, direction, state, bytes_done, bytes_total }
+Transfer { id, item_id: Option<ItemId>, direction, name, state, bytes_done, bytes_total, error }
 TransferState = Queued | Running | Failed | Done | Cancelled
 AppError / DomainError
 ```
@@ -153,7 +156,9 @@ FolderPage { items, next_page_token }
 
 ## 6. Application ports
 
-Keep the port surface small. These are the only external boundaries for MVP:
+Keep the port surface small. These are the only external boundaries for MVP
+(conceptual sketch; async methods take a `&CancelToken` in the current
+`ports.rs`, and `AuthGateway` is also a port):
 
 ```rust
 trait GraphGateway {

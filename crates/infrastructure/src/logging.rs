@@ -27,14 +27,8 @@ pub struct LoggingGuard {
 /// Tokens, authorization codes, and full download URLs must never be logged;
 /// this function only controls the sinks and filter.
 pub fn init(logs_dir: &Path, verbose: bool) -> Result<LoggingGuard, LoggingError> {
-    std::fs::create_dir_all(logs_dir)
+    crate::fs::create_private_dir(logs_dir)
         .map_err(|error| LoggingError::Directory(error.to_string()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(logs_dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|error| LoggingError::Directory(error.to_string()))?;
-    }
     let file_appender = tracing_appender::rolling::RollingFileAppender::builder()
         .rotation(tracing_appender::rolling::Rotation::DAILY)
         .filename_prefix("rundrive.log")

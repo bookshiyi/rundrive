@@ -826,14 +826,56 @@ pub fn backup_name(name: &ItemName, kind: SyncItemKind, at: DateTime<Utc>, attem
     };
     let max_base = 255usize.saturating_sub(tail.len() + 1).max(1);
     let raw = name.as_str();
-    let mut cut = 0;
-    for (index, character) in raw.char_indices() {
-        if index + character.len_utf8() > max_base {
-            break;
+    format!(
+        "{}.{tail}",
+        crate::path::truncate_utf8_to_bytes(raw, max_base)
+    )
+}
+
+/// Parses a generated backup name for `name` into a sortable key.
+///
+/// The generated form is `<base>.pre-sync-<YYYYMMDDHHMMSS>[-<attempt>]` where
+/// `<base>` is `name` or its exact byte-safe truncation for long names.
+/// Unrelated siblings such as `report.pre-sync-...` or
+/// `report.pdf.pre-sync-notes` are ignored.
+pub fn backup_key(candidate: &str, name: &str) -> Option<(u64, u32)> {
+    const MARKER: &str = ".pre-sync-";
+    for (index, _) in candidate.match_indices(MARKER) {
+        let tail = &candidate[index + MARKER.len()..];
+        let (timestamp, attempt_suffix) = match tail.split_once('-') {
+            Some((timestamp, suffix)) => (timestamp, Some(suffix)),
+            None => (tail, None),
+        };
+        if timestamp.len() != 14 || !timestamp.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
         }
-        cut = index + character.len_utf8();
+        let attempt = match attempt_suffix {
+            None => 1,
+            Some(suffix)
+                if !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                let attempt: u32 = suffix.parse().ok()?;
+                if attempt < 2 || suffix != attempt.to_string() {
+                    continue;
+                }
+                attempt
+            }
+            Some(_) => continue,
+        };
+        let suffix_tail = match attempt_suffix {
+            None => format!("pre-sync-{timestamp}"),
+            Some(suffix) => format!("pre-sync-{timestamp}-{suffix}"),
+        };
+        let max_base = 255usize.saturating_sub(suffix_tail.len() + 1).max(1);
+        let base = crate::path::truncate_utf8_to_bytes(name, max_base);
+        let expected = format!("{base}.{suffix_tail}");
+        if candidate != expected {
+            continue;
+        }
+        let timestamp: u64 = timestamp.parse().ok()?;
+        return Some((timestamp, attempt));
     }
-    format!("{}.{tail}", &raw[..cut])
+    None
 }
 
 #[cfg(test)]
@@ -1455,5 +1497,27 @@ mod tests {
             backup_name(&name("docs"), SyncItemKind::Folder, at, 0),
             "docs.pre-sync-dir-19700101000000"
         );
+    }
+
+    #[test]
+    fn backup_key_round_trips_long_and_multibyte_names() {
+        let at = DateTime::<Utc>::UNIX_EPOCH;
+        for raw in [
+            "report.pdf".to_string(),
+            "x".repeat(250),
+            "报告".repeat(100),
+        ] {
+            let item_name = name(&raw);
+            for attempt in [0, 1, 9] {
+                let candidate = backup_name(&item_name, SyncItemKind::File, at, attempt);
+                assert!(candidate.len() <= 255);
+                assert_eq!(
+                    backup_key(&candidate, item_name.as_str()),
+                    Some((19700101000000, attempt + 1)),
+                    "candidate: {candidate}"
+                );
+            }
+        }
+        assert_eq!(backup_key("report.pdf.pre-sync-notes", "report.pdf"), None);
     }
 }

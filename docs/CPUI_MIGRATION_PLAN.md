@@ -1,8 +1,9 @@
 # RunDrive CPUI migration plan
 
-Status: implementation complete and automated verification complete (2026-12-25);
-manual GUI checklist partially recorded — see Phase 4 status below
-Branch: `cpui-migration`
+Status: implementation and automated verification complete; merged to `main`
+in PR #10 (2026-12-25); manual GUI checklist partially recorded — see Phase 4
+status below
+Branch: `cpui-migration` (merged)
 Owner: bookshiyi
 Started: 2026-12-25
 
@@ -12,16 +13,17 @@ Replace **GPUI Kit / GPUI** with **CPUI 0.4.x** as RunDrive's only UI framework,
 preserving every shipped RunDrive behavior while keeping the existing layered
 architecture and automated test coverage.
 
-This is the long-running development goal for this branch. Each phase below is
-a checkpoint; update this file and `docs/PROGRESS.md` when a phase lands.
+This was the development goal for the migration branch; it is merged and kept
+as the implementation record. Each phase below was a checkpoint; update this
+file and `docs/PROGRESS.md` when a phase lands.
 
 ### Definition of done
 
 1. No `gpui`, `gpui-kit`, or GPUI-specific types remain in `Cargo.toml`,
    `Cargo.lock`, `crates/ui`, `crates/app`, tests, CI, or packaging.
 2. RunDrive builds and runs on Linux with CPUI 0.4.x (`cpui`, and the official
-   optional crates needed by the app). Wayland and X11 are both acceptable;
-   Wayland-only is explicitly relaxed for this migration.
+   optional crates needed by the app). Wayland and X11 are both supported;
+   the pre-migration Wayland-only constraint was relaxed.
 3. All shipped user-facing behavior is preserved:
    - onboarding / Microsoft sign-in / quit;
    - file browser: navigation, breadcrumb, search, pagination, refresh,
@@ -69,7 +71,8 @@ a checkpoint; update this file and `docs/PROGRESS.md` when a phase lands.
 ### UI framework
 
 - Workspace dependency: `cpui = "0.4.3"`, `cpui-desktop = "0.4.3"` for the
-  tray/single-instance integration, and dev-dependency `cpui-test = "0.4.3"`.
+  tray (its `SingleInstance` helper is available but not enabled yet), and
+  dev-dependency `cpui-test = "0.4.3"`.
 - Commit `Cargo.lock`; stay on the 0.4.x line for this migration and keep
   CPUI API usage localized in `crates/ui`.
 - Remove `gpui-kit` entirely. Remove `ksni` once the tray is on
@@ -121,7 +124,7 @@ crates/app
 ### Linux / packaging decision
 
 - CPUI supports both Wayland and X11 on Linux. RunDrive no longer enforces
-  Wayland-only or "no X11 libraries" in this branch.
+  Wayland-only or "no X11 libraries".
 - Update CI and packaging to CPUI's actual Linux requirements (including
   `libX11`, `libxcb`, `libxkbcommon-x11`, `libwayland-client` as confirmed by
   the CPUI build/package docs); remove Vulkan/GPUI-only requirements if they are
@@ -133,8 +136,9 @@ crates/app
 
 ## Phase plan and subagent assignments
 
-Work happens on the `cpui-migration` branch. Read this plan before starting and
-update `docs/PROGRESS.md` with what changed and verified.
+Work happened on the `cpui-migration` branch (now merged). Read this plan as
+the migration record and update `docs/PROGRESS.md` with what changed and
+verified.
 
 ### Phase 0 — API inventory and parity checklist (parallel, docs only)
 

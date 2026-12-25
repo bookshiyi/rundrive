@@ -35,6 +35,10 @@ impl DownloadSink for RecordingSink {
         Ok(())
     }
 
+    async fn finish_new(&mut self) -> AppResult<()> {
+        self.finish().await
+    }
+
     async fn abort(&mut self) {
         self.aborted = true;
     }
@@ -1384,7 +1388,8 @@ async fn delta_refuses_a_same_host_path_outside_the_base() {
 #[tokio::test]
 async fn retry_after_accepts_an_http_date() {
     let server = MockServer::start().await;
-    let retry_at = (Utc::now() + chrono::Duration::seconds(30)).to_rfc2822();
+    let retry_at =
+        httpdate::fmt_http_date(std::time::SystemTime::now() + std::time::Duration::from_secs(30));
     Mock::given(method("GET"))
         .and(path("/me"))
         .respond_with(ResponseTemplate::new(429).insert_header("retry-after", retry_at.as_str()))

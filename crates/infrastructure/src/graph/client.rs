@@ -2,7 +2,6 @@ use std::future::Future;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE, RETRY_AFTER};
@@ -512,9 +511,11 @@ async fn error_from_response(
             .and_then(|value| value.to_str().ok())
             .and_then(|value| {
                 value.parse::<u64>().ok().or_else(|| {
-                    DateTime::parse_from_rfc2822(value)
-                        .ok()
-                        .map(|at| (at.with_timezone(&Utc) - Utc::now()).num_seconds().max(0) as u64)
+                    httpdate::parse_http_date(value).ok().map(|at| {
+                        at.duration_since(std::time::SystemTime::now())
+                            .map(|duration| duration.as_secs())
+                            .unwrap_or(0)
+                    })
                 })
             })
     });
@@ -578,17 +579,9 @@ async fn graph_error_detail(
         let code = error.code.unwrap_or_else(|| "unknown".to_string());
         let message = error.message.unwrap_or_default();
         let detail = format!("{code}: {message}");
-        return Ok(truncate(&detail, 300));
+        return Ok(crate::text::truncate_chars(&detail, 300));
     }
-    Ok(truncate(body.trim(), 300))
-}
-
-fn truncate(value: &str, max: usize) -> String {
-    if value.chars().count() <= max {
-        value.to_string()
-    } else {
-        value.chars().take(max).collect()
-    }
+    Ok(crate::text::truncate_chars(body.trim(), 300))
 }
 
 fn map_reqwest(error: reqwest::Error) -> AppError {

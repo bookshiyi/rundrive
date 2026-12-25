@@ -7,15 +7,15 @@ S0.5 UI trigger is next
 Owner: bookshiyi
 Last updated: 2026-12-25
 
-## Active engineering goal (2026-12-25, branch `cpui-migration`)
+## Completed engineering goal (CPUI migration, merged to `main` 2026-12-25)
 
 The GPUI Kit / GPUI UI stack has been replaced with **CPUI 0.4.x** while keeping
 product scope, architecture boundaries, behavior, and test coverage. The
 authoritative plan is [`docs/CPUI_MIGRATION_PLAN.md`](docs/CPUI_MIGRATION_PLAN.md);
-Wayland-only is relaxed on this branch to CPUI's supported Linux backends
-(Wayland and X11). Implementation and automated verification are complete; the
-recorded live smoke covers the Wayland window render, tray registration, and
-D-Bus Quit, while the remaining manual GUI checklist items are still pending.
+Linux desktop support now follows CPUI's supported backends (Wayland and X11).
+Implementation and automated verification are complete; the recorded live smoke
+covers the Wayland window render, tray registration, and D-Bus Quit, while the
+remaining manual GUI checklist items are still pending.
 
 ## One-line goal
 
@@ -37,7 +37,7 @@ The original MVP is complete and remains the product baseline:
   files, progress, cancel, retry, create folder.
 - Transfer queue: bounded concurrency, rate-limit pause, cancel/retry/clear.
 - Tray icon, settings, theme, in-app updates from the static release manifest.
-- Linux desktop via CPUI; on the `cpui-migration` branch both Wayland and X11 are allowed. No autostart.
+- Linux desktop via CPUI; both Wayland and X11 are supported. No autostart.
 
 MVP definition of done is recorded in `docs/PROGRESS.md` and `docs/VERIFICATION.md`.
 
@@ -108,8 +108,10 @@ client and not a wrapper around `rclone` or `abraunegg/onedrive`.
 5. The S0 planner is a pure function with unit/table/path tests; the S2 planner
    adds enumeration and random convergence tests. Every sync step commits
    conditionally against the row versions it was planned from.
-6. `cargo fmt`, `cargo check`, `cargo clippy -D warnings`, `cargo doc -D warnings`,
-   and `cargo test --workspace` pass.
+6. `cargo fmt --all --check`, `cargo check --workspace --all-targets --locked`,
+   `cargo clippy --workspace --all-targets --locked -- -D warnings`,
+   `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked`, and
+   `cargo test --workspace --all-targets --locked` pass.
 7. `docs/PROGRESS.md` records each slice, its tests, and the next step.
 
 ### Explicit non-goals (until the sync core is stable)
@@ -133,8 +135,9 @@ client and not a wrapper around `rclone` or `abraunegg/onedrive`.
 - Store refresh tokens only in the OS keyring/Secret Service.
 - Use least-privilege scopes: `Files.ReadWrite offline_access User.Read`.
 - Do not use OneDrive for system backup data; this app is for the user's own files.
-- Do not copy GPL-3.0 code from `abraunegg/onedrive`, `KOneDrive`, `onedriver`,
-  Nextcloud, or Unison into this MIT project. Their designs may be studied.
+- Do not copy GPL-2.0/GPL-3.0 code (for example from `abraunegg/onedrive`,
+  `KOneDrive`, `onedriver`, Nextcloud Desktop, or Unison) into this MIT project.
+  Their designs may be studied.
 - The user's real OneDrive contains personal data. Automated tests must use fake
   Graph responses and temporary directories; live tests are opt-in, read-only by
   default, and never log file contents, tokens, authorization codes, or

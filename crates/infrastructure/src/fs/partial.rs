@@ -3,16 +3,8 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use rundrive_application::{AppResult, DownloadSink};
 use rundrive_domain::{AppError, LocalPath, TransferId};
-use tokio::fs::File;
-use tokio::io::{AsyncWriteExt, BufWriter};
 
-enum SinkState {
-    Open(BufWriter<File>),
-    /// `finish` is awaiting flush/fsync/rename; Drop must still clean the partial.
-    Closing,
-    Committed,
-    Aborted,
-}
+use crate::fs::staged::{StagedWriter, open_new_private, sync_parent};
 
 /// Downloads are streamed into a transfer-unique partial file and only renamed
 /// after a successful `finish`. `abort` and `Drop` remove only that transfer's
@@ -25,7 +17,7 @@ enum SinkState {
 pub struct PartialFile {
     destination: PathBuf,
     partial: PathBuf,
-    state: SinkState,
+    writer: StagedWriter,
 }
 
 impl PartialFile {
@@ -65,76 +57,18 @@ impl PartialFile {
                 )));
             }
         };
-        let file = File::from_std(file);
         Ok(Self {
             destination: destination.into_path_buf(),
             partial,
-            state: SinkState::Open(BufWriter::new(file)),
+            writer: StagedWriter::new(file),
         })
     }
-}
 
-fn open_new_private(partial: &Path) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(partial)
-}
-
-#[async_trait]
-impl DownloadSink for PartialFile {
-    async fn sync(&mut self) -> AppResult<()> {
-        let SinkState::Open(writer) = &mut self.state else {
-            return Err(AppError::Io(
-                "download target is already closed".to_string(),
-            ));
-        };
-        writer
-            .flush()
-            .await
-            .map_err(|error| AppError::Io(error.to_string()))?;
-        writer
-            .get_ref()
-            .sync_all()
-            .await
-            .map_err(|error| AppError::Io(error.to_string()))
-    }
-
-    async fn write_chunk(&mut self, chunk: &[u8]) -> AppResult<()> {
-        let SinkState::Open(writer) = &mut self.state else {
-            return Err(AppError::Io(
-                "download target is already closed".to_string(),
-            ));
-        };
-        writer
-            .write_all(chunk)
-            .await
-            .map_err(|error| AppError::Io(error.to_string()))
-    }
-
-    async fn finish(&mut self) -> AppResult<()> {
-        let mut writer = match std::mem::replace(&mut self.state, SinkState::Closing) {
-            SinkState::Open(writer) => writer,
-            other => {
-                // Preserve Committed/Aborted; a rejected second finish must not
-                // silently turn a committed sink back into an aborted one.
-                self.state = other;
-                return Err(AppError::Io(
-                    "download target is already closed".to_string(),
-                ));
-            }
-        };
-        let flushed = match writer.flush().await {
-            Ok(()) => writer.get_ref().sync_all().await,
-            Err(error) => Err(error),
-        };
-        drop(writer);
+    async fn commit(&mut self, replace: bool) -> AppResult<()> {
+        let writer = self.writer.take_for_commit()?;
+        let flushed = StagedWriter::flush_writer(writer).await;
         let result = match flushed {
-            Ok(()) => tokio::fs::rename(&self.partial, &self.destination)
+            Ok(()) if replace => tokio::fs::rename(&self.partial, &self.destination)
                 .await
                 .map_err(|error| {
                     AppError::Io(format!(
@@ -142,24 +76,69 @@ impl DownloadSink for PartialFile {
                         self.destination.display()
                     ))
                 }),
-            Err(error) => Err(AppError::Io(error.to_string())),
+            Ok(()) => tokio::fs::hard_link(&self.partial, &self.destination)
+                .await
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        AppError::Conflict(format!(
+                            "{} appeared while syncing",
+                            self.destination.display()
+                        ))
+                    } else {
+                        AppError::Io(format!(
+                            "could not commit {}: {error}",
+                            self.destination.display()
+                        ))
+                    }
+                })
+                .map(|()| {
+                    if let Err(error) = std::fs::remove_file(&self.partial)
+                        && error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        tracing::warn!(
+                            path = %self.partial.display(),
+                            error = %error,
+                            "could not remove the staged file after linking it into place"
+                        );
+                    }
+                }),
+            Err(error) => Err(error),
         };
         if result.is_ok() {
-            self.state = SinkState::Committed;
+            self.writer.mark_committed();
             sync_parent(&self.destination).await;
         } else {
-            self.state = SinkState::Aborted;
+            self.writer.mark_aborted();
             let _ = tokio::fs::remove_file(&self.partial).await;
         }
         result
     }
+}
+
+#[async_trait]
+impl DownloadSink for PartialFile {
+    async fn sync(&mut self) -> AppResult<()> {
+        self.writer.sync().await
+    }
+
+    async fn write_chunk(&mut self, chunk: &[u8]) -> AppResult<()> {
+        self.writer.write_chunk(chunk).await
+    }
+
+    async fn finish(&mut self) -> AppResult<()> {
+        self.commit(true).await
+    }
+
+    async fn finish_new(&mut self) -> AppResult<()> {
+        self.commit(false).await
+    }
 
     async fn abort(&mut self) {
-        if !matches!(self.state, SinkState::Open(_) | SinkState::Closing) {
+        if !self.writer.is_active() {
             return;
         }
         // Dropping the writer closes the handle before the unlink on Linux.
-        self.state = SinkState::Aborted;
+        self.writer.mark_aborted();
         if let Err(error) = tokio::fs::remove_file(&self.partial).await
             && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -174,10 +153,10 @@ impl DownloadSink for PartialFile {
 
 impl Drop for PartialFile {
     fn drop(&mut self) {
-        if matches!(self.state, SinkState::Open(_) | SinkState::Closing) {
+        if self.writer.is_active() {
             // `Drop` cannot await. Prefer the runtime so a dropped sink does not
             // block a worker; fall back to a synchronous unlink off-runtime.
-            self.state = SinkState::Aborted;
+            self.writer.mark_aborted();
             let partial = self.partial.clone();
             match tokio::runtime::Handle::try_current() {
                 Ok(handle) => {
@@ -190,13 +169,5 @@ impl Drop for PartialFile {
                 }
             }
         }
-    }
-}
-
-async fn sync_parent(path: &Path) {
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = File::open(parent).await
-    {
-        let _ = dir.sync_all().await;
     }
 }

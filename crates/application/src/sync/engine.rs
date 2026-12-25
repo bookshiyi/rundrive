@@ -3,11 +3,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rundrive_domain::{
     AccountId, AppError, DeltaToken, ItemId, ItemName, MirrorStep, PendingDir, PendingFile,
-    SyncItem, SyncItemKind, TransferId, backup_name, plan_mirror,
+    SyncItem, SyncItemKind, TransferId, backup_key, backup_name, plan_mirror,
 };
 
 use crate::AppResult;
@@ -27,6 +26,7 @@ pub struct SyncEngine {
     local: Arc<dyn SyncLocalStore>,
     clock: Arc<dyn Clock>,
     options: SyncOptions,
+    home_dir: Option<PathBuf>,
     cancel: Arc<Mutex<CancelToken>>,
     running: AtomicBool,
     generation: AtomicU64,
@@ -47,6 +47,7 @@ impl SyncEngine {
             local,
             clock,
             options: SyncOptions::default(),
+            home_dir: None,
             cancel: Arc::new(Mutex::new(CancelToken::new())),
             running: AtomicBool::new(false),
             generation: AtomicU64::new(0),
@@ -62,6 +63,12 @@ impl SyncEngine {
 
     pub fn with_gate(mut self, gate: Arc<dyn SyncRunGate>) -> Self {
         self.gate = gate;
+        self
+    }
+
+    /// Sets the user's home directory, which the sync root must never be.
+    pub fn with_home_dir(mut self, home: impl Into<PathBuf>) -> Self {
+        self.home_dir = Some(home.into());
         self
     }
 
@@ -156,6 +163,7 @@ impl SyncEngine {
         if let Ok(mut current) = self.cancel.lock() {
             *current = token.clone();
         }
+        self.ensure_current(&token, generation)?;
 
         self.local.create_root_dir(local_root).await?;
         let canonical_root = self.local.canonicalize(local_root).await?;
@@ -164,8 +172,8 @@ impl SyncEngine {
                 "refusing to use the filesystem root as the sync root".to_string(),
             ));
         }
-        if let Some(home) = std::env::var_os("HOME")
-            && let Ok(home) = self.local.canonicalize(Path::new(&home)).await
+        if let Some(home) = self.home_dir.as_deref()
+            && let Ok(home) = self.local.canonicalize(home).await
             && canonical_root == home
         {
             return Err(AppError::Configuration(
@@ -203,9 +211,11 @@ impl SyncEngine {
             .await?;
 
         let items = self.store.load_items().await?;
+        self.ensure_current(&token, generation)?;
         let plan = plan_mirror(root_id, &items);
         report.faults = plan.faults.len();
         for fault in &plan.faults {
+            self.ensure_current(&token, generation)?;
             self.store.mark_failed(&fault.id, &fault.message).await?;
         }
 
@@ -255,8 +265,15 @@ impl SyncEngine {
             let info = match self.local.metadata(local_root, &destination).await {
                 Ok(info) => info,
                 Err(error) => {
-                    self.store.mark_failed(&item.id, &error.to_string()).await?;
-                    report.failed += 1;
+                    self.fail_item(
+                        &item.id,
+                        &item.revision,
+                        &error.to_string(),
+                        &token,
+                        generation,
+                        &mut report,
+                    )
+                    .await?;
                     continue;
                 }
             };
@@ -264,10 +281,15 @@ impl SyncEngine {
                 SyncItemKind::Folder => match info {
                     Some(info) if info.is_dir => {}
                     Some(_) => {
-                        self.store
-                            .mark_failed(&item.id, "a file is in the way of a synced folder")
-                            .await?;
-                        report.failed += 1;
+                        self.fail_item(
+                            &item.id,
+                            &item.revision,
+                            "a file is in the way of a synced folder",
+                            &token,
+                            generation,
+                            &mut report,
+                        )
+                        .await?;
                     }
                     None => {
                         if repair_budget == 0 {
@@ -307,10 +329,15 @@ impl SyncEngine {
                         self.download(&file, row, local_root, &token, generation, &mut report)
                             .await?;
                     } else if info.is_some_and(|info| info.is_dir) {
-                        self.store
-                            .mark_failed(&item.id, "a directory is in the way")
-                            .await?;
-                        report.failed += 1;
+                        self.fail_item(
+                            &item.id,
+                            &item.revision,
+                            "a directory is in the way",
+                            &token,
+                            generation,
+                            &mut report,
+                        )
+                        .await?;
                     }
                 }
             }
@@ -427,9 +454,15 @@ impl SyncEngine {
         self.ensure_current(token, generation)?;
         let path = join_path(local_root, &dir.path);
         if let Err(error) = self.local.create_dir_all(local_root, &path).await {
-            self.ensure_current(token, generation)?;
-            self.store.mark_failed(&dir.id, &error.to_string()).await?;
-            report.failed += 1;
+            self.fail_item(
+                &dir.id,
+                &dir.revision,
+                &error.to_string(),
+                token,
+                generation,
+                report,
+            )
+            .await?;
             return Ok(());
         }
         self.ensure_current(token, generation)?;
@@ -457,9 +490,15 @@ impl SyncEngine {
 
         self.ensure_current(token, generation)?;
         if let Err(error) = self.local.create_dir_all(local_root, parent).await {
-            self.ensure_current(token, generation)?;
-            self.store.mark_failed(&file.id, &error.to_string()).await?;
-            report.failed += 1;
+            self.fail_item(
+                &file.id,
+                &file.revision,
+                &error.to_string(),
+                token,
+                generation,
+                report,
+            )
+            .await?;
             return Ok(());
         }
 
@@ -472,14 +511,20 @@ impl SyncEngine {
             .restore_crash_backup(file, local_root, &destination)
             .await
         {
-            self.ensure_current(token, generation)?;
-            self.store.mark_failed(&file.id, &error.to_string()).await?;
-            report.failed += 1;
+            self.fail_item(
+                &file.id,
+                &file.revision,
+                &error.to_string(),
+                token,
+                generation,
+                report,
+            )
+            .await?;
             return Ok(());
         }
 
         self.ensure_current(token, generation)?;
-        let transfer_id = sync_transfer_id()?;
+        let transfer_id = self.transfer_id()?;
         let mut sink = match self
             .local
             .create_sink(local_root, &destination, &transfer_id)
@@ -487,8 +532,15 @@ impl SyncEngine {
         {
             Ok(sink) => sink,
             Err(error) => {
-                self.store.mark_failed(&file.id, &error.to_string()).await?;
-                report.failed += 1;
+                self.fail_item(
+                    &file.id,
+                    &file.revision,
+                    &error.to_string(),
+                    token,
+                    generation,
+                    report,
+                )
+                .await?;
                 return Ok(());
             }
         };
@@ -509,6 +561,7 @@ impl SyncEngine {
                     .store
                     .record_not_found_if_revision(&file.id, &file.revision)
                     .await?;
+                self.ensure_current(token, generation)?;
                 if count >= MAX_NOT_FOUND_RETRIES
                     && self
                         .store
@@ -517,9 +570,7 @@ impl SyncEngine {
                 {
                     report.tombstoned += 1;
                 } else {
-                    self.store
-                        .mark_failed(&file.id, "the content is not available yet; will retry")
-                        .await?;
+                    // record_not_found_if_revision already recorded the retry error.
                     report.failed += 1;
                 }
                 return Ok(());
@@ -532,8 +583,15 @@ impl SyncEngine {
                 ) {
                     return Err(error);
                 }
-                self.store.mark_failed(&file.id, &error.to_string()).await?;
-                report.failed += 1;
+                self.fail_item(
+                    &file.id,
+                    &file.revision,
+                    &error.to_string(),
+                    token,
+                    generation,
+                    report,
+                )
+                .await?;
                 return Ok(());
             }
         };
@@ -547,16 +605,18 @@ impl SyncEngine {
         // next delta page carries the new size/revision and retries cleanly.
         if written != file.size {
             sink.abort().await;
-            self.store
-                .mark_failed(
-                    &file.id,
-                    &format!(
-                        "the server sent {written} bytes but the item size is {}",
-                        file.size
-                    ),
-                )
-                .await?;
-            report.failed += 1;
+            self.fail_item(
+                &file.id,
+                &file.revision,
+                &format!(
+                    "the server sent {written} bytes but the item size is {}",
+                    file.size
+                ),
+                token,
+                generation,
+                report,
+            )
+            .await?;
             return Ok(());
         }
 
@@ -564,8 +624,15 @@ impl SyncEngine {
         // slow disk flush cannot widen the overwrite race window.
         if let Err(error) = sink.sync().await {
             sink.abort().await;
-            self.store.mark_failed(&file.id, &error.to_string()).await?;
-            report.failed += 1;
+            self.fail_item(
+                &file.id,
+                &file.revision,
+                &error.to_string(),
+                token,
+                generation,
+                report,
+            )
+            .await?;
             return Ok(());
         }
 
@@ -579,8 +646,15 @@ impl SyncEngine {
             Ok(backup) => backup,
             Err(error) => {
                 sink.abort().await;
-                self.store.mark_failed(&file.id, &error.to_string()).await?;
-                report.failed += 1;
+                self.fail_item(
+                    &file.id,
+                    &file.revision,
+                    &error.to_string(),
+                    token,
+                    generation,
+                    report,
+                )
+                .await?;
                 return Ok(());
             }
         };
@@ -599,8 +673,15 @@ impl SyncEngine {
             sink.abort().await;
             self.restore_local_backup(local_root, &destination, backup.as_ref())
                 .await;
-            self.store.mark_failed(&file.id, &error.to_string()).await?;
-            report.failed += 1;
+            self.fail_item(
+                &file.id,
+                &file.revision,
+                &error.to_string(),
+                token,
+                generation,
+                report,
+            )
+            .await?;
             return Ok(());
         }
         if self.is_stale(token, generation) {
@@ -614,17 +695,29 @@ impl SyncEngine {
             Ok(None) => {
                 self.rollback_destination(local_root, &destination, backup.as_ref(), "missing")
                     .await;
-                self.store
-                    .mark_failed(&file.id, "the downloaded file is missing")
-                    .await?;
-                report.failed += 1;
+                self.fail_item(
+                    &file.id,
+                    &file.revision,
+                    "the downloaded file is missing",
+                    token,
+                    generation,
+                    report,
+                )
+                .await?;
                 return Ok(());
             }
             Err(error) => {
                 self.rollback_destination(local_root, &destination, backup.as_ref(), "stat")
                     .await;
-                self.store.mark_failed(&file.id, &error.to_string()).await?;
-                report.failed += 1;
+                self.fail_item(
+                    &file.id,
+                    &file.revision,
+                    &error.to_string(),
+                    token,
+                    generation,
+                    report,
+                )
+                .await?;
                 return Ok(());
             }
         };
@@ -633,16 +726,18 @@ impl SyncEngine {
         if committed.size != file.size {
             self.rollback_destination(local_root, &destination, backup.as_ref(), "size")
                 .await;
-            self.store
-                .mark_failed(
-                    &file.id,
-                    &format!(
-                        "the committed file is {} bytes but the item size is {}",
-                        committed.size, file.size
-                    ),
-                )
-                .await?;
-            report.failed += 1;
+            self.fail_item(
+                &file.id,
+                &file.revision,
+                &format!(
+                    "the committed file is {} bytes but the item size is {}",
+                    committed.size, file.size
+                ),
+                token,
+                generation,
+                report,
+            )
+            .await?;
             return Ok(());
         }
         if let Err(error) = self
@@ -661,17 +756,29 @@ impl SyncEngine {
             Ok(None) => {
                 self.rollback_destination(local_root, &destination, backup.as_ref(), "missing")
                     .await;
-                self.store
-                    .mark_failed(&file.id, "the downloaded file is missing")
-                    .await?;
-                report.failed += 1;
+                self.fail_item(
+                    &file.id,
+                    &file.revision,
+                    "the downloaded file is missing",
+                    token,
+                    generation,
+                    report,
+                )
+                .await?;
                 return Ok(());
             }
             Err(error) => {
                 self.rollback_destination(local_root, &destination, backup.as_ref(), "stat")
                     .await;
-                self.store.mark_failed(&file.id, &error.to_string()).await?;
-                report.failed += 1;
+                self.fail_item(
+                    &file.id,
+                    &file.revision,
+                    &error.to_string(),
+                    token,
+                    generation,
+                    report,
+                )
+                .await?;
                 return Ok(());
             }
         };
@@ -680,8 +787,15 @@ impl SyncEngine {
             Err(error) => {
                 self.rollback_destination(local_root, &destination, backup.as_ref(), "hash")
                     .await;
-                self.store.mark_failed(&file.id, &error.to_string()).await?;
-                report.failed += 1;
+                self.fail_item(
+                    &file.id,
+                    &file.revision,
+                    &error.to_string(),
+                    token,
+                    generation,
+                    report,
+                )
+                .await?;
                 return Ok(());
             }
         };
@@ -721,12 +835,34 @@ impl SyncEngine {
             // sees the newer revision and downloads again.
             self.rollback_destination(local_root, &destination, backup.as_ref(), "revision change")
                 .await;
-            self.store
-                .mark_failed(&file.id, "the item changed during download")
-                .await?;
-            report.failed += 1;
+            self.fail_item(
+                &file.id,
+                &file.revision,
+                "the item changed during download",
+                token,
+                generation,
+                report,
+            )
+            .await?;
         }
 
+        Ok(())
+    }
+
+    async fn fail_item(
+        &self,
+        id: &ItemId,
+        revision: &str,
+        error: &str,
+        token: &CancelToken,
+        generation: u64,
+        report: &mut SyncReport,
+    ) -> AppResult<()> {
+        self.ensure_current(token, generation)?;
+        self.store
+            .mark_failed_if_revision(id, revision, error)
+            .await?;
+        report.failed += 1;
         Ok(())
     }
 
@@ -898,6 +1034,15 @@ impl SyncEngine {
             "could not find a free backup name for a local file".to_string(),
         ))
     }
+
+    fn transfer_id(&self) -> AppResult<TransferId> {
+        let nanos = self.clock.now().timestamp_nanos_opt().unwrap_or_default();
+        let sequence = SYNC_TRANSFER_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        Ok(TransferId::new(format!(
+            "rundrive-sync:{}:{nanos}:{sequence}",
+            std::process::id()
+        ))?)
+    }
 }
 
 /// A local file preserved before commit. `user_edited` backups are kept; a
@@ -908,59 +1053,6 @@ struct LocalBackup {
     user_edited: bool,
 }
 
-/// Parses a generated backup name for `name` into a sortable key.
-///
-/// The generated form is `<base>.pre-sync-<YYYYMMDDHHMMSS>[-<attempt>]` where
-/// `<base>` is `name` or its exact byte-safe truncation for long names.
-/// Unrelated siblings such as `report.pre-sync-...` or
-/// `report.pdf.pre-sync-notes` are ignored.
-fn backup_key(candidate: &str, name: &str) -> Option<(u64, u32)> {
-    const MARKER: &str = ".pre-sync-";
-    for (index, _) in candidate.match_indices(MARKER) {
-        let tail = &candidate[index + MARKER.len()..];
-        let (timestamp, attempt_suffix) = match tail.split_once('-') {
-            Some((timestamp, suffix)) => (timestamp, Some(suffix)),
-            None => (tail, None),
-        };
-        if timestamp.len() != 14 || !timestamp.bytes().all(|byte| byte.is_ascii_digit()) {
-            continue;
-        }
-        let attempt = match attempt_suffix {
-            None => 1,
-            Some(suffix)
-                if !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()) =>
-            {
-                let attempt: u32 = suffix.parse().ok()?;
-                if attempt < 2 || suffix != attempt.to_string() {
-                    continue;
-                }
-                attempt
-            }
-            Some(_) => continue,
-        };
-        let suffix_tail = match attempt_suffix {
-            None => format!("pre-sync-{timestamp}"),
-            Some(suffix) => format!("pre-sync-{timestamp}-{suffix}"),
-        };
-        let max_base = 255usize.saturating_sub(suffix_tail.len() + 1).max(1);
-        let raw = name;
-        let mut cut = 0;
-        for (char_index, character) in raw.char_indices() {
-            if char_index + character.len_utf8() > max_base {
-                break;
-            }
-            cut = char_index + character.len_utf8();
-        }
-        let expected = format!("{}.{suffix_tail}", &raw[..cut]);
-        if candidate != expected {
-            continue;
-        }
-        let timestamp: u64 = timestamp.parse().ok()?;
-        return Some((timestamp, attempt));
-    }
-    None
-}
-
 /// A local marker that makes a sync root explicit. The `:` is forbidden in
 /// OneDrive item names, so a remote item can never collide with it.
 const SYNC_ROOT_MARKER: &str = ".rundrive-sync:root";
@@ -969,21 +1061,8 @@ const SYNC_ROOT_MARKER: &str = ".rundrive-sync:root";
 /// 404 is retried first; the local file is never deleted by S0.
 const MAX_NOT_FOUND_RETRIES: u32 = 3;
 
-/// A transfer id that a remote item name cannot collide with.
-///
-/// OneDrive forbids `:` in names and the planner rejects such names, so the
-/// staging file `name.rundrive-sync:<pid>:<nanos>.partial` is unaddressable by
-/// a remote item.
-fn sync_transfer_id() -> AppResult<TransferId> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    Ok(TransferId::new(format!(
-        "rundrive-sync:{}:{nanos}",
-        std::process::id()
-    ))?)
-}
+/// Sequence that keeps staging transfer ids unique within one process.
+static SYNC_TRANSFER_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 struct NoopGate;
 

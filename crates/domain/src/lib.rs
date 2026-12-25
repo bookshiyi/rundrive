@@ -18,6 +18,6 @@ pub use path::{ItemName, LocalPath};
 pub use sync::{
     ContentHash, CurrentItem, DeltaPage, DeltaToken, MirrorPlan, MirrorStep, PendingDir,
     PendingFile, PlanFault, RemoteChange, RemoteItem, RemoteVersion, SyncItem, SyncItemKind,
-    SyncPathError, backup_name, path_key, plan_mirror,
+    SyncPathError, backup_key, backup_name, path_key, plan_mirror,
 };
 pub use transfer::{Transfer, TransferDirection, TransferId, TransferState};

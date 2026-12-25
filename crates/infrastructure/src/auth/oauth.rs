@@ -169,7 +169,7 @@ impl OAuthClient {
         let redirect_uri = loopback.redirect_uri().to_string();
         let start = self.begin_authorization(&redirect_uri)?;
 
-        open::that(start.url.as_str()).map_err(|error| {
+        open::that_detached(start.url.as_str()).map_err(|error| {
             AppError::Other(format!("could not open the system browser: {error}"))
         })?;
 
@@ -295,7 +295,7 @@ impl OAuthClient {
             .transpose()?;
         let persisted = rotated.clone();
         self.install_response(response, rotated.unwrap_or_else(|| refresh_token.clone()))
-            .await?;
+            .await;
 
         if let Some(rotated) = persisted
             && rotated != *refresh_token
@@ -381,11 +381,7 @@ impl OAuthClient {
         Ok(client)
     }
 
-    async fn install_response(
-        &self,
-        response: BasicTokenResponse,
-        refresh_token: RefreshToken,
-    ) -> AppResult<()> {
+    async fn install_response(&self, response: BasicTokenResponse, refresh_token: RefreshToken) {
         let expires_in = response
             .expires_in()
             .unwrap_or_else(|| Duration::from_secs(3600));
@@ -396,7 +392,6 @@ impl OAuthClient {
                 Some(refresh_token),
             )
             .await;
-        Ok(())
     }
 }
 

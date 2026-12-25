@@ -102,14 +102,14 @@ fn serve_once(server: &Server, cancelled: &AtomicBool) -> Result<LoopbackCallbac
         }
         match server.recv_timeout(Duration::from_millis(250)) {
             Ok(Some(request)) => {
-                let path = match callback_path(request.url()) {
-                    Ok(path) => path,
-                    Err(error) => {
+                let parsed = match url::Url::parse(&format!("http://localhost{}", request.url())) {
+                    Ok(parsed) => parsed,
+                    Err(_) => {
                         let _ = request.respond(Response::empty(400));
-                        return Err(error);
+                        continue;
                     }
                 };
-                if path != "/callback" {
+                if parsed.path() != "/callback" {
                     // Browsers request `/favicon.ico` and other paths on the
                     // loopback origin before (or instead of) the callback.
                     // Answer them and keep waiting; only `/callback` finishes
@@ -117,20 +117,16 @@ fn serve_once(server: &Server, cancelled: &AtomicBool) -> Result<LoopbackCallbac
                     let _ = request.respond(Response::empty(404));
                     continue;
                 }
-                let parsed = parse_callback(request.url());
-                let body = match &parsed {
-                    Ok(callback) if callback.error.is_some() => {
-                        "<h1>RunDrive sign-in was not completed.</h1><p>You can close this window.</p>"
-                    }
-                    Ok(_) => "<h1>RunDrive sign-in complete.</h1><p>You can close this window.</p>",
-                    Err(_) => {
-                        "<h1>RunDrive could not read the sign-in response.</h1><p>You can close this window.</p>"
-                    }
+                let callback = callback_from_url(&parsed);
+                let body = if callback.error.is_some() {
+                    "<h1>RunDrive sign-in was not completed.</h1><p>You can close this window.</p>"
+                } else {
+                    "<h1>RunDrive sign-in complete.</h1><p>You can close this window.</p>"
                 };
                 let header = Header::from_bytes("Content-Type", "text/html; charset=utf-8")
                     .expect("static header is valid");
                 let _ = request.respond(Response::from_string(body).with_header(header));
-                return parsed;
+                return Ok(callback);
             }
             Ok(None) => continue,
             Err(error) => return Err(io_error(error)),
@@ -138,20 +134,7 @@ fn serve_once(server: &Server, cancelled: &AtomicBool) -> Result<LoopbackCallbac
     }
 }
 
-fn callback_path(url: &str) -> Result<String, AppError> {
-    let parsed = url::Url::parse(&format!("http://localhost{url}"))
-        .map_err(|error| AppError::Protocol(format!("invalid callback URL: {error}")))?;
-    Ok(parsed.path().to_string())
-}
-
-fn parse_callback(url: &str) -> Result<LoopbackCallback, AppError> {
-    let parsed = url::Url::parse(&format!("http://localhost{url}"))
-        .map_err(|error| AppError::Protocol(format!("invalid callback URL: {error}")))?;
-    if parsed.path() != "/callback" {
-        return Err(AppError::Protocol(
-            "unexpected OAuth callback path".to_string(),
-        ));
-    }
+fn callback_from_url(parsed: &url::Url) -> LoopbackCallback {
     let mut callback = LoopbackCallback {
         code: None,
         state: None,
@@ -167,7 +150,7 @@ fn parse_callback(url: &str) -> Result<LoopbackCallback, AppError> {
             _ => {}
         }
     }
-    Ok(callback)
+    callback
 }
 
 fn io_error(error: std::io::Error) -> AppError {

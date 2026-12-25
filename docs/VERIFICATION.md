@@ -17,7 +17,7 @@ Use this after the automated suite passes. The automated tests do not need a Mic
 ## Build and automated checks
 
 ```bash
-cargo fmt --all -- --check
+cargo fmt --all --check
 cargo check --workspace --all-targets --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked
@@ -49,7 +49,8 @@ gdbus introspect --session --dest "$name" --object-path /StatusNotifierItem | he
 gdbus call --session --dest "$name" --object-path /StatusNotifierItem \
   --method org.kde.StatusNotifierItem.Activate 0 0
 
-# menu layout: ids 1=Show, 3=Quit in the current implementation
+# observed D-Bus menu ids on 2026-12-25: 1=Show, 2=separator, 3=Quit
+# (app-side item ids are "show" and "quit")
 gdbus call --session --dest "$name" --object-path /MenuBar \
   --method com.canonical.dbusmenu.GetLayout -- 0 -1 "[]"
 
@@ -98,7 +99,9 @@ the process exit with status 0.
    - pick one or more local files;
    - verify they appear in the current folder after refresh.
 10. Upload a large file (>10 MiB):
-    - verify it uses an upload session (logs at debug level);
+    - verify it uses an upload session (run with
+      `RUST_LOG=rundrive_application=debug,rundrive_infrastructure=debug` to see
+      debug logs);
     - verify completion and the remote size.
 11. Create a folder:
     - use New folder, enter a name, verify it appears.

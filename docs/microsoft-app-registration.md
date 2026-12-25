@@ -67,7 +67,12 @@ If a tutorial tells you to create a client secret for a desktop app, it is wrong
 
 The client id and tenant are compiled into the binary from `config/app.toml`.
 There is no runtime environment or user-config override: a packaged build uses
-this registration and nothing else.
+this registration and nothing else. The required keys are:
+
+```toml
+client_id = "<application-client-id>"
+tenant = "consumers"
+```
 
 ## 7. Runtime endpoints
 

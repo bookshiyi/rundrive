@@ -384,6 +384,56 @@ async fn mark_failed_is_visible_and_does_not_change_the_revision() {
 }
 
 #[tokio::test]
+async fn mark_failed_if_revision_does_not_overwrite_a_newer_revision() {
+    let store = SqliteSyncStore::open_in_memory().unwrap();
+    let root = item_id("root");
+    store.apply_page(&tree(), &root).await.unwrap();
+    assert!(
+        store
+            .mark_failed_if_revision(&item_id("a"), "c:c1", "first error")
+            .await
+            .unwrap()
+    );
+    store
+        .apply_page(
+            &page(
+                vec![RemoteChange::Upsert(file("a", None, "a.txt", "c2", 12))],
+                "2",
+            ),
+            &root,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .mark_failed_if_revision(&item_id("a"), "c:c1", "stale error")
+            .await
+            .unwrap()
+    );
+    let items = store.load_items().await.unwrap();
+    let file = items.iter().find(|item| item.id == item_id("a")).unwrap();
+    assert_eq!(file.revision, "c:c2");
+    assert!(file.last_error.is_none());
+}
+
+#[tokio::test]
+async fn a_database_claiming_the_current_version_without_tables_is_repaired() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sync-state.sqlite3");
+    {
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch("PRAGMA user_version = 5;")
+            .unwrap();
+    }
+
+    let store = SqliteSyncStore::open(&path).unwrap();
+    let root = item_id("root");
+    store.apply_page(&tree(), &root).await.unwrap();
+    assert_eq!(store.load_items().await.unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn a_version_one_database_is_migrated_with_new_columns() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sync-state.sqlite3");

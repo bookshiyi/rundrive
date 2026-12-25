@@ -252,6 +252,7 @@ fn infrastructure_never_depends_on_the_ui() {
             "tiny_http",
             "open",
             "url",
+            "httpdate",
             "futures-util",
             "thiserror",
             "self_update",
@@ -639,14 +640,12 @@ fn ui_framework_family_matcher_covers_platform_crates() {
     ] {
         assert!(is_forbidden_ui_framework(name), "{name} must be forbidden");
     }
-    for name in ["cpui", "cpui-desktop", "tokio", "ksni_like_ok"] {
-        assert!(
-            !is_forbidden_ui_framework(name) || name == "ksni_like_ok",
-            "{name} handling check"
-        );
+    for name in ["cpui", "cpui-desktop", "tokio"] {
+        assert!(!is_forbidden_ui_framework(name), "{name} must be allowed");
     }
+    // The retired framework families are matched by prefix as well as exact name.
     assert!(is_forbidden_ui_framework("ksni_like_ok"));
-    assert!(!is_forbidden_ui_framework("cpui-desktop"));
+    assert!(is_forbidden_ui_framework("gpui-like"));
 }
 
 #[test]

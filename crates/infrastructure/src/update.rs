@@ -138,8 +138,9 @@ impl GitHubUpdater {
         Self::default()
     }
 
-    /// Constructor for tests and local development; `current_version` is the
-    /// version the running binary should compare itself against.
+    /// Constructor for tests; `current_version` is the version the running
+    /// binary should compare itself against.
+    #[cfg(test)]
     pub fn with_manifest_url(manifest_url: impl Into<String>, current_version: &str) -> Self {
         Self {
             manifest_override: Some(manifest_url.into()),
@@ -208,9 +209,9 @@ impl GitHubUpdater {
         })?;
         validate_digest(asset.digest())?;
         let asset_url = resolve_asset_url(manifest_url, asset.download_url())?;
-        validate_download_url(&asset_url, self.allow_local_http())?;
+        validate_update_url(&asset_url, self.allow_local_http(), "the update asset URL")?;
         if let Some(notes_url) = release.release_notes_url() {
-            validate_notes_url(notes_url)?;
+            validate_update_url(notes_url, false, "the release notes URL")?;
         }
         Ok(())
     }
@@ -221,7 +222,11 @@ impl GitHubUpdater {
         manual: bool,
     ) -> AppResult<Option<UpdateInfo>> {
         let manifest_url = self.manifest_for(channel);
-        validate_manifest_url(&manifest_url, self.allow_local_http())?;
+        validate_update_url(
+            &manifest_url,
+            self.allow_local_http(),
+            "the update manifest URL",
+        )?;
         let updater = self
             .builder(&manifest_url, CHECK_TIMEOUT)
             .build()
@@ -257,7 +262,11 @@ impl GitHubUpdater {
         progress: UpdateProgress,
     ) -> AppResult<InstallOutcome> {
         let manifest_url = self.manifest_for(channel);
-        validate_manifest_url(&manifest_url, self.allow_local_http())?;
+        validate_update_url(
+            &manifest_url,
+            self.allow_local_http(),
+            "the update manifest URL",
+        )?;
         let mut builder = self.builder(&manifest_url, DOWNLOAD_TIMEOUT);
         // Install exactly the release the user confirmed; channel switches may
         // target a lower version than the installed build.
@@ -285,21 +294,28 @@ impl GitHubUpdater {
 }
 
 fn is_loopback(host: Option<&str>) -> bool {
-    matches!(host, Some("127.0.0.1" | "localhost" | "::1" | "[::1]"))
+    let Some(host) = host else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
-fn validate_manifest_url(raw: &str, allow_local_http: bool) -> AppResult<()> {
-    let url = Url::parse(raw)
-        .map_err(|_| AppError::Protocol("the update manifest URL is not valid".to_string()))?;
+fn validate_update_url(raw: &str, allow_local_http: bool, what: &str) -> AppResult<()> {
+    let url =
+        Url::parse(raw).map_err(|_| AppError::Protocol(format!("{what} is not a valid URL")))?;
     let no_credentials = url.username().is_empty() && url.password().is_none();
     let scheme_ok = url.scheme() == "https"
         || (allow_local_http && url.scheme() == "http" && is_loopback(url.host_str()));
     if no_credentials && url.host_str().is_some() && scheme_ok {
         Ok(())
     } else {
-        Err(AppError::Protocol(
-            "the update manifest URL must use HTTPS without credentials".to_string(),
-        ))
+        Err(AppError::Protocol(format!(
+            "{what} must use HTTPS without credentials"
+        )))
     }
 }
 
@@ -309,34 +325,6 @@ fn resolve_asset_url(manifest_url: &str, asset_url: &str) -> AppResult<String> {
         .or_else(|| Url::parse(manifest_url).ok()?.join(asset_url).ok())
         .ok_or_else(|| AppError::Protocol("the update asset URL is not a valid URL".to_string()))?;
     Ok(absolute.to_string())
-}
-
-fn validate_download_url(raw: &str, allow_local_http: bool) -> AppResult<()> {
-    let url = Url::parse(raw)
-        .map_err(|_| AppError::Protocol("the update asset URL is not valid".to_string()))?;
-    let no_credentials = url.username().is_empty() && url.password().is_none();
-    let scheme_ok = url.scheme() == "https"
-        || (allow_local_http && url.scheme() == "http" && is_loopback(url.host_str()));
-    if no_credentials && url.host_str().is_some() && scheme_ok {
-        Ok(())
-    } else {
-        Err(AppError::Protocol(
-            "the update asset URL must use HTTPS without credentials".to_string(),
-        ))
-    }
-}
-
-fn validate_notes_url(raw: &str) -> AppResult<()> {
-    let url = Url::parse(raw)
-        .map_err(|_| AppError::Protocol("the release notes URL is not valid".to_string()))?;
-    let no_credentials = url.username().is_empty() && url.password().is_none();
-    if url.scheme() == "https" && url.host_str().is_some() && no_credentials {
-        Ok(())
-    } else {
-        Err(AppError::Protocol(
-            "the release notes URL must use HTTPS without credentials".to_string(),
-        ))
-    }
 }
 
 fn validate_digest(digest: Option<&str>) -> AppResult<()> {
@@ -480,14 +468,24 @@ mod tests {
 
     #[test]
     fn update_urls_and_digests_enforce_https_and_sha256() {
-        assert!(validate_manifest_url("https://github.com/a/b/latest.json", false).is_ok());
-        assert!(validate_manifest_url("http://github.com/a/b/latest.json", false).is_err());
-        assert!(validate_manifest_url("http://127.0.0.1:1/latest.json", true).is_ok());
-        assert!(validate_manifest_url("https://user:pass@github.com/latest.json", false).is_err());
-        assert!(validate_download_url("https://example.com/app.tar.gz", false).is_ok());
-        assert!(validate_download_url("http://example.com/app.tar.gz", false).is_err());
-        assert!(validate_notes_url("https://github.com/a/b/releases/tag/v1").is_ok());
-        assert!(validate_notes_url("file:///tmp/notes").is_err());
+        let manifest = "the update manifest URL";
+        let asset = "the update asset URL";
+        let notes = "the release notes URL";
+        assert!(validate_update_url("https://github.com/a/b/latest.json", false, manifest).is_ok());
+        assert!(validate_update_url("http://github.com/a/b/latest.json", false, manifest).is_err());
+        assert!(validate_update_url("http://127.0.0.1:1/latest.json", true, manifest).is_ok());
+        assert!(validate_update_url("http://[::1]:1/latest.json", true, manifest).is_ok());
+        assert!(validate_update_url("http://127.0.0.2/latest.json", true, manifest).is_ok());
+        assert!(
+            validate_update_url("https://user:pass@github.com/latest.json", false, manifest)
+                .is_err()
+        );
+        assert!(validate_update_url("https://example.com/app.tar.gz", false, asset).is_ok());
+        assert!(validate_update_url("http://example.com/app.tar.gz", false, asset).is_err());
+        assert!(
+            validate_update_url("https://github.com/a/b/releases/tag/v1", false, notes).is_ok()
+        );
+        assert!(validate_update_url("file:///tmp/notes", false, notes).is_err());
         assert!(validate_digest(Some(&format!("sha256:{}", "a".repeat(64)))).is_ok());
         assert!(validate_digest(None).is_err());
         assert!(validate_digest(Some("sha256:00")).is_err());
